@@ -1,0 +1,55 @@
+menu "LED Vision Example Configuration"
+
+    config LED_VISION_FPS
+        int "Camera-to-LED processing FPS"
+        range 1 7 if IDF_TARGET_ESP32S3
+        range 1 15 if !IDF_TARGET_ESP32S3
+        default 7 if IDF_TARGET_ESP32S3
+        default 15
+        help
+            Frame rate requested for RGB565 processing and JPEG snapshots. The
+            ESP32-S3 board overlay drives SC101IOT with an 8 MHz XCLK; its
+            7 FPS value is a source/sink declaration, not a measured sensor
+            rate. ESP32-S31 declares 15 FPS. esp_capture may drop frames
+            when this value is lower than the source rate.
+
+    config LED_VISION_LED_GPIO
+        int "WS2811 RMT data GPIO"
+        range 0 61 if IDF_TARGET_ESP32S31
+        range 0 48 if !IDF_TARGET_ESP32S31
+        default 15
+        help
+            Single-wire LED data pin driven by the official led_strip RMT backend.
+            Use an output-capable GPIO that is not occupied by the camera
+            or another board peripheral. The example defaults to GPIO15.
+
+    config LED_VISION_LED_NUM
+        int "Addressable IC count (not physical LED beads)"
+        range 1 512
+        default 100
+        help
+            Number of addressable controllers on the strip.
+            For WS2811 with 1 IC driving 3 LEDs: set this to LED_beads / 3
+            (e.g. 12 LEDs -> 4). The default layout scales down to fit.
+            Opposite edges have equal ROI counts. With fewer than 8 ICs,
+            the minimum 8 ROIs are grouped across the available ICs.
+
+    menu "Wi-Fi"
+
+        config EXAMPLE_WIFI_SSID
+            string "WiFi SSID"
+            default ""
+            help
+                Station SSID used for background connection and reconnection.
+                An empty value skips Wi-Fi and HTTP; camera-to-LED output
+                still starts with the firmware-default configuration.
+
+        config EXAMPLE_WIFI_PASSWORD
+            string "WiFi Password"
+            default ""
+            help
+                Password for the configured network. Leave empty for an open AP.
+
+    endmenu
+
+endmenu

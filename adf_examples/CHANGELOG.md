@@ -1,5 +1,11 @@
 # Changelog
 
+## unreleased
+
+### Features
+
+- Added `vision/led_vision` for camera color sampling and WS2811 ambient lighting, with browser calibration and parameter controls on ESP32-S3 and ESP32-S31
+
 ## v0.2.8~2
 
 ### Bug Fixes

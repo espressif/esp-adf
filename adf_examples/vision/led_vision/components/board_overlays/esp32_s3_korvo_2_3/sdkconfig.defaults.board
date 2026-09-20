@@ -1,0 +1,16 @@
+# Replace ESP32-S3-Korvo-2.3's base SC030IOT configuration with the SC101IOT
+# installed for LED Vision. The connector DVP routing remains the official
+# Korvo configuration.
+# CONFIG_CAMERA_SC030IOT is not set
+CONFIG_CAMERA_SC101IOT=y
+CONFIG_CAMERA_SC101IOT_AUTO_DETECT_DVP_INTERFACE_SENSOR=y
+CONFIG_CAMERA_SC101IOT_POWER_ON_DELAY_US=20000
+# Sensor-to-DVP transport format. The application requests RGB565X and the
+# native ESP32-S3 DVP controller performs the YUYV-to-RGB565 conversion.
+CONFIG_CAMERA_SC101IOT_DVP_YUV422_YUYV_1280X720_15FPS=y
+CONFIG_CAMERA_SC101IOT_DVP_DEFAULT_FMT_YUV422_YUYV_1280X720_15FPS=y
+
+# Use the ESP-IDF native DVP controller on ESP32-S3. It provides the LCD_CAM
+# YUV422-to-RGB565 conversion requested by esp_video; the extended controller
+# selected by this option does not expose the format-conversion callback.
+CONFIG_CAM_CTRL_DVP_ENABLE=n

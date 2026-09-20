@@ -1,0 +1,5 @@
+dependencies:
+  espressif/esp_ambient_led:
+    version: "1.0.0"
+    public: true
+  espressif/cjson: "^1.7.19"

@@ -27,3 +27,4 @@ examples:
    - path: "./protocols/rtsp_cli"
    - path: "./protocols/rtmp_cli"
    - path: "./protocols/sip_cli"
+   - path: "./vision/led_vision"
