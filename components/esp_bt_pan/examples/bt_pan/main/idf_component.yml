@@ -1,0 +1,7 @@
+dependencies:
+  espressif/esp_bt_pan:
+    version: "*"
+    override_path: "../../.."
+  espressif/esp_bt_hub:
+    version: "*"
+    override_path: "../../../../esp_bt_hub"

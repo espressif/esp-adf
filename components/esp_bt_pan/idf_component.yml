@@ -1,0 +1,23 @@
+version: "1.0.0-beta1"
+description: Espressif Bluetooth Personal Area Networking module
+url: https://github.com/espressif/esp-adf/tree/master/components/esp_bt_pan
+documentation: https://github.com/espressif/esp-adf/blob/master/components/esp_bt_pan/README.md
+issues: https://github.com/espressif/esp-adf/issues
+
+tags:
+  - adf
+  - bluetooth
+  - classic
+  - pan
+  - bnep
+  - networking
+
+dependencies:
+  idf: ">=6.2"
+  espressif/esp_bt_hub:
+    require: public
+    version: "~0.1"
+    override_path: "../esp_bt_hub"
+
+examples:
+  - path: "./examples/bt_pan"
