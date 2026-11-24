@@ -58,7 +58,9 @@ extern "C" {
 
 /**
  * Deferred work thread. Runs playlist auto-advance and mix preemption off the
- * player state-machine thread; lives from create to destroy
+ * player state-machine thread. Created on demand by the first
+ * esp_player_service_set_playlist() (non-NULL) or esp_player_service_set_mix_cfg(),
+ * then lives until destroy; a service using neither never creates it
  */
 #define ESP_PLAYER_SERVICE_DEFER_TASK_NAME  "ps_defer"
 

@@ -27,6 +27,30 @@ static bool ps_any_slot_has_player(const esp_player_service_t *service)
     return false;
 }
 
+static void ps_lock_all_slots(esp_player_service_t *service)
+{
+    for (uint8_t i = 0; service->streams != NULL && i < service->max_stream_num; i++) {
+        ps_slot_lock(&service->streams[i]);
+    }
+}
+
+static void ps_unlock_all_slots(esp_player_service_t *service)
+{
+    if (service->streams == NULL) {
+        return;
+    }
+    for (uint8_t i = service->max_stream_num; i > 0; i--) {
+        ps_slot_unlock(&service->streams[i - 1]);
+    }
+}
+
+static void ps_set_all_stop_task(esp_player_service_t *service, bool val)
+{
+    for (uint8_t i = 0; service->streams != NULL && i < service->max_stream_num; i++) {
+        service->streams[i].stop_task = val;
+    }
+}
+
 static void ps_destroy_default_pool(void *pool)
 {
     if (pool != NULL) {
@@ -96,13 +120,23 @@ esp_err_t esp_player_service_apply_setup(esp_player_service_t *service,
 
     /* Drop the runtime when an output is live, and also when a player already
        exists: its A/V mask was derived from the sink this call is about to
-       replace, so a deferred-then-configured output must not keep it. */
-    if (player_out_audio_is_open(service->out) || ps_any_slot_has_player(service)) {
-        esp_err_t stop_ret = ps_stop_runtime(service);
+       replace, so a deferred-then-configured output must not keep it. Hold
+       stop_task and all slot ctrl_locks across the output rebuild so concurrent
+       transport or volume calls cannot observe a half-destroyed service->out. */
+    ps_lock_all_slots(service);
+    ps_set_all_stop_task(service, true);
+    while (player_out_audio_is_open(service->out) || ps_any_slot_has_player(service)) {
+        ps_unlock_all_slots(service);
+        esp_err_t stop_ret = ps_stop_runtime(service, true);
         if (stop_ret != ESP_OK) {
+            ps_lock_all_slots(service);
+            ps_resume_runtime_gate(service);
+            ps_unlock_all_slots(service);
             ESP_LOGE(TAG, "Apply setup failed: stop runtime: %s", esp_err_to_name(stop_ret));
             return stop_ret;
         }
+        ps_lock_all_slots(service);
+        ps_set_all_stop_task(service, true);
     }
 
     service->out_fmt = cfg->fixed_out_sample_info;
@@ -130,6 +164,8 @@ esp_err_t esp_player_service_apply_setup(esp_player_service_t *service,
     };
     esp_err_t ret = player_out_audio_create(&out_cfg, &service->out);
     if (ret != ESP_OK) {
+        ps_resume_runtime_gate(service);
+        ps_unlock_all_slots(service);
         ESP_LOGE(TAG, "Apply setup failed: create audio out: %s", esp_err_to_name(ret));
         return ret;
     }
@@ -140,9 +176,13 @@ esp_err_t esp_player_service_apply_setup(esp_player_service_t *service,
         if (ret != ESP_OK) {
             player_out_audio_destroy(&service->out);
             service->configured = false;
+            ps_resume_runtime_gate(service);
+            ps_unlock_all_slots(service);
             ESP_LOGE(TAG, "Apply setup failed: create render: %s", esp_err_to_name(ret));
             return ret;
         }
     }
+    ps_resume_runtime_gate(service);
+    ps_unlock_all_slots(service);
     return ESP_OK;
 }

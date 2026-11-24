@@ -71,7 +71,7 @@ typedef struct {
     void                          *codec_dev;              /*!< Codec device; ignored if out_writer set */
     esp_player_service_write_cb_t  out_writer;             /*!< Custom PCM writer; NULL uses codec_dev */
     void                          *out_ctx;                /*!< Context passed to out_writer */
-    esp_player_service_pcm_fmt_t   fixed_out_sample_info;  /*!< DAC / render format; 0 uses ESP_PLAYER_SERVICE_DEFAULT_* (48000 / 16 / 2) */
+    esp_player_service_pcm_fmt_t   fixed_out_sample_info;  /*!< DAC / render format; 0 = defaults (48000 / 16 / 2) */
 } esp_player_service_setup_t;
 
 /**

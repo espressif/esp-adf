@@ -107,7 +107,7 @@ esp_player_service_destroy(p);
 
 每条路径各有自己的启动和停止方式，见下面的示例。`esp_player_service_play()` / `_pause()` / `_resume()` / `_stop()` 是单路的播放传输（对 `esp_player_*` 的薄封装），不会创建或拆除生产者。停止整个实例要用另一组接口：`esp_service_stop()` / `esp_player_service_destroy()`。
 
-Feed 和 Link **不要**调用 `play()`：`play()` 要求已经设置 URL；feed 在第一帧 `write_frame` 时启动；已 link 的 stream 由桥接任务启动。每路最多一条音频轨加一条视频轨；额外的音频（TTS）用另一路。PCM 需填写 `sample_rate` / `channel` / `bits`；ADTS AAC 和 MP3 只需 `codec`。音视频两路各 `set_track` 一次，再用 `frame->type` 分流。已 link 时 `write_frame` 返回 `ESP_ERR_INVALID_STATE`。下一会话只要音频：先 `esp_player_service_stop()`，再 `set_track` 一次音频（视频轨被丢弃），本次 `av_mask` 为 A。`set_url` 会按出口恢复 A/V mask。`esp_player_service_stop()` 成功后会清除已记录的输入种类，PAUSE 与 DROP 按新路径重新校验。
+Feed 和 Link **不要**调用 `play()`：`play()` 要求已经设置 URL；feed 在第一帧 `write_frame` 时启动；已 link 的 stream 由桥接任务启动。每路最多一条音频轨加一条视频轨；额外的音频（TTS）用另一路。PCM 需填写 `sample_rate` / `channel` / `bits`；ADTS AAC 和 MP3 只需 `codec`。音视频两路各 `set_track` 一次，再用 `frame->type` 分流。已 link 时 `write_frame` 返回 `ESP_ERR_INVALID_STATE`。下一会话只要音频：先 `esp_player_service_stop()`，再 `set_track` 一次音频（视频轨被丢弃），本次 `av_mask` 为 A。`set_url` 会按出口恢复 A/V mask。`esp_player_service_stop()` 成功后会清除已记录的输入种类（已 link 的流保持 link 直至 unlink），PAUSE 与 DROP 按新路径重新校验。
 
 **URL：**
 
@@ -172,7 +172,7 @@ ESP_ERROR_CHECK(esp_media_service_unlink(ESP_SERVICE_BASE(src), src_stream,
  *         ESP_SERVICE_BASE(p), play_stream, NULL)); */
 ```
 
-拆除时 SRC 侧应调用 `esp_media_track_write_abort()`。SINK 侧 `unlink` / `set_provider(NULL)` 以及 `esp_service_stop()` / `destroy` 会 abort provider 并等待桥接任务退出；`esp_player_service_stop()` 不会，它只是播放传输。
+拆除时 SRC 侧应调用 `esp_media_track_write_abort()`。SINK 侧 `unlink` / `set_provider(NULL)` 以及 `esp_service_stop()` / `destroy` 会 abort provider 并等待桥接任务退出；`esp_player_service_stop()` 不会，它只是播放传输。abort 标志会保留在 SRC 的 track 上，因此只对 SINK 执行 `esp_service_stop()` 后再 `esp_service_start()` 无法继续读取该 link：重新启动 SINK 前需要先重新 link（或重启 SRC，以清除 abort）。桥接任务发现 provider 已被 abort 时会打印告警。
 
 三路同时接到一个 mixer 的完整示例见 `audio_player_mix_cli_example`。
 

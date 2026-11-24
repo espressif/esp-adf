@@ -74,6 +74,11 @@ typedef enum {
 
 /**
  * @brief  Event message delivered to the registered callback
+ *
+ *         The message and the memory `data` points to (for example the
+ *         `esp_player_error_source_t` value of ERROR) belong to the service or
+ *         player and are valid only while the callback runs. Copy what is
+ *         needed before returning.
  */
 typedef struct {
     esp_media_stream_id_t            stream;    /*!< Stream that raised the event */
@@ -86,8 +91,8 @@ typedef struct {
  * @brief  Per-stream mixing and preemption configuration
  */
 typedef struct {
-    float                      active_gain;    /*!< Level when not suppressed (> 0) */
-    float                      duck_gain;      /*!< Level when COEXIST-ducked */
+    float                      active_gain;    /*!< Level when not suppressed (finite, > 0) */
+    float                      duck_gain;      /*!< Level when COEXIST-ducked (finite, 0..active_gain) */
     uint32_t                   transition_ms;  /*!< Smooth transition time */
     esp_player_priority_t      priority;       /*!< Static priority */
     esp_player_preempt_mode_t  preempt_mode;   /*!< Inserter suppression policy */
@@ -97,8 +102,14 @@ typedef struct {
 /**
  * @brief  Player event callback
  *
- * @note  Invoked on internal service/player threads. Do not call blocking
- *        control APIs from the callback.
+ * @note  Threads: the callback runs on each stream's player thread (streams
+ *        report concurrently), on the service's defer task (playlist
+ *        auto-advance TRACK_CHANGED), and synchronously on the calling task:
+ *        `play_index` / `next` / `prev` raise TRACK_CHANGED before they return,
+ *        and a `seek` on a stream that is not playing may raise SEEK_DONE before
+ *        it returns. Make the callback reentrant, and do not take a lock in it
+ *        that a task holds while calling those APIs. Do not call blocking
+ *        control APIs from the callback; post to an application task instead.
  *
  * @param[in]  msg  Event message.
  * @param[in]  ctx  User context from set_event_cb().
@@ -165,9 +176,18 @@ esp_err_t esp_player_service_set_track(esp_player_service_t *service, esp_media_
  *
  * @return
  *       - ESP_OK                 On success
- *       - ESP_ERR_INVALID_ARG    If any argument is invalid
- *       - ESP_ERR_INVALID_STATE  If a linked provider owns the feed path
- *       - ESP_ERR_NOT_SUPPORTED  Frame type is not available on this output
+ *       - ESP_ERR_INVALID_ARG    If any argument is invalid, or mix/preempt policy
+ *                                conflicts with a feed source
+ *       - ESP_ERR_INVALID_STATE  If a linked provider owns the feed path, or the
+ *                                stream is being stopped
+ *       - ESP_ERR_NOT_FOUND      No track of this frame's type was declared with
+ *                                `esp_player_service_set_track()`
+ *       - ESP_ERR_NOT_SUPPORTED  Frame type is not available on this output, or
+ *                                the declared codec cannot be fed
+ *       - ESP_ERR_NO_MEM         Out of memory starting the feed session
+ *       - ESP_ERR_TIMEOUT        The player did not accept the frame in time
+ *                                (the frame is dropped; the caller may retry)
+ *       - Others                 If the underlying player fails
  */
 esp_err_t esp_player_service_write_frame(esp_player_service_t *service, esp_media_stream_id_t stream,
                                          const esp_media_frame_t *frame);
@@ -175,16 +195,33 @@ esp_err_t esp_player_service_write_frame(esp_player_service_t *service, esp_medi
 /**
  * @brief  Set the playback URL for a stream
  *
- *         Supports file:///, http(s)://, and HLS. A new URL resets the stream state.
+ *         Supports file:///, http(s)://, and HLS. A new URL resets the stream state:
+ *         if the stream is preparing, playing, or paused it is stopped first (as by
+ *         `esp_player_service_stop()`), so switching tracks needs no explicit stop.
+ *         Call `esp_player_service_play()` to start the new URL.
+ *
+ * @note  Threading: transport calls on one stream (`set_url`, `play`, `pause`,
+ *        `resume`, `stop`, `seek`, `set_speed`, `next`, `prev`, `play_index`)
+ *        are serialized against each other, against the service's own playlist
+ *        auto-advance and preemption work, and against `esp_service_stop()` and
+ *        `esp_player_service_apply_setup()`, so they may be called from any
+ *        task while the service handle is alive (stop external callers before
+ *        `esp_player_service_destroy()`). They block until the player has
+ *        handled the request; do not call them from the event callback.
  *
  * @param[in]  service  Player service handle
  * @param[in]  stream   Target stream id
  * @param[in]  url      Null-terminated URL string
  *
  * @return
- *       - ESP_OK               On success
- *       - ESP_ERR_INVALID_ARG  If any argument is invalid, or mix/preempt policy
- *                              conflicts with a URL source
+ *       - ESP_OK                 On success
+ *       - ESP_ERR_INVALID_ARG    If any argument is invalid, or mix/preempt policy
+ *                                conflicts with a URL source
+ *       - ESP_ERR_INVALID_STATE  If no audio or video output is installed, or a
+ *                                linked provider owns the stream (unlink first)
+ *       - ESP_ERR_NO_MEM         Out of memory
+ *       - ESP_ERR_NOT_SUPPORTED  The underlying player rejects the URL
+ *       - Others                 If the underlying player fails to stop or create
  */
 esp_err_t esp_player_service_set_url(esp_player_service_t *service, esp_media_stream_id_t stream,
                                      const char *url);
@@ -204,13 +241,18 @@ esp_err_t esp_player_service_set_url(esp_player_service_t *service, esp_media_st
  * @return
  *       - ESP_OK                 On success
  *       - ESP_ERR_INVALID_ARG    If service or stream is invalid
- *       - ESP_ERR_INVALID_STATE  If no player or URL is set
+ *       - ESP_ERR_INVALID_STATE  If no player or URL is set, or the stream is linked
  *       - Others                 If the underlying player fails
  */
 esp_err_t esp_player_service_play(esp_player_service_t *service, esp_media_stream_id_t stream);
 
 /**
  * @brief  Pause playback on a stream
+ *
+ *         On a stream configured with `ESP_PLAYER_ON_PREEMPT_PAUSE`, a user
+ *         pause wins over EXCLUSIVE preemption: a stream paused by this call
+ *         (also while held paused by a higher EXCLUSIVE stream) stays paused
+ *         when the preempting stream ends.
  *
  * @param[in]  service  Player service handle
  * @param[in]  stream   Target stream id
@@ -225,6 +267,10 @@ esp_err_t esp_player_service_pause(esp_player_service_t *service, esp_media_stre
 
 /**
  * @brief  Resume paused playback on a stream
+ *
+ *         While the stream is held paused by a higher EXCLUSIVE stream, this only
+ *         records the intent and returns ESP_OK; the stream resumes when the
+ *         preempting stream releases the floor.
  *
  * @param[in]  service  Player service handle
  * @param[in]  stream   Target stream id
@@ -247,13 +293,20 @@ esp_err_t esp_player_service_resume(esp_player_service_t *service, esp_media_str
  *         or by stopping the SRC service.
  *
  *         Clears the remembered input kind so the next `set_url` / `set_track`
- *         can switch path. The next `set_track` starts a new feed track set;
- *         re-feed without `set_track` keeps the previous set.
+ *         can switch path (a linked stream stays linked until unlinked). The
+ *         next `set_track` starts a new feed track set; re-feed without
+ *         `set_track` keeps the previous set.
  *
  * @note  On a stream that is still linked, the provider bridge keeps running and
  *        the next SRC frame starts playback again. Unlink (or stop the SRC) when
  *        the input is done. Writing again on the feed path likewise starts a new
  *        session.
+ *
+ * @note  A playlist auto-advance raised by a FINISHED that the caller has not
+ *        acted on yet is cancelled: once this returns ESP_OK the stream stays
+ *        stopped. The same holds for `set_url`, `play`, `next`, `prev` and
+ *        `play_index`, which replace a pending auto-advance instead of adding
+ *        to it.
  *
  * @param[in]  service  Player service handle
  * @param[in]  stream   Target stream id
@@ -286,7 +339,7 @@ esp_err_t esp_player_service_seek(esp_player_service_t *service, esp_media_strea
  *
  * @param[in]  service  Player service handle
  * @param[in]  stream   Target stream id
- * @param[in]  speed    Playback speed; must be greater than 0
+ * @param[in]  speed    Playback speed; finite, greater than 0 and at most 4.0
  *
  * @return
  *       - ESP_OK                 On success
@@ -386,7 +439,15 @@ esp_err_t esp_player_service_set_sync_mode(esp_player_service_t *service,
  * @brief  Register a playback event callback
  *
  *         Pass NULL for `cb` to clear it. Invoked on internal threads; do not
- *         call blocking control APIs from the callback.
+ *         call blocking control APIs from the callback. See
+ *         esp_player_service_event_cb_t for the threads it runs on.
+ *
+ * @note  `cb` and `ctx` are swapped as one pair, so an event never sees a new
+ *        callback with an old context. The change does not wait for callbacks
+ *        already running: one may still be using the previous `cb` / `ctx` when
+ *        this returns. Keep the previous `ctx` valid until `esp_service_stop()`
+ *        (or destroy) has returned, or until the application knows its callback
+ *        is idle.
  *
  * @param[in]  service  Player service handle
  * @param[in]  cb       Event callback, or NULL to clear
@@ -433,9 +494,13 @@ esp_err_t esp_player_service_get_volume(esp_player_service_t *service, esp_media
  * @param[in]  volume   Volume 0-100
  *
  * @return
- *       - ESP_OK               On success
- *       - ESP_ERR_INVALID_ARG  If service is NULL or volume > 100
- *       - ESP_FAIL             If the codec device rejected the volume
+ *       - ESP_OK                 On success
+ *       - ESP_ERR_INVALID_ARG    If service is NULL or volume > 100
+ *       - ESP_ERR_NOT_SUPPORTED  If the build has no audio output support
+ *       - ESP_FAIL               If the codec device rejected the volume
+ *
+ * @note  On failure the previous value is kept, so get_output_volume() keeps
+ *        returning the volume actually in effect.
  */
 esp_err_t esp_player_service_set_output_volume(esp_player_service_t *service, uint8_t volume);
 
@@ -514,7 +579,9 @@ esp_err_t esp_player_service_enable_id3_parse(esp_player_service_t *service,
  *
  *         Available after ESP_PLAYER_SERVICE_EVENT_TRACK_INFO_PARSED. Pointers
  *         remain valid until the source changes, parsing is disabled, or the
- *         player is destroyed. Do not free them.
+ *         stream player is torn down (`esp_service_stop()`,
+ *         `esp_player_service_apply_setup()`, or `esp_player_service_destroy()`).
+ *         Do not free them.
  *
  * @param[in]   service   Player service handle
  * @param[in]   stream    Target stream id

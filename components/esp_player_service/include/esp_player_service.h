@@ -66,8 +66,11 @@ typedef esp_err_t (*esp_player_service_deinit_cb_t)(esp_player_service_t *servic
  *
  *         Handles are typed as void* so this header pulls neither codec_dev nor
  *         the render components; cast to the type named on each field. They stay
- *         owned by the service and remain valid until the next apply_setup that
- *         rebuilds output, or until destroy.
+ *         owned by the service. `codec_dev` and `video_render` remain valid until
+ *         the next apply_setup that rebuilds output, or until destroy.
+ *         `audio_render` is torn down by `esp_service_stop()` as well and rebuilt
+ *         on demand after the next `esp_service_start()`: query again after a
+ *         restart and re-attach any GMF processors.
  */
 typedef struct {
     void    *codec_dev;       /*!< esp_codec_dev_handle_t; NULL if unused */
@@ -85,7 +88,12 @@ typedef struct {
  *
  *         Both handles are created lazily and are NULL until the stream has an
  *         output / input. They stay owned by the service and remain valid until
- *         the next apply_setup that rebuilds output, or until destroy.
+ *         `esp_service_stop()`, the next apply_setup that rebuilds output, or
+ *         destroy, whichever comes first. A stop releases them; after the next
+ *         `esp_service_start()` they are recreated on first use with new handles,
+ *         so query again and re-apply GMF processors, custom elements and decoder
+ *         configuration. Settings made through this service's own API (volume,
+ *         sync mode, buffer config, ID3, mix config) are kept and re-applied.
  */
 typedef struct {
     void                *mixer_stream;  /*!< esp_audio_render_stream_handle_t; NULL until audio output exists */
