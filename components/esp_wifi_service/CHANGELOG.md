@@ -1,11 +1,30 @@
 # Changelog
 
-## Unreleased
+## v1.0.0-beta1
+
+### Features
+
+- Added BLUFI provisioning on `esp_bt_hub` with a hub client, GAP subscription, and advertising lease
+- Added `esp_wifi_service_prov_blufi_hub_prepare()` and `esp_wifi_service_prov_blufi_hub_release()`
+- Added an optional network provisioning agent (`esp_wifi_service_prov_network`) around `espressif/network_provisioning` with SoftAP and BLE schemes
 
 ### Changes
 
 - Preserve the instance on any base teardown failure and retain failed provisioning resources for cleanup retry
 - Suppress expected shutdown-notification rejection instead of reporting a false stop failure
+- Moved the nearby network list above the connect form in the default provisioning Web UI
+- Replaced direct Bluetooth initialization in the Wi-Fi service example with `esp_bt_hub`
+- Require the application to start `esp_bt_hub` and call `esp_wifi_service_prov_blufi_hub_prepare()` before starting BLUFI provisioning
+- Fail BLUFI agent start with `ESP_ERR_INVALID_ARG` when `device_name` is longer than 31 characters
+- Keep the BLUFI provisioning instance when its stop fails and return the stop error from `esp_wifi_service_prov_blufi_destroy()` so the release can be retried
+- Require ESP-IDF v5.5 or later because `esp_bt_hub` requires it
+- Set the example STA listen interval to 1 for faster DHCP during provisioning
+- Declare the BLUFI and network agent APIs only when their Kconfig options are enabled
+- Fail network agent creation with `ESP_ERR_NOT_SUPPORTED` for a scheme or security version that is not compiled
+
+### Bugfix
+
+- Pause the HTTP agent's periodic Wi-Fi scan while a SoftAP client is connected so the client keeps its link
 
 ## v0.5.3
 

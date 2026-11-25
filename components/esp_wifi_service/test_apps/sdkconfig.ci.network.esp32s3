@@ -1,0 +1,7 @@
+# SPDX-FileCopyrightText: 2026 Espressif Systems (Shanghai) CO LTD
+#
+# SPDX-License-Identifier: LicenseRef-Espressif-Modified-MIT
+
+# ESP32-S3: NimBLE BLE stack for the network provisioning BLE scheme
+CONFIG_BT_ENABLED=y
+CONFIG_BT_NIMBLE_ENABLED=y

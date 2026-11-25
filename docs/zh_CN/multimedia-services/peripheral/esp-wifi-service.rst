@@ -13,7 +13,7 @@ ESP Wi-Fi Service
 
 - Profile 管理：维护多组 Wi-Fi 凭据，支持新增、更新、启用、禁用、删除和清理，配网通道与连接选择共享同一个 profile manager
 - 可插拔存储：复用 :doc:`/multimedia-services/service-infra/esp-config-manager` 的 NVS、文件系统、双分区 raw flash 或自定义存储适配层，并支持加密回调保护已保存凭据
-- 多通道配网：HTTP SoftAP/Web UI、BluFi，以及应用自定义配网流程，所有通道写入同一份共享 profile
+- 多通道配网：HTTP SoftAP/Web UI、BluFi、基于 ``espressif/network_provisioning`` 的 Network Provisioning，以及应用自定义配网流程，所有通道写入同一份共享 profile
 - 自动启动策略：服务启动时根据是否存在已启用配置，自动进入连接选择流程或启动已配置的配网流程
 - 智能选择与切换：按用户优先级、信号质量、历史连通性和临时黑名单选择更合适的 AP，并在断线或链路退化后重新评估
 - 网络质量探测：支持连通性、延迟和吞吐退化判断，处理“已连接但业务不可用”的场景
@@ -49,11 +49,12 @@ Profile 管理与存储
 配网通道
 ^^^^^^^^^^^^
 
-服务启动时如果存在至少一个已启用的 profile，就直接进入连接选择流程；否则启动 ``prov_list`` 中配置的所有配网通道。内置提供 HTTP SoftAP/Web UI 和 BluFi 两种通道，也可以由应用自行实现自定义配网流程写入同一个 profile manager：
+服务启动时如果存在至少一个已启用的 profile，就直接进入连接选择流程；否则启动 ``prov_list`` 中配置的所有配网通道。内置提供 HTTP SoftAP/Web UI、BluFi 和 Network Provisioning（``espressif/network_provisioning``）三种通道，也可以由应用自行实现自定义配网流程写入同一个 profile manager：
 
 - HTTP 通道启动 SoftAP、DNS captive portal、HTTP server 和默认或自定义 Web UI，凭据通过 ``POST /prov/profiles`` 提交
-- BluFi 通道通过手机侧蓝牙发送网络信息，凭据同样落到共享 profile manager，依赖 ``CONFIG_WIFI_SERVICE_PROV_BLUFI_ENABLE`` 及底层 BLUFI 协议栈
-- 两种通道都可以并行启用，配网结束后统一由 selector 逻辑接管连接
+- BluFi 通道通过手机侧蓝牙发送网络信息，凭据同样落到共享 profile manager，依赖 ``CONFIG_WIFI_SERVICE_PROV_BLUFI_ENABLE``、底层 BLUFI 协议栈和 ``esp_bt_hub``；应用通过 ``esp_bt_hub`` 初始化蓝牙，并在 ``esp_bt_hub_start()`` 之前调用 ``esp_wifi_service_prov_blufi_hub_prepare()``
+- Network Provisioning 通道封装 ``espressif/network_provisioning`` manager，支持 SoftAP 和 BLE 传输以及安全版本 0、1、2，依赖 ``CONFIG_WIFI_SERVICE_PROV_NETWORK_ENABLE``；它与 HTTP 配网共用 SoftAP 传输、与 BluFi 共用 BLE 传输，因此每种传输只启用一个 agent
+- HTTP 与 BluFi 可以并行启用；Network Provisioning 通道与其中之一共用传输，因此每种传输只启用一个 agent。配网结束后统一由 selector 逻辑接管连接
 
 .. code:: c
 

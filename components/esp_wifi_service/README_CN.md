@@ -8,7 +8,7 @@
 
 - **Profile 管理**：维护多组 Wi-Fi 凭据，支持新增、更新、启用、禁用、删除和清理，并通过统一 profile manager 供配网与连接选择共享
 - **可替换存储介质**：支持 NVS、文件系统、双分区 raw flash 或用户自定义存储适配层，并可通过加密回调保护已保存凭据
-- **多通道配网**：支持 HTTP SoftAP/Web UI、DNS captive portal、BluFi，以及应用自定义配网流程，所有通道都可以写入共享 profile
+- **多通道配网**：支持 HTTP SoftAP/Web UI、DNS captive portal、BluFi、Network Provisioning（`espressif/network_provisioning`），以及应用自定义配网流程，所有通道都可以写入共享 profile
 - **自动启动策略**：服务启动时会根据是否存在已启用配置，自动进入连接选择流程或启动已配置的配网流程
 - **智能选择与切换**：根据用户优先级、RSSI、历史连通性、临时黑名单等因素选择更合适的 SSID/BSSID，并在断线或链路退化后重新评估
 - **直接连接请求**：保存或更新指定 profile 后请求 selector 立即连接该 SSID，并可选择等待 STA 获取 IP
@@ -58,6 +58,7 @@ Profile 存储支持多种存储介质，常见包括：
 
 - 网页方式（HTTP + Web UI）
 - 蓝牙方式（BluFi）
+- Network Provisioning（`espressif/network_provisioning`，SoftAP 或 BLE）
 
 服务启动时，如果存在至少一个已启用的配置，则启动连接流程；否则启动所有已配置的配网流程。
 
@@ -77,7 +78,9 @@ BLUFI 凭据提交会通过 service 事件上报：
 - `esp_wifi_service_prov_send()` 可向已连接的 BLUFI peer 发送自定义数据；HTTP 配网当前对
   下行 peer 数据返回 `ESP_ERR_NOT_SUPPORTED`
 
-`CONFIG_WIFI_SERVICE_PROV_BLUFI_ENABLE` 依赖 ESP-BLUFI 协议栈（`BT_BLE_BLUFI_ENABLE` 或 `BT_NIMBLE_BLUFI_ENABLE`）。如果当前构建中 BLUFI 不可用，HTTP 配网仍可独立使用。
+`CONFIG_WIFI_SERVICE_PROV_BLUFI_ENABLE` 依赖 ESP-BLUFI 协议栈（`BT_BLE_BLUFI_ENABLE` 或 `BT_NIMBLE_BLUFI_ENABLE`）和 `esp_bt_hub`：在 `esp_bt_hub_init()` 之后、`esp_bt_hub_start()` 之前调用 `esp_wifi_service_prov_blufi_hub_prepare()`，在 `esp_bt_hub_stop()` 之前停止 BLUFI，并在 `esp_bt_hub_deinit()` 之前调用 `esp_wifi_service_prov_blufi_hub_release()`。如果当前构建中 BLUFI 不可用，HTTP 配网仍可独立使用。
+
+启用 `WIFI_SERVICE_PROV_BLUFI_BLE_SMP_ENABLE` 时，请将 hub 配置中的 `pairing_auto_reply` 设为 false；否则 hub 会在 BLUFI GAP handler 拒绝之前接受数值比较请求，削弱 MITM 保护。
 
 ### HTTP API
 
@@ -241,6 +244,10 @@ esp_wifi_service_prov_http_config_t http_cfg = {
     },
 };
 ```
+
+### Network Provisioning
+
+`CONFIG_WIFI_SERVICE_PROV_NETWORK_ENABLE` 会编译一个可选的 Network Provisioning agent，封装 Component Registry 组件 `espressif/network_provisioning` 的 manager（`network_prov_mgr_*`）。`esp_wifi_service_prov_network_create()` 选择传输 scheme（SoftAP 或 BLE）、安全版本（0、1 或 2）、版本 1 的 PoP、版本 2 的 SRP 用户名/密码或 salt/verifier，以及 service name（SoftAP SSID 或 BLE 设备名，为 NULL 时使用 `PROV_XXXXXX`，来自 station MAC 地址）。被接受的凭据会以 `default_priority` 作为已启用 profile 添加并标记为最近可用，station 获取 IP 后 manager 自行停止。被拒绝的凭据会派发配网错误事件，并重置 manager 状态，以便在同一会话中应用下一条凭据。启动和停止与其他 agent 一样通过 `esp_wifi_service_start_provisioning()` / `esp_wifi_service_stop_provisioning()` 进行；`esp_wifi_service_prov_network_destroy()` 释放 manager、`IP_EVENT_STA_GOT_IP` handler 和它创建的 SoftAP netif，并在 manager 仍在运行时保留实例，以便重试调用。未编译的 scheme 或安全版本会以 `ESP_ERR_NOT_SUPPORTED` 失败。
 
 ### 自定义配网流程
 

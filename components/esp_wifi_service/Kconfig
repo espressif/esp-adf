@@ -33,6 +33,8 @@ menu "ESP-Service: Wi-Fi Service"
             default n
             help
                 Enable BLE Security Manager Protocol (SMP) for BLUFI provisioning.
+                When enabled, set pairing_auto_reply to false in the ESP Bluetooth Hub configuration so
+                the BLUFI GAP handler answers pairing requests.
 
         config WIFI_SERVICE_PROV_BLUFI_SECURITY_DH_ENABLE
             bool
@@ -42,6 +44,31 @@ menu "ESP-Service: Wi-Fi Service"
             select MBEDTLS_KEY_EXCHANGE_DHE_RSA
             help
                 Internal option to keep BLUFI DH symbols linked when BLUFI agent is enabled.
+
+        config WIFI_SERVICE_PROV_NETWORK_ENABLE
+            bool "Enable network provisioning agent"
+            default n
+            select ESP_PROTOCOMM_SUPPORT_SECURITY_VERSION_2
+            help
+                Enable the network provisioning agent. This agent wraps the Component Registry
+                espressif/network_provisioning manager (network_prov_mgr_*) and supports SoftAP
+                and BLE transport schemes. It is mutually exclusive at runtime with the HTTP
+                agent (SoftAP scheme) and the BLUFI agent (BLE scheme).
+
+        config WIFI_SERVICE_PROV_NETWORK_SCHEME_SOFTAP
+            bool "Compile SoftAP scheme support for network provisioning agent"
+            depends on WIFI_SERVICE_PROV_NETWORK_ENABLE
+            default y
+            help
+                Compile the SoftAP transport scheme for the network provisioning agent.
+
+        config WIFI_SERVICE_PROV_NETWORK_SCHEME_BLE
+            bool "Compile BLE scheme support for network provisioning agent"
+            depends on WIFI_SERVICE_PROV_NETWORK_ENABLE
+            depends on BT_ENABLED
+            default y
+            help
+                Compile the BLE transport scheme for the network provisioning agent.
 
     endmenu
 

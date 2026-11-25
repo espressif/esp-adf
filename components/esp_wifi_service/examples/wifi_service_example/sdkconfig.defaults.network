@@ -1,0 +1,13 @@
+# SPDX-FileCopyrightText: 2026 Espressif Systems (Shanghai) CO LTD
+#
+# SPDX-License-Identifier: LicenseRef-Espressif-Modified-MIT
+
+# Enable the network provisioning agent (SoftAP scheme by default).
+# Mutually exclusive at runtime with the HTTP agent (same SoftAP transport).
+CONFIG_WIFI_SERVICE_PROV_NETWORK_ENABLE=y
+CONFIG_WIFI_SERVICE_PROV_NETWORK_SCHEME_SOFTAP=y
+CONFIG_WIFI_SERVICE_PROV_NETWORK_SCHEME_BLE=y
+CONFIG_ESP_PROTOCOMM_SUPPORT_SECURITY_VERSION_2=y
+
+# Disable the HTTP agent to avoid SoftAP transport conflict with the IDF agent
+CONFIG_WIFI_SERVICE_PROV_HTTP_ENABLE=n

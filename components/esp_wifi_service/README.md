@@ -8,7 +8,7 @@
 
 - **Profile Management**: Maintain multiple Wi-Fi credentials, including add, update, enable, disable, delete, and cleanup operations, and share them between provisioning and connection selection through one profile manager
 - **Replaceable Storage Media**: Use NVS, file system, raw dual-partition flash, or a user-defined storage adapter, with optional encryption callbacks to protect saved credentials
-- **Multi-Channel Provisioning**: Support HTTP SoftAP/Web UI, DNS captive portal, BluFi, and application-defined provisioning flows, all writing into the shared profile store
+- **Multi-Channel Provisioning**: Support HTTP SoftAP/Web UI, DNS captive portal, BluFi, network provisioning (`espressif/network_provisioning`), and application-defined provisioning flows, all writing into the shared profile store
 - **Automatic Startup Policy**: Start connection selection when enabled profiles exist, or start configured provisioning channels when no enabled profile is available
 - **Intelligent Selection and Switching**: Select a better SSID/BSSID using user priority, RSSI, historical connectivity, temporary blocklists, and re-evaluate after disconnects or link degradation
 - **Direct Connection Request**: Save or update one profile and ask the selector to connect to it immediately, optionally waiting until the station gets an IP address
@@ -58,6 +58,7 @@ Provisioning supports multiple channels running in parallel:
 
 - Web provisioning (HTTP + Web UI)
 - Bluetooth provisioning (BluFi)
+- Network provisioning (`espressif/network_provisioning`, SoftAP or BLE)
 
 When the service starts, it starts connection selection if at least one enabled profile exists. Otherwise it starts all configured provisioning flows.
 
@@ -77,7 +78,9 @@ BLUFI credential submission is reported through service events:
 - `esp_wifi_service_prov_send()` can send custom data to a connected BLUFI peer; HTTP provisioning
   currently returns `ESP_ERR_NOT_SUPPORTED` for outbound peer data.
 
-`CONFIG_WIFI_SERVICE_PROV_BLUFI_ENABLE` depends on the ESP-BLUFI stack (`BT_BLE_BLUFI_ENABLE` or `BT_NIMBLE_BLUFI_ENABLE`). If BLUFI is unavailable in the build, HTTP provisioning can still be used independently.
+`CONFIG_WIFI_SERVICE_PROV_BLUFI_ENABLE` depends on the ESP-BLUFI stack (`BT_BLE_BLUFI_ENABLE` or `BT_NIMBLE_BLUFI_ENABLE`) and `esp_bt_hub`: call `esp_wifi_service_prov_blufi_hub_prepare()` between `esp_bt_hub_init()` and `esp_bt_hub_start()`, stop BLUFI before `esp_bt_hub_stop()`, and call `esp_wifi_service_prov_blufi_hub_release()` before `esp_bt_hub_deinit()`. If BLUFI is unavailable in the build, HTTP provisioning can still be used independently.
+
+When `WIFI_SERVICE_PROV_BLUFI_BLE_SMP_ENABLE` is enabled, set `pairing_auto_reply` to false in the hub configuration; otherwise the hub accepts numeric-comparison requests before the BLUFI GAP handler rejects them, which weakens MITM protection.
 
 ### HTTP API
 
@@ -241,6 +244,10 @@ esp_wifi_service_prov_http_config_t http_cfg = {
     },
 };
 ```
+
+### Network provisioning
+
+`CONFIG_WIFI_SERVICE_PROV_NETWORK_ENABLE` builds an optional agent that wraps the Component Registry `espressif/network_provisioning` manager (`network_prov_mgr_*`). `esp_wifi_service_prov_network_create()` selects the transport scheme (SoftAP or BLE), the security version (0, 1, or 2), the proof of possession for version 1, the SRP username/password or salt/verifier for version 2, and the service name (SoftAP SSID or BLE device name, `PROV_XXXXXX` from the station MAC address when NULL). An accepted credential is added as an enabled profile with `default_priority` and marked last working, and the manager stops itself once the station gets an IP address. A rejected credential dispatches a provisioning error event and resets the manager state so the next credential can be applied in the same session. Start and stop go through `esp_wifi_service_start_provisioning()` / `esp_wifi_service_stop_provisioning()` like the other agents, and `esp_wifi_service_prov_network_destroy()` releases the manager, the `IP_EVENT_STA_GOT_IP` handler and the SoftAP netif it created, keeping the instance while the manager is running so the call can be retried. A scheme or security version that is not compiled fails with `ESP_ERR_NOT_SUPPORTED`.
 
 ### Custom Provisioning Flow
 

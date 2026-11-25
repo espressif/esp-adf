@@ -149,7 +149,7 @@ static void wifi_prov_http_cjson_init_hooks(void)
 static void wifi_prov_http_periodic_scan_timer_cb(void *arg)
 {
     wifi_prov_http_t *prov = (wifi_prov_http_t *)arg;
-    if (!prov || !prov->started) {
+    if (!prov || !prov->started || prov->peer_connected) {
         return;
     }
     esp_err_t err = esp_wifi_service_scan_request(prov->base.scan_agent, NULL, wifi_prov_http_scan_done, prov);
@@ -166,11 +166,13 @@ static esp_err_t wifi_prov_http_start_periodic_scan(wifi_prov_http_t *prov)
     if (prov->scan_started) {
         return ESP_OK;
     }
-    esp_err_t ret = esp_wifi_service_scan_request(prov->base.scan_agent, NULL, wifi_prov_http_scan_done, prov);
-    if (ret != ESP_OK) {
-        ESP_LOGW(TAG, "Kick periodic scan failed: %s", esp_err_to_name(ret));
+    if (!prov->peer_connected) {
+        esp_err_t ret = esp_wifi_service_scan_request(prov->base.scan_agent, NULL, wifi_prov_http_scan_done, prov);
+        if (ret != ESP_OK) {
+            ESP_LOGW(TAG, "Kick periodic scan failed: %s", esp_err_to_name(ret));
+        }
     }
-    ret = esp_timer_start_periodic(prov->scan_timer, (uint64_t)HTTP_SCAN_PERIOD_MS * 1000ULL);
+    esp_err_t ret = esp_timer_start_periodic(prov->scan_timer, (uint64_t)HTTP_SCAN_PERIOD_MS * 1000ULL);
     if (ret == ESP_OK) {
         prov->scan_started = true;
     }
@@ -615,7 +617,7 @@ post_response:
                      ssid, esp_err_to_name(dispatch_ret));
         }
     }
-    if (resume_scan && prov->started && prov->peer_connected) {
+    if (resume_scan && prov->started) {
         wifi_prov_http_start_periodic_scan(prov);
     }
     return send_ret;
@@ -901,6 +903,7 @@ static void http_on_wifi_event(void *arg, esp_event_base_t base, int32_t id, voi
             uint32_t prev = prov->ap_sta_count++;
             if (prev == 0) {
                 prov->peer_connected = true;
+                esp_wifi_service_scan_remove_cb(prov->base.scan_agent, wifi_prov_http_scan_done);
                 esp_wifi_service_prov_dispatch_event(&prov->base, ESP_WIFI_SERVICE_PROV_EVT_PEER_CONNECTED, NULL);
             }
             return;
@@ -909,7 +912,6 @@ static void http_on_wifi_event(void *arg, esp_event_base_t base, int32_t id, voi
             if (prov->ap_sta_count > 0 && --prov->ap_sta_count == 0) {
                 prov->peer_connected = false;
                 esp_wifi_service_prov_dispatch_event(&prov->base, ESP_WIFI_SERVICE_PROV_EVT_PEER_DISCONNECTED, NULL);
-                wifp_prov_http_stop_periodic_scan(prov);
                 http_close_all_sessions(prov);
             }
             return;

@@ -25,7 +25,7 @@
     .ssid-block .hint{display:block;font-weight:400;font-size:.85rem;color:#444;margin:.2rem 0 .35rem;}
     .scan-choice-wrap{margin:.75rem 0 1rem;}
     .scan-choice-wrap h3{margin:.5rem 0;font-size:1.05rem;}
-    .scan-choice-list{display:flex;flex-direction:column;gap:.35rem;}
+    .scan-choice-list{display:flex;flex-direction:column;gap:.35rem;max-height:45vh;overflow-y:auto;}
     .scan-choice-btn{display:block;width:100%;text-align:left;padding:.65rem .75rem;border:1px solid #ccc;border-radius:.35rem;background:#f8f8f8;font-size:1rem;cursor:pointer;}
     .scan-choice-btn:active{background:#e8e8e8;}
     .scan-choice-btn.is-selected{border-color:#06c;background:#eaf3ff;}
@@ -37,12 +37,19 @@
 </head>
 <body>
   <h2>Wi-Fi setup</h2>
-  <p class="hint">Connect keeps you on this page (needs JavaScript). Nearby network choices refresh automatically every 10 seconds; you can still type SSID manually.</p>
+  <p class="hint">Tap a network in the list above the form to select it, then type its password below. The list refreshes every 10 seconds; you can still type the SSID manually.</p>
+
+  <div class="scan-choice-wrap">
+    <h3>Nearby networks</h3>
+    <p class="hint">Tap a network to fill the SSID below and focus its password field (or Connect for an open network). List refreshes every 10 seconds.</p>
+    <div id="scan_choices_status"></div>
+    <div id="scan_choices" class="scan-choice-list"></div>
+  </div>
 
   <form id="prov_form" method="post" action="/prov/profiles">
     <label class="ssid-block" for="ssid_input">Network name (SSID)
-      <span class="hint">Pick a network from the list below, or type SSID manually.</span>
-      <input name="ssid" id="ssid_input" type="text" required autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="SSID (select below or type here)">
+      <span class="hint">Pick a network from the list above, or type SSID manually.</span>
+      <input name="ssid" id="ssid_input" type="text" required autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="SSID (select above or type here)">
     </label>
 
     <label class="pwd-lbl" for="prov_password">Password (empty for open network)</label>
@@ -64,13 +71,6 @@
   </form>
 
   <div class="status-wrap"><h3>Status</h3><pre id="status_box"></pre></div>
-
-  <div class="scan-choice-wrap">
-    <h3>Nearby networks</h3>
-    <p class="hint">Tap one network to fill SSID automatically. List refreshes every 10 seconds.</p>
-    <div id="scan_choices_status"></div>
-    <div id="scan_choices" class="scan-choice-list"></div>
-  </div>
 
   <h3>Saved networks</h3>
   <table>
@@ -176,6 +176,16 @@
         btn.textContent = lock + ' ' + v + ' (' + a.rssi + ' dBm, ch ' + (a.channel || 0) + ')';
         btn.onclick = function() {
           selectSsid(v);
+          var pw = document.getElementById('prov_password');
+          var sb = document.getElementById('prov_submit');
+
+          if (a.encrypted === false) {
+            if (sb) {
+              sb.focus();
+            }
+          } else if (pw) {
+            pw.focus();
+          }
         };
 
         list.appendChild(btn);
