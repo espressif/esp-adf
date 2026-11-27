@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <stdint.h>
+
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
 #include "freertos/task.h"
@@ -18,8 +20,6 @@
 #include "network_mgr.h"
 #include "power_mgr.h"
 #include "wakeup_mgr.h"
-
-static const char *TAG = "WAKEUP_MGR";
 
 #define DEFAULT_UART_NUM       CONFIG_ESP_CONSOLE_UART_NUM
 #define UART_WAKEUP_THRESHOLD  3
@@ -36,9 +36,18 @@ static const char *TAG = "WAKEUP_MGR";
 #define GPIO_WAKEUP_INACTIVE_LEVEL  0
 #endif  /* CONFIG_EXAMPLE_GPIO_WAKEUP_LEVEL_LOW */
 
+typedef enum {
+    WAKEUP_RES_GPIO_ENABLED   = (1U << 0),
+    WAKEUP_RES_GPIO_ISR_ADDED = (1U << 1),
+    WAKEUP_RES_UART_ENABLED   = (1U << 2),
+} wakeup_res_bit_t;
+
+static const char *TAG = "WAKEUP_MGR";
+
 static esp_timer_handle_t s_wakeup_timer;
 static QueueHandle_t s_uart_event_queue;
 static TaskHandle_t s_uart_wakeup_task_handle;
+static uint32_t s_wakeup_res_bits;
 
 static void wakeup_timer_cb(void *arg)
 {
@@ -48,29 +57,6 @@ static void wakeup_timer_cb(void *arg)
     }
     ESP_LOGI(TAG, "Wakeup event: timer");
     xEventGroupSetBits(app_ctx->wakeup_event, WAKEUP_TIMER_BIT);
-}
-
-esp_err_t wakeup_mgr_wakeup_source_name(EventBits_t bits, const char **name)
-{
-    ESP_GMF_CHECK(TAG, name != NULL, return ESP_ERR_INVALID_ARG, "Wakeup source name buffer is NULL");
-    if (bits & WAKEUP_MQTT_BIT) {
-        *name = "MQTT";
-        return ESP_OK;
-    }
-    if (bits & WAKEUP_TIMER_BIT) {
-        *name = "TIMER";
-        return ESP_OK;
-    }
-    if (bits & WAKEUP_GPIO_BIT) {
-        *name = "GPIO";
-        return ESP_OK;
-    }
-    if (bits & WAKEUP_UART_BIT) {
-        *name = "UART";
-        return ESP_OK;
-    }
-    *name = "UNKNOWN";
-    return ESP_OK;
 }
 
 static void arm_timer_wakeup(void)
@@ -132,6 +118,7 @@ static esp_err_t configure_gpio_wakeup(power_save_context_t *app_ctx)
     ESP_GMF_RET_ON_ERROR(TAG, gpio_config(&io_conf), return err_rc_, "Failed to configure GPIO");
     ESP_GMF_RET_ON_ERROR(TAG, gpio_wakeup_enable(CONFIG_EXAMPLE_GPIO_WAKEUP_NUM, GPIO_WAKEUP_INTR_TYPE),
                          return err_rc_, "Failed to enable GPIO wakeup");
+    s_wakeup_res_bits |= WAKEUP_RES_GPIO_ENABLED;
     ESP_GMF_RET_ON_ERROR(TAG, esp_sleep_enable_gpio_wakeup(), return err_rc_, "Failed to enable sleep GPIO wakeup");
     gpio_sleep_sel_dis(CONFIG_EXAMPLE_GPIO_WAKEUP_NUM);
     ESP_LOGI(TAG, "Waiting for GPIO%d to become inactive (level=%d)...",
@@ -151,6 +138,7 @@ static esp_err_t configure_gpio_wakeup(power_save_context_t *app_ctx)
     }
     ESP_GMF_RET_ON_ERROR(TAG, gpio_isr_handler_add(CONFIG_EXAMPLE_GPIO_WAKEUP_NUM, gpio_wakeup_isr, app_ctx),
                          return err_rc_, "Failed to add GPIO ISR handler");
+    s_wakeup_res_bits |= WAKEUP_RES_GPIO_ISR_ADDED;
     ESP_LOGI(TAG, "GPIO wakeup enabled, gpio=%d, active level=%d",
              CONFIG_EXAMPLE_GPIO_WAKEUP_NUM, GPIO_WAKEUP_ACTIVE_LEVEL);
 #else
@@ -230,6 +218,7 @@ static esp_err_t configure_uart_wakeup(power_save_context_t *app_ctx)
                          "Failed to set UART wakeup threshold");
     ESP_GMF_RET_ON_ERROR(TAG, esp_sleep_enable_uart_wakeup(DEFAULT_UART_NUM), return err_rc_,
                          "Failed to enable UART wakeup");
+    s_wakeup_res_bits |= WAKEUP_RES_UART_ENABLED;
     gpio_sleep_sel_dis(U0RXD_GPIO_NUM);
     gpio_sleep_sel_dis(U0TXD_GPIO_NUM);
     BaseType_t created = xTaskCreate(uart_wakeup_task, "uart_wakeup_task", 4096, app_ctx, 5,
@@ -240,6 +229,29 @@ static esp_err_t configure_uart_wakeup(power_save_context_t *app_ctx)
     ESP_LOGI(TAG, "UART wakeup disabled by config");
     (void)app_ctx;
 #endif  /* CONFIG_EXAMPLE_ENABLE_UART_WAKEUP */
+    return ESP_OK;
+}
+
+esp_err_t wakeup_mgr_wakeup_source_name(EventBits_t bits, const char **name)
+{
+    ESP_GMF_CHECK(TAG, name != NULL, return ESP_ERR_INVALID_ARG, "Wakeup source name buffer is NULL");
+    if (bits & WAKEUP_MQTT_BIT) {
+        *name = "MQTT";
+        return ESP_OK;
+    }
+    if (bits & WAKEUP_TIMER_BIT) {
+        *name = "TIMER";
+        return ESP_OK;
+    }
+    if (bits & WAKEUP_GPIO_BIT) {
+        *name = "GPIO";
+        return ESP_OK;
+    }
+    if (bits & WAKEUP_UART_BIT) {
+        *name = "UART";
+        return ESP_OK;
+    }
+    *name = "UNKNOWN";
     return ESP_OK;
 }
 
@@ -309,14 +321,23 @@ void wakeup_mgr_deinit(power_save_context_t *app_ctx)
         s_wakeup_timer = NULL;
     }
 #if CONFIG_EXAMPLE_ENABLE_GPIO_WAKEUP
-    gpio_isr_handler_remove(CONFIG_EXAMPLE_GPIO_WAKEUP_NUM);
-    gpio_wakeup_disable(CONFIG_EXAMPLE_GPIO_WAKEUP_NUM);
+    if (s_wakeup_res_bits & WAKEUP_RES_GPIO_ISR_ADDED) {
+        gpio_isr_handler_remove(CONFIG_EXAMPLE_GPIO_WAKEUP_NUM);
+        s_wakeup_res_bits &= ~WAKEUP_RES_GPIO_ISR_ADDED;
+    }
+    if (s_wakeup_res_bits & WAKEUP_RES_GPIO_ENABLED) {
+        gpio_wakeup_disable(CONFIG_EXAMPLE_GPIO_WAKEUP_NUM);
+        s_wakeup_res_bits &= ~WAKEUP_RES_GPIO_ENABLED;
+    }
 #endif  /* CONFIG_EXAMPLE_ENABLE_GPIO_WAKEUP */
 #if CONFIG_EXAMPLE_ENABLE_UART_WAKEUP
     if (s_uart_wakeup_task_handle) {
         vTaskDelete(s_uart_wakeup_task_handle);
         s_uart_wakeup_task_handle = NULL;
     }
-    esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_UART);
+    if (s_wakeup_res_bits & WAKEUP_RES_UART_ENABLED) {
+        esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_UART);
+        s_wakeup_res_bits &= ~WAKEUP_RES_UART_ENABLED;
+    }
 #endif  /* CONFIG_EXAMPLE_ENABLE_UART_WAKEUP */
 }

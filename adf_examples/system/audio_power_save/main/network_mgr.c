@@ -5,6 +5,7 @@
  */
 
 #include <inttypes.h>
+#include <stdio.h>
 #include <string.h>
 
 #include "freertos/FreeRTOS.h"
@@ -13,6 +14,7 @@
 #include "esp_event.h"
 #include "esp_gmf_err.h"
 #include "esp_log.h"
+#include "esp_mac.h"
 #include "esp_service.h"
 #include "esp_wifi.h"
 #include "esp_wifi_service.h"
@@ -23,17 +25,20 @@
 
 static const char *TAG = "NETWORK_MGR";
 
-#define WIFI_LISTEN_INTERVAL     10
-#define WIFI_CONNECT_WAIT_SEC    15
-#define WIFI_CONNECT_ATTEMPTS    3
-#define WIFI_CONNECT_PRIORITY    10
-#define WIFI_PROFILE_MAX_NUM     1
-#define MQTT_CONNECT_TIMEOUT_MS  10000
+#define WIFI_LISTEN_INTERVAL       10
+#define WIFI_CONNECT_WAIT_SEC      15
+#define WIFI_CONNECT_ATTEMPTS      3
+#define WIFI_CONNECT_PRIORITY      10
+#define WIFI_PROFILE_MAX_NUM       1
+#define MQTT_CONNECT_TIMEOUT_MS    20000
+#define MQTT_RECONNECT_TIMEOUT_MS  1500
+#define DEVICE_WAKE_TOPIC_MAX_LEN  128
 
 static esp_mqtt_client_handle_t s_mqtt_client;
 static esp_wifi_service_t *s_wifi_service;
 static esp_wifi_service_profile_mgr_t s_profile_manager;
 static esp_config_storage_t s_wifi_profile_storage;
+static char s_device_wake_topic[DEVICE_WAKE_TOPIC_MAX_LEN];
 
 static esp_config_storage_nvs_t s_wifi_profile_store = {
     .nvs_namespace = "audio_ps_wifi",
@@ -55,15 +60,17 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
 
     switch ((esp_mqtt_event_id_t)event_id) {
         case MQTT_EVENT_CONNECTED:
-            ESP_LOGI(TAG, "MQTT connected, broker=%s, keepalive=%d s", CONFIG_EXAMPLE_MQTT_BROKER_URI,
-                     CONFIG_EXAMPLE_MQTT_KEEPALIVE);
-            esp_mqtt_client_subscribe(client, CONFIG_EXAMPLE_MQTT_WAKE_TOPIC, 0);
+            ESP_LOGI(TAG, "MQTT connected, broker=%s, keepalive=%d s, wake_topic=%s",
+                     CONFIG_EXAMPLE_MQTT_BROKER_URI, CONFIG_EXAMPLE_MQTT_KEEPALIVE,
+                     s_device_wake_topic);
+            esp_mqtt_client_subscribe(client, s_device_wake_topic, 1);
             esp_mqtt_client_publish(client, CONFIG_EXAMPLE_MQTT_STATUS_TOPIC, "audio_power_save_ready", 0, 0, 0);
             xEventGroupSetBits(app_ctx->wakeup_event, MQTT_CONNECTED_BIT);
             break;
         case MQTT_EVENT_DATA:
             if (app_ctx != NULL && app_ctx->waiting_for_wakeup &&
-                mqtt_topic_matches(event, CONFIG_EXAMPLE_MQTT_WAKE_TOPIC)) {
+                s_device_wake_topic[0] != '\0' &&
+                mqtt_topic_matches(event, s_device_wake_topic)) {
                 ESP_LOGI(TAG, "Wakeup event: mqtt, topic=%.*s, data=%.*s", event->topic_len, event->topic,
                          event->data_len, event->data);
                 xEventGroupSetBits(app_ctx->wakeup_event, WAKEUP_MQTT_BIT);
@@ -193,9 +200,25 @@ esp_err_t network_mgr_start_mqtt(power_save_context_t *app_ctx)
 {
     ESP_GMF_CHECK(TAG, app_ctx != NULL && app_ctx->wakeup_event != NULL, return ESP_ERR_INVALID_ARG,
                   "Invalid context");
+#if CONFIG_EXAMPLE_MQTT_WAKE_TOPIC_APPEND_MAC
+    uint8_t mac[6] = {0};
+    if (esp_read_mac(mac, ESP_MAC_WIFI_STA) == ESP_OK) {
+        snprintf(s_device_wake_topic, sizeof(s_device_wake_topic),
+                 "%s/%02x%02x%02x%02x%02x%02x", CONFIG_EXAMPLE_MQTT_WAKE_TOPIC,
+                 mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    } else {
+        snprintf(s_device_wake_topic, sizeof(s_device_wake_topic), "%s",
+                 CONFIG_EXAMPLE_MQTT_WAKE_TOPIC);
+    }
+#else
+    snprintf(s_device_wake_topic, sizeof(s_device_wake_topic), "%s",
+             CONFIG_EXAMPLE_MQTT_WAKE_TOPIC);
+#endif  /* CONFIG_EXAMPLE_MQTT_WAKE_TOPIC_APPEND_MAC */
+
     esp_mqtt_client_config_t mqtt_cfg = {
         .broker.address.uri = CONFIG_EXAMPLE_MQTT_BROKER_URI,
         .session.keepalive = CONFIG_EXAMPLE_MQTT_KEEPALIVE,
+        .network.reconnect_timeout_ms = MQTT_RECONNECT_TIMEOUT_MS,
     };
 
     s_mqtt_client = esp_mqtt_client_init(&mqtt_cfg);

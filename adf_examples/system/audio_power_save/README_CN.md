@@ -125,6 +125,7 @@ idf.py menuconfig
 - `Wi-Fi Configuration` → `WiFi Password`
 - `MQTT Configuration` → `MQTT broker URI`
 - `MQTT Configuration` → `MQTT wakeup topic`
+- `MQTT Configuration` → `Append Wi-Fi STA MAC suffix to MQTT wakeup topic`
 - `MQTT Configuration` → `MQTT status topic`
 - `MQTT Configuration` → `MQTT keepalive interval in seconds`
 - `Power Management Configuration` → `Maximum CPU frequency in MHz`
@@ -185,7 +186,7 @@ W (1805) wifi:Haven't to connect to a suitable AP now!
 I (1805) NETWORK_MGR: STA_CONFIG: listen_interval=10
 W (1809) wifi:Password length matches WPA2 standards, authmode threshold changes from OPEN to WPA2
 I (4440) NETWORK_MGR: Wi-Fi power save mode: WIFI_PS_NONE, reason: Wi-Fi connected
-I (5182) NETWORK_MGR: MQTT connected, broker=mqtt://broker.emqx.io, keepalive=30 s
+I (5182) NETWORK_MGR: MQTT connected, broker=mqtt://broker.emqx.io, keepalive=30 s, wake_topic=/gmf/audio_power_save/wakeup
 I (5186) NETWORK_MGR: Wi-Fi power save mode: WIFI_PS_NONE, reason: prepare wakeup sources
 I (5187) AUDIO_POWER_SAVE: [ 3 ] Configure wakeup sources
 I (5192) WAKEUP_MGR: Waiting for GPIO0 to become inactive (level=1)...
