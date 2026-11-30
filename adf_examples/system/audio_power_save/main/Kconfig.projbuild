@@ -30,6 +30,14 @@ menu "Example Configuration"
             help
                 Messages received on this topic are treated as MQTT wakeup events.
 
+        config EXAMPLE_MQTT_WAKE_TOPIC_APPEND_MAC
+            bool "Append Wi-Fi STA MAC suffix to MQTT wakeup topic"
+            default n
+            help
+                Append the device Wi-Fi STA MAC hex suffix to EXAMPLE_MQTT_WAKE_TOPIC
+                and subscribe only to that per-device topic so concurrent devices on
+                the same broker do not wake each other.
+
         config EXAMPLE_MQTT_STATUS_TOPIC
             string "MQTT status topic"
             default "/gmf/audio_power_save/status"
