@@ -32,7 +32,7 @@
 - Used a point lookup for single-item imports and a batch-sized borrowed-URL index for batches, scanning the catalog once without retaining copies of its URLs
 - Rebuilt staging lazily after successful saves so staging refresh failure cannot retroactively fail an already committed operation
 - Unified media-library initialization cleanup and wrapped component code to 120 columns
-- Declared the component license and ESP-IDF >=5.4 requirement in the manifest, made cJSON a private dependency, and added the missing `<stdint.h>` include
+- Declared the ESP-IDF >=5.4 requirement in the manifest, excluded `test_apps/` from the component archive, made cJSON a private dependency, and added the missing `<stdint.h>` include
 
 ### Docs
 

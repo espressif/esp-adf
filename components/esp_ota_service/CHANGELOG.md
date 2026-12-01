@@ -29,7 +29,7 @@
 
 - Documented thread safety, the stop / destroy ordering, resume-record lifetime, accepted version formats and the event contract in `README.md`, `README_CN.md`, user guides and `esp_ota_service.h`
 - Added regression tests in `test_apps` covering session restart, PAUSED list replacement, non-blocking `check_update` and busy-state rejection, multi-item verifier halt, resume with a verifier, MCP schema/bounds/cache, and unit checks for version parsing, checkers, verifiers and the data target
-- Declared `license: LicenseRef-Espressif-Modified-MIT` and excluded `test_apps/` and `tools/esp_at_esp32c6/` bridge binaries from the component archive
+- Excluded `test_apps/` and `tools/esp_at_esp32c6/` bridge binaries from the component archive
 - Required `esp_service` `~1.0.0-beta1`
 
 ## v0.5.2~3
