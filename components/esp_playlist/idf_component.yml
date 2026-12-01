@@ -4,11 +4,14 @@ url: https://github.com/espressif/esp-adf/tree/master/components/esp_playlist
 repository: https://github.com/espressif/esp-adf.git
 documentation: https://github.com/espressif/esp-adf/tree/master/components/esp_playlist#readme
 issues: https://github.com/espressif/esp-adf/issues
-license: "LicenseRef-Espressif-Modified-MIT"
 tags:
   - playlist
   - gmf
   - adf
+
+files:
+  exclude:
+    - "test_apps/**/*"
 
 dependencies:
   idf: ">=5.4"
