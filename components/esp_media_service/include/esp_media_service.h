@@ -99,7 +99,8 @@ typedef struct esp_media_service {
  *        once per instance (start/stop cycles may repeat; calling init more than
  *        once on the same instance is not supported). Must not run concurrently
  *        with other calls on the instance, and must not expose the object until
- *        init succeeds. On failure `media_ops` is cleared.
+ *        init succeeds. On failure `media_ops` is cleared, unless rolling back
+ *        the base service fails: then the object stays initialized.
  *
  * @param[in,out]  service  Media service object to initialize
  * @param[in]      config   Media service configuration
@@ -108,6 +109,7 @@ typedef struct esp_media_service {
  *       - ESP_OK                 On success
  *       - ESP_ERR_INVALID_ARG    service or config is NULL
  *       - ESP_ERR_INVALID_STATE  Called from an Event Hub dispatch callback
+ *       - ESP_ERR_NO_MEM         MCP name table is full (MCP enabled)
  *       - Others                 Error returned by esp_service_init()
  */
 esp_err_t esp_media_service_init(esp_media_service_t *service, const esp_media_service_config_t *config);
@@ -168,6 +170,13 @@ esp_err_t esp_media_service_get_provider(esp_service_t *service, esp_media_strea
  *
  *         Pass NULL provider to disconnect the sink stream
  *
+ * @note  The provider handle ({ops, ctx}) is copied by value; ctx stays owned by
+ *        the source, which must keep it valid until the sink is unlinked (do not
+ *        reset or destroy a linked source track manager). Sinks may reject the
+ *        call while running (for example ESP_ERR_INVALID_STATE): stop the sink
+ *        first. Call it from a control task, not concurrently with another
+ *        link/unlink of the same sink stream
+ *
  * @param[in]  service   Base media service handle
  * @param[in]  stream    Sink stream ID
  * @param[in]  provider  Provider handle to consume, or NULL to clear
@@ -217,7 +226,16 @@ esp_err_t esp_media_service_set_request(esp_service_t *service, esp_media_stream
  * @brief  Link a source stream to a sink stream
  *
  *         The sink request hints are applied to the source when supported, then
- *         the source provider is passed to the sink
+ *         the source provider is passed to the sink. When the sink provides no
+ *         request hints (get_request not implemented), a zero default request
+ *         (for example need_global_cache = false) is applied to the source.
+ *         ESP_ERR_INVALID_STATE from that reset is ignored so a busy source still
+ *         links; ESP_ERR_NO_MEM and any other error stop the link
+ *
+ * @note  The same rules as esp_media_service_set_provider() apply. Frames are
+ *        consumed, not copied, so a source stream should feed one sink at a time:
+ *        several sinks linked to it compete for the same frames. Linking may
+ *        reconfigure the source cache; do it while the source is stopped
  *
  * @param[in]  src_service   Source media service handle
  * @param[in]  src_stream    Source stream ID
@@ -237,6 +255,10 @@ esp_err_t esp_media_service_link(esp_service_t *src_service, esp_media_stream_id
  * @brief  Unlink a source stream from a sink stream
  *
  *         Clears the provider currently set on the sink stream
+ *
+ * @note  Only the sink side is changed: the source is not notified and keeps its
+ *        request hints and event callback state. The sink provider is cleared
+ *        without checking that it came from src_service; stop the sink first
  *
  * @param[in]  src_service   Source media service handle
  * @param[in]  src_stream    Source stream ID

@@ -37,7 +37,15 @@ esp_err_t esp_media_service_init(esp_media_service_t *service, const esp_media_s
         RET_FOR(ret, "Failed to init base service");
     }
 #if CONFIG_ESP_MEDIA_SERVICE_MCP_ENABLE
-    esp_media_service_mcp_on_init(&service->base);
+    ret = esp_media_service_mcp_on_init(&service->base);
+    if (ret != ESP_OK) {
+        esp_err_t deinit_ret = esp_service_deinit(&service->base);
+        if (deinit_ret != ESP_OK) {
+            RET_FOR(deinit_ret, "Failed to roll back base service after MCP register failure");
+        }
+        service->media_ops = NULL;
+        RET_FOR(ret, "Failed to track media service for MCP");
+    }
 #endif  /* CONFIG_ESP_MEDIA_SERVICE_MCP_ENABLE */
     return ESP_OK;
 }
@@ -70,7 +78,8 @@ esp_err_t esp_media_service_get_role(esp_service_t *service, esp_media_role_t *o
     return ESP_OK;
 }
 
-esp_err_t esp_media_service_get_provider(esp_service_t *service, esp_media_stream_id_t stream, esp_media_provider_t *out_provider)
+esp_err_t esp_media_service_get_provider(esp_service_t *service, esp_media_stream_id_t stream,
+                                         esp_media_provider_t *out_provider)
 {
     if (service == NULL || out_provider == NULL) {
         RET_FOR(ESP_ERR_INVALID_ARG, "Invalid args service:%p out_provider:%p",
@@ -85,7 +94,8 @@ esp_err_t esp_media_service_get_provider(esp_service_t *service, esp_media_strea
     return ESP_OK;
 }
 
-esp_err_t esp_media_service_set_provider(esp_service_t *service, esp_media_stream_id_t stream, const esp_media_provider_t *provider)
+esp_err_t esp_media_service_set_provider(esp_service_t *service, esp_media_stream_id_t stream,
+                                         const esp_media_provider_t *provider)
 {
     if (service == NULL || (provider != NULL && provider->ops == NULL)) {
         RET_FOR(ESP_ERR_INVALID_ARG, "Invalid args service:%p provider:%p",
@@ -175,7 +185,21 @@ esp_err_t esp_media_service_link(esp_service_t *src_service, esp_media_stream_id
             RET_FOR(set_ret, "Failed to apply sink request to source ret:%s",
                     esp_err_to_name(set_ret));
         }
-    } else if (request_ret != ESP_ERR_NOT_SUPPORTED) {
+    } else if (request_ret == ESP_ERR_NOT_SUPPORTED) {
+        /* Sink has no requests: reset the source to defaults so a request left by a
+         * previous sink (e.g. global cache) does not leak into this link. A source
+         * that is busy (ESP_ERR_INVALID_STATE) keeps linking as before. A failure
+         * that drops queues, such as ESP_ERR_NO_MEM, must not bind that source. */
+        esp_media_service_request_t default_request = {0};
+        esp_err_t set_ret = esp_media_service_set_request(src_service, src_stream, &default_request);
+        if (set_ret == ESP_ERR_INVALID_STATE) {
+            ESP_LOGW(TAG, "Source kept previous request, default not applied ret:%s",
+                     esp_err_to_name(set_ret));
+        } else if (set_ret != ESP_OK && set_ret != ESP_ERR_NOT_SUPPORTED) {
+            RET_FOR(set_ret, "Failed to apply default request to source ret:%s",
+                    esp_err_to_name(set_ret));
+        }
+    } else {
         RET_FOR(request_ret, "Failed to get sink request ret:%s", esp_err_to_name(request_ret));
     }
 

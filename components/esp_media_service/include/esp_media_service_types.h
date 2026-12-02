@@ -83,7 +83,7 @@ typedef struct {
     size_t                  size;       /*!< Payload size in bytes */
     int64_t                 pts;        /*!< Presentation timestamp in ms */
     int64_t                 dts;        /*!< Decode timestamp in ms, or pts when not separate */
-    uint32_t                flags;      /*!< Codec/container-specific frame flags, check ESP_MEDIA_FRAME_FLAG_XXX for details */
+    uint32_t                flags;      /*!< Codec/container-specific frame flags, see ESP_MEDIA_FRAME_FLAG_XXX */
     void                   *user_data;  /*!< Optional owner-specific metadata */
 } esp_media_frame_t;
 
@@ -93,7 +93,7 @@ typedef struct {
 typedef enum {
     ESP_MEDIA_PROVIDER_EVENT_TRACK_ADDED   = 1,  /*!< New track is available */
     ESP_MEDIA_PROVIDER_EVENT_TRACK_UPDATED = 2,  /*!< Existing track metadata changed */
-    ESP_MEDIA_PROVIDER_EVENT_TRACK_REMOVED = 3,  /*!< Track is no longer available */
+    ESP_MEDIA_PROVIDER_EVENT_TRACK_REMOVED = 3,  /*!< Track is no longer fed; index and info stay valid */
     ESP_MEDIA_PROVIDER_EVENT_TRACKS_ABORT  = 4,  /*!< All tracks aborted; info is NULL */
 } esp_media_provider_event_t;
 
@@ -110,13 +110,20 @@ typedef void (*esp_media_provider_event_cb_t)(esp_media_provider_event_t event, 
  * @brief  Provider operations implemented by a source/provider
  */
 typedef struct {
-    esp_err_t (*get_track_num)(void *ctx, uint16_t *out_num);                                  /*!< Get available track count */
-    esp_err_t (*get_track_info)(void *ctx, uint16_t index, esp_media_track_info_t *out_info);  /*!< Get track metadata by index */
-    esp_err_t (*set_event_cb)(void *ctx, esp_media_provider_event_cb_t cb, void *event_ctx);   /*!< Register dynamic track event callback */
-    esp_err_t (*acquire_frame)(void *ctx, esp_media_frame_t *out_frame, uint32_t timeout_ms);  /*!< Acquire a frame without copying payload */
-    esp_err_t (*read_frame)(void *ctx, esp_media_frame_t *out_frame, uint32_t timeout_ms);     /*!< Read a frame into caller-provided storage */
-    esp_err_t (*release_frame)(void *ctx, esp_media_frame_t *frame);                           /*!< Release an acquired frame */
-    esp_err_t (*abort)(void *ctx);                                                             /*!< Abort from sink: will wakeup source side write blocking */
+    /** Get available track count */
+    esp_err_t (*get_track_num)(void *ctx, uint16_t *out_num);
+    /** Get track metadata by index */
+    esp_err_t (*get_track_info)(void *ctx, uint16_t index, esp_media_track_info_t *out_info);
+    /** Register dynamic track event callback */
+    esp_err_t (*set_event_cb)(void *ctx, esp_media_provider_event_cb_t cb, void *event_ctx);
+    /** Acquire a frame without copying payload */
+    esp_err_t (*acquire_frame)(void *ctx, esp_media_frame_t *out_frame, uint32_t timeout_ms);
+    /** Read a frame into caller-provided storage */
+    esp_err_t (*read_frame)(void *ctx, esp_media_frame_t *out_frame, uint32_t timeout_ms);
+    /** Release an acquired frame */
+    esp_err_t (*release_frame)(void *ctx, esp_media_frame_t *frame);
+    /** Abort from sink: will wakeup source side write blocking */
+    esp_err_t (*abort)(void *ctx);
 } esp_media_provider_ops_t;
 
 /**
