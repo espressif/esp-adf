@@ -10,6 +10,7 @@
 #include <stdbool.h>
 #include <stdatomic.h>
 
+#include "freertos/FreeRTOS.h"
 #include "esp_gmf_data_queue.h"
 #include "esp_media_track_mngr.h"
 
@@ -27,10 +28,13 @@ typedef struct {
 } track_frame_node_t;
 
 typedef struct {
-    esp_media_track_info_t        info;           /*!< Media track information */
+    esp_media_track_info_t        info;           /*!< Track information seen by the consumer (guarded by info_lock) */
+    esp_media_track_info_t        pending_info;   /*!< Last track information queued by the writer (writer only) */
     esp_gmf_data_queue_t         *queue;          /*!< Data queue to store media data */
     _Atomic(track_frame_node_t *) write_node;     /*!< Current write node */
+    _Atomic(void *)               write_owner;    /*!< Task that acquired write_node (holds the queue write lock) */
     _Atomic(track_frame_node_t *) read_node;      /*!< Current read node */
+    _Atomic bool                  reading;        /*!< A reader owns this read queue between reserve and hold */
     esp_media_track_cache_type_t  cache_type;     /*!< Cache type */
     uint16_t                      addr_align;     /*!< Frame address alignment */
     uint16_t                      size_align;     /*!< Frame size alignment */
@@ -39,6 +43,12 @@ typedef struct {
     void                         *release_ctx;    /*!< User frame release context */
 } media_track_t;
 
+enum {
+    TRACK_MNGR_ABORT_PHASE_IDLE = 0,  /*!< No abort, queues may be used */
+    TRACK_MNGR_ABORT_PHASE_RUNNING,   /*!< Abort started; holders still inside queues */
+    TRACK_MNGR_ABORT_PHASE_DONE,      /*!< Holders left; queues are safe to destroy */
+};
+
 struct esp_media_track_mngr {
     media_track_t                 *tracks;             /*!< Media tracks */
     uint16_t                       max_track_num;      /*!< Maximum track number */
@@ -46,13 +56,38 @@ struct esp_media_track_mngr {
     esp_gmf_data_queue_t          *global_queue;       /*!< Global frame cache data queue for multiple tracks */
     bool                           use_global_cache;   /*!< Whether use global cache or not */
     size_t                         global_cache_size;  /*!< Global cache size */
-    esp_media_provider_event_cb_t  event_cb;           /*!< Media provider event callback */
-    void                          *event_ctx;          /*!< Media provider event context */
+    esp_media_provider_event_cb_t  event_cb;           /*!< Event callback; published with event_ctx under info_lock */
+    void                          *event_ctx;          /*!< Event context; published with event_cb under info_lock */
     _Atomic bool                   aborted;            /*!< Whether aborted or not */
+    _Atomic uint32_t               abort_phase;        /*!< TRACK_MNGR_ABORT_PHASE_* */
     void                          *abort_eg;           /*!< EventGroup: held-read released under abort */
+    portMUX_TYPE                   info_lock;          /*!< Guards track-info copies and the event callback pair */
 };
 
 #define TRACK_MNGR_ABORT_HELD_DONE  (1U << 0)
+
+/** Publish event_cb and event_ctx together. The callback is not called here. */
+static inline void track_mngr_set_event_cb(esp_media_track_mngr_t *mngr, esp_media_provider_event_cb_t cb,
+                                           void *event_ctx)
+{
+    portENTER_CRITICAL(&mngr->info_lock);
+    mngr->event_cb = cb;
+    mngr->event_ctx = event_ctx;
+    portEXIT_CRITICAL(&mngr->info_lock);
+}
+
+/** Call the published event callback outside info_lock. */
+static inline void track_mngr_emit_event(esp_media_track_mngr_t *mngr, esp_media_provider_event_t event,
+                                        const esp_media_track_info_t *info)
+{
+    portENTER_CRITICAL(&mngr->info_lock);
+    esp_media_provider_event_cb_t cb = mngr->event_cb;
+    void *event_ctx = mngr->event_ctx;
+    portEXIT_CRITICAL(&mngr->info_lock);
+    if (cb != NULL) {
+        cb(event, info, event_ctx);
+    }
+}
 
 static inline bool track_mngr_aborted(const esp_media_track_mngr_t *mngr)
 {
@@ -62,13 +97,20 @@ static inline bool track_mngr_aborted(const esp_media_track_mngr_t *mngr)
 static inline void track_mngr_set_aborted(esp_media_track_mngr_t *mngr, bool aborted)
 {
     atomic_store(&mngr->aborted, aborted);
+    if (!aborted) {
+        atomic_store(&mngr->abort_phase, TRACK_MNGR_ABORT_PHASE_IDLE);
+    }
 }
 
-/** First caller returns true and must complete abort; later callers skip. */
-static inline bool track_mngr_claim_abort(esp_media_track_mngr_t *mngr)
+/** Start abort if idle. False if one is already running or done. Winner calls track_mngr_complete_abort(). */
+static inline bool track_mngr_try_abort(esp_media_track_mngr_t *mngr)
 {
-    bool expected = false;
-    return atomic_compare_exchange_strong(&mngr->aborted, &expected, true);
+    uint32_t expected = TRACK_MNGR_ABORT_PHASE_IDLE;
+    if (!atomic_compare_exchange_strong(&mngr->abort_phase, &expected, TRACK_MNGR_ABORT_PHASE_RUNNING)) {
+        return false;
+    }
+    atomic_store(&mngr->aborted, true);
+    return true;
 }
 
 static inline track_frame_node_t *track_node_load(const _Atomic(track_frame_node_t *) *slot)
@@ -90,6 +132,23 @@ static inline bool track_node_try_hold(_Atomic(track_frame_node_t *) *slot, trac
 {
     track_frame_node_t *expected = NULL;
     return atomic_compare_exchange_strong(slot, &expected, node);
+}
+
+/** Reserve the read side of a track queue; only one reader may acquire from a queue at a time. */
+static inline bool track_try_reserve_read(media_track_t *track)
+{
+    bool expected = false;
+    return atomic_compare_exchange_strong(&track->reading, &expected, true);
+}
+
+static inline void track_release_read_reserve(media_track_t *track)
+{
+    atomic_store(&track->reading, false);
+}
+
+static inline bool track_read_reserved(const media_track_t *track)
+{
+    return atomic_load(&track->reading);
 }
 
 static inline uint32_t queue_timeout_ms(uint32_t timeout_ms)
@@ -116,7 +175,7 @@ static inline media_track_t *find_track_by_frame(const esp_media_track_mngr_t *m
             track_num++;
         }
     }
-    // When only one track return directly
+    // When only one track return directly; writers normalize frame.track_id to this track
     if (track_num == 1) {
         return &mngr->tracks[index];
     }
@@ -130,12 +189,13 @@ static inline esp_media_track_cache_type_t track_cache_type(const esp_media_trac
     return track->cache_type;
 }
 
-static esp_gmf_data_queue_t *track_queue(esp_media_track_mngr_t *mngr, media_track_t *track)
+static inline esp_gmf_data_queue_t *track_queue(esp_media_track_mngr_t *mngr, media_track_t *track)
 {
     return mngr->use_global_cache ? mngr->global_queue : track->queue;
 }
 
-static track_frame_node_t *acquire_frame_node(esp_gmf_data_queue_t *queue, int size, uint32_t timeout_ms, int *ret)
+static inline track_frame_node_t *acquire_frame_node(esp_gmf_data_queue_t *queue, int size, uint32_t timeout_ms,
+                                                     int *ret)
 {
     void *buffer = NULL;
     if (queue != NULL) {
@@ -155,7 +215,7 @@ static track_frame_node_t *acquire_frame_node(esp_gmf_data_queue_t *queue, int s
     return (track_frame_node_t *)buffer;
 }
 
-static uint8_t *node_payload(track_frame_node_t *node)
+static inline uint8_t *node_payload(track_frame_node_t *node)
 {
     return (uint8_t *)node + node->payload_offset;
 }
@@ -179,6 +239,14 @@ static inline esp_err_t wakeup_tracks(esp_media_track_mngr_t *mngr)
 void track_mngr_reset_data_queue(esp_media_track_mngr_t *mngr);
 
 /**
+ * @brief  Whether a consumer holds a frame or is about to take a queued one
+ *
+ *         Live callers of track_mngr_reset_data_queue() must see false first and
+ *         keep consumers paused while resetting.
+ */
+bool track_mngr_read_busy(esp_media_track_mngr_t *mngr);
+
+/**
  * @brief  Force-release held and queued USER-cache frames (reset / destroy)
  *
  *         Steals in-flight read_node. Not for live abort — that must wait for
@@ -187,11 +255,10 @@ void track_mngr_reset_data_queue(esp_media_track_mngr_t *mngr);
 void track_mngr_release_user_frames(esp_media_track_mngr_t *mngr);
 
 /**
- * @brief  Finish abort after claim_abort: wait for held reads, drain pending, wakeup
+ * @brief  Finish the abort started by track_mngr_try_abort and mark abort_phase done
  *
- *         If a consumer holds read_node, wait until provider_release clears it
- *         (that path also drains pending). If none held, drain pending here.
- *         Then wakeup queues (sets quit).
+ *         Wait until held reads are released, drain pending frames, wake blocked
+ *         queue users, then store TRACK_MNGR_ABORT_PHASE_DONE. Queues stay until then.
  */
 esp_err_t track_mngr_complete_abort(esp_media_track_mngr_t *mngr);
 

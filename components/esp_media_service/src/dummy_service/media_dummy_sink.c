@@ -119,6 +119,12 @@ esp_err_t media_dummy_sink_set_provider(esp_media_dummy_service_t *svc, esp_medi
     if (svc == NULL || stream >= svc->max_stream_num || svc->sink_streams == NULL) {
         return ESP_ERR_INVALID_ARG;
     }
+    /* The consume task reads the provider without a lock between acquire and release:
+     * only swap it while the sink is stopped and its task has exited. */
+    if (svc->running || svc->sink_task != NULL) {
+        ESP_LOGW(TAG, "Stop the sink before changing its provider stream:%u", (unsigned)stream);
+        return ESP_ERR_INVALID_STATE;
+    }
     if (provider == NULL) {
         memset(&svc->sink_streams[stream].provider, 0, sizeof(svc->sink_streams[stream].provider));
     } else {

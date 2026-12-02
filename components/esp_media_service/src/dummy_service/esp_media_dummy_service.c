@@ -168,7 +168,8 @@ esp_err_t esp_media_dummy_service_create(const esp_media_dummy_service_cfg_t *cf
     svc->role = cfg->role;
     svc->max_stream_num = cfg->max_stream_num;
 
-    const char *default_name = (cfg->role == ESP_MEDIA_ROLE_SRC) ? ESP_MEDIA_DUMMY_SERVICE_DEFAULT_SRC_NAME : ESP_MEDIA_DUMMY_SERVICE_DEFAULT_SINK_NAME;
+    const char *default_name = (cfg->role == ESP_MEDIA_ROLE_SRC) ? ESP_MEDIA_DUMMY_SERVICE_DEFAULT_SRC_NAME :
+                                                                   ESP_MEDIA_DUMMY_SERVICE_DEFAULT_SINK_NAME;
     const char *name = cfg->name ? cfg->name : default_name;
 
     esp_err_t ret = ESP_OK;

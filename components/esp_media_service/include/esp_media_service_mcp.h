@@ -97,11 +97,17 @@ esp_err_t esp_media_service_mcp_register(esp_service_manager_t *mgr);
 /**
  * @brief  Track a media service in the persistent MCP name table
  *
- *         Called automatically from esp_media_service_init() when MCP is enabled.
+ *         Called from esp_media_service_init() when MCP is enabled. A full table
+ *         fails the call and the service is not tracked.
  *
  * @param[in]  service  Media service base pointer
+ *
+ * @return
+ *       - ESP_OK               Tracked, or already present
+ *       - ESP_ERR_INVALID_ARG  service is NULL
+ *       - ESP_ERR_NO_MEM       The table is full
  */
-void esp_media_service_mcp_on_init(esp_service_t *service);
+esp_err_t esp_media_service_mcp_on_init(esp_service_t *service);
 
 /**
  * @brief  Remove a media service from the persistent MCP name table

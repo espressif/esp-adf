@@ -5,6 +5,7 @@
  * See LICENSE file for details.
  */
 
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
@@ -13,7 +14,7 @@
 #include "esp_check.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
-#include "freertos/semphr.h"
+#include "freertos/task.h"
 
 #include "esp_media_dummy_service.h"
 #include "esp_media_service.h"
@@ -33,31 +34,19 @@ typedef struct {
 
 static media_mcp_entry_t s_services[MEDIA_MCP_MAX_SERVICES];
 static size_t s_service_count;
-static SemaphoreHandle_t s_lock;
-static bool s_registered;
+static portMUX_TYPE s_table_lock = portMUX_INITIALIZER_UNLOCKED;
+static atomic_int s_reg_state;
 static esp_service_t s_placeholder;
 static bool s_placeholder_inited;
 
-static void ensure_lock(void)
-{
-    if (s_lock == NULL) {
-        s_lock = xSemaphoreCreateMutex();
-    }
-}
-
 static void lock(void)
 {
-    ensure_lock();
-    if (s_lock) {
-        xSemaphoreTake(s_lock, portMAX_DELAY);
-    }
+    portENTER_CRITICAL(&s_table_lock);
 }
 
 static void unlock(void)
 {
-    if (s_lock) {
-        xSemaphoreGive(s_lock);
-    }
+    portEXIT_CRITICAL(&s_table_lock);
 }
 
 esp_err_t esp_media_service_mcp_schema_get(const char **out_schema)
@@ -80,25 +69,26 @@ esp_err_t esp_media_dummy_service_mcp_schema_get(const char **out_schema)
     return ESP_OK;
 }
 
-void esp_media_service_mcp_on_init(esp_service_t *service)
+esp_err_t esp_media_service_mcp_on_init(esp_service_t *service)
 {
     if (service == NULL) {
-        return;
+        return ESP_ERR_INVALID_ARG;
     }
     lock();
     for (size_t i = 0; i < s_service_count; i++) {
         if (s_services[i].service == service) {
             unlock();
-            return;
+            return ESP_OK;
         }
     }
     if (s_service_count >= MEDIA_MCP_MAX_SERVICES) {
         unlock();
-        ESP_LOGW(TAG, "Media MCP service table full");
-        return;
+        ESP_LOGE(TAG, "Media MCP service table full");
+        return ESP_ERR_NO_MEM;
     }
     s_services[s_service_count++].service = service;
     unlock();
+    return ESP_OK;
 }
 
 void esp_media_service_mcp_on_deinit(esp_service_t *service)
@@ -123,18 +113,23 @@ static esp_service_t *find_service_by_name(const char *name)
     if (name == NULL || name[0] == '\0') {
         return NULL;
     }
+    /* Copy the pointers under the lock. esp_service_get_name() can log, so it stays outside. */
+    esp_service_t *snapshot[MEDIA_MCP_MAX_SERVICES];
+    size_t count = 0;
     lock();
-    esp_service_t *found = NULL;
-    for (size_t i = 0; i < s_service_count; i++) {
-        const char *svc_name = NULL;
-        if (esp_service_get_name(s_services[i].service, &svc_name) == ESP_OK &&
-            svc_name != NULL && strcmp(svc_name, name) == 0) {
-            found = s_services[i].service;
-            break;
-        }
+    count = s_service_count;
+    for (size_t i = 0; i < count; i++) {
+        snapshot[i] = s_services[i].service;
     }
     unlock();
-    return found;
+    for (size_t i = 0; i < count; i++) {
+        const char *svc_name = NULL;
+        if (esp_service_get_name(snapshot[i], &svc_name) == ESP_OK &&
+            svc_name != NULL && strcmp(svc_name, name) == 0) {
+            return snapshot[i];
+        }
+    }
+    return NULL;
 }
 
 static esp_err_t write_json_result(cJSON *json, char *result, size_t result_size)
@@ -260,7 +255,8 @@ static esp_err_t tool_link_or_unlink(bool do_link, const char *args, char *resul
         return ESP_ERR_NOT_FOUND;
     }
 
-    esp_err_t op_ret = do_link ? esp_media_service_link(src, src_stream, sink, sink_stream) : esp_media_service_unlink(src, src_stream, sink, sink_stream);
+    esp_err_t op_ret = do_link ? esp_media_service_link(src, src_stream, sink, sink_stream) :
+                                 esp_media_service_unlink(src, src_stream, sink, sink_stream);
     esp_err_t json_ret = write_simple_result(result, result_size,
                                              do_link ? "esp_media_service_link" : "esp_media_service_unlink",
                                              op_ret);
@@ -352,23 +348,36 @@ esp_err_t esp_media_service_mcp_register(esp_service_manager_t *mgr)
     if (mgr == NULL) {
         return ESP_ERR_INVALID_ARG;
     }
-    if (s_registered) {
-        return ESP_OK;
+    for (;;) {
+        int state = atomic_load(&s_reg_state);
+        if (state == 2) {
+            return ESP_OK;
+        }
+        int expected = 0;
+        if (atomic_compare_exchange_strong(&s_reg_state, &expected, 1)) {
+            break;
+        }
+        while (atomic_load(&s_reg_state) == 1) {
+            vTaskDelay(1);
+        }
     }
 
+    esp_err_t ret = ESP_OK;
     if (!s_placeholder_inited) {
         esp_service_config_t cfg = ESP_SERVICE_CONFIG_DEFAULT();
         cfg.name = "esp_media_mcp";
-        esp_err_t ret = esp_service_init(&s_placeholder, &cfg, NULL);
+        ret = esp_service_init(&s_placeholder, &cfg, NULL);
         if (ret != ESP_OK) {
+            atomic_store(&s_reg_state, 0);
             return ret;
         }
         s_placeholder_inited = true;
     }
 
     const char *schema = NULL;
-    esp_err_t ret = esp_media_service_mcp_schema_get(&schema);
+    ret = esp_media_service_mcp_schema_get(&schema);
     if (ret != ESP_OK) {
+        atomic_store(&s_reg_state, 0);
         return ret;
     }
 
@@ -381,9 +390,10 @@ esp_err_t esp_media_service_mcp_register(esp_service_manager_t *mgr)
     };
     ret = esp_service_manager_register(mgr, &reg);
     if (ret != ESP_OK) {
+        atomic_store(&s_reg_state, 0);
         return ret;
     }
-    s_registered = true;
+    atomic_store(&s_reg_state, 2);
     ESP_LOGI(TAG, "Media link/unlink MCP tools registered");
     return ESP_OK;
 }

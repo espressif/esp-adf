@@ -17,6 +17,7 @@
 #include "media_dummy_priv.h"
 
 void track_mngr_reset_data_queue(esp_media_track_mngr_t *mngr);
+bool track_mngr_read_busy(esp_media_track_mngr_t *mngr);
 
 static const char *TAG = "DUMMY_SRC";
 
@@ -447,7 +448,15 @@ static esp_err_t wrap_read_encoded_frame(media_dummy_src_stream_t *st, uint16_t 
         if (ret == ESP_ERR_TIMEOUT) {
             return ret;
         }
-        if (ret != ESP_OK || chunk.size == 0) {
+        /* Only skip frames that were dropped for size; abort (INVALID_STATE),
+         * NOT_SUPPORTED and other errors end the read instead of spinning. */
+        if (ret == ESP_ERR_INVALID_SIZE) {
+            continue;
+        }
+        if (ret != ESP_OK) {
+            return ret;
+        }
+        if (chunk.size == 0) {
             continue;
         }
         if (chunk.size > want) {
@@ -794,6 +803,7 @@ esp_err_t media_dummy_src_add_track(esp_media_dummy_service_t *svc, esp_media_st
     return install_provider_wrap(st);
 }
 
+/* Frees the provider context a linked sink may still hold. Caller unlinks first. */
 esp_err_t media_dummy_src_reset_tracks(esp_media_dummy_service_t *svc, esp_media_stream_id_t stream)
 {
     media_dummy_src_stream_t *st = src_stream(svc, stream);
@@ -845,6 +855,13 @@ esp_err_t media_dummy_src_sync_record(esp_media_dummy_service_t *svc, esp_media_
     media_dummy_src_stream_t *st = src_stream(svc, stream);
     if (st == NULL || st->mngr == NULL) {
         return ESP_ERR_INVALID_ARG;
+    }
+    /* The queue reset would steal a frame the consumer still uses: the downstream
+     * reader must be paused (documented), refuse when it visibly is not. */
+    if (track_mngr_read_busy(st->mngr)) {
+        ESP_LOGW(TAG, "Sync record refused: consumer holds or is reading a frame stream:%u",
+                 (unsigned)stream);
+        return ESP_ERR_INVALID_STATE;
     }
     track_mngr_reset_data_queue(st->mngr);
     st->start_time_us = 0;

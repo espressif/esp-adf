@@ -28,10 +28,6 @@ endif()
 
 if(CONFIG_ESP_MEDIA_SERVICE_MCP_ENABLE)
     list(APPEND srcs "src/mcp/esp_media_service_mcp.c")
-    list(APPEND embed_files
-        "src/mcp/esp_media_service_mcp.json"
-        "src/mcp/esp_media_dummy_service_mcp.json"
-    )
 endif()
 
 idf_component_register(
@@ -40,5 +36,11 @@ idf_component_register(
     PRIV_INCLUDE_DIRS "private_inc" "src/dummy_service"
     EMBED_FILES ${embed_files}
 )
+
+if(CONFIG_ESP_MEDIA_SERVICE_MCP_ENABLE)
+    # Schemas are used as C strings (cJSON_Parse): embed as TEXT so they are NUL-terminated
+    target_add_binary_data(${COMPONENT_LIB} "${CMAKE_CURRENT_LIST_DIR}/src/mcp/esp_media_service_mcp.json" TEXT)
+    target_add_binary_data(${COMPONENT_LIB} "${CMAKE_CURRENT_LIST_DIR}/src/mcp/esp_media_dummy_service_mcp.json" TEXT)
+endif()
 
 idf_component_optional_requires(PRIVATE json)

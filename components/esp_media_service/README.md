@@ -94,7 +94,7 @@ It supports two payload ownership modes:
 - `ESP_MEDIA_TRACK_CACHE_INTERNAL`: the manager copies and owns frame payload data.
 - `ESP_MEDIA_TRACK_CACHE_USER`: the manager queues frame metadata only; user-owned payloads are returned through `frame_release`.
 
-It also supports global cache, where all tracks share one arrival-order queue. This is useful for interleaved audio/video transports such as RTMP. Enable global cache before adding tracks.
+It also supports global cache, where all tracks share one arrival-order queue. This is useful for interleaved audio/video transports such as RTMP. Enable it in the manager config or with `esp_media_track_mngr_set_global_cache()`, which may also be called after tracks exist (for example on re-link); change the mode while the source is stopped.
 
 ## Implementing A Source Service
 
@@ -152,7 +152,7 @@ while (!sink->stop) {
 The media interfaces are designed so stop order is not fragile:
 
 - Source stop should call `esp_media_track_write_abort()` to notify downstream providers with `ESP_MEDIA_PROVIDER_EVENT_TRACKS_ABORT`.
-- Sink stop should set a local stop flag, call `esp_media_provider_abort()`, wait for tasks to exit, release acquired frames, and unlink.
+- Sink stop should set a local stop flag, call `esp_media_provider_abort()`, wait for tasks to exit, and unlink. Abort (like `esp_media_track_write_abort()`) blocks until every acquired frame is released, so consumer tasks must release held frames when they see the stop flag or an error return, and abort must not be called from a task that still holds a frame (release it first).
 - Unlink services before resetting or destroying a track manager that was shared through a link.
 - Do not reset or destroy a track manager while another task may still hold an acquired frame or block on its queue.
 

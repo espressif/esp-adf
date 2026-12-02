@@ -94,7 +94,7 @@ flowchart TD
 - `ESP_MEDIA_TRACK_CACHE_INTERNAL`：manager 复制并持有帧 payload 数据。
 - `ESP_MEDIA_TRACK_CACHE_USER`：manager 只缓存帧元数据；用户持有的 payload 会通过 `frame_release` 归还。
 
-它还支持 global cache，此时所有 track 共用一个按到达顺序排列的队列。这适用于 RTMP 等音视频交错传输场景。请在添加 track 前启用 global cache。
+它还支持 global cache，此时所有 track 共用一个按到达顺序排列的队列。这适用于 RTMP 等音视频交错传输场景。可在管理器配置中启用，也可调用 `esp_media_track_mngr_set_global_cache()`，该接口在 track 已存在时（例如重新链接）同样可用；请在 source 停止时切换模式。
 
 ## 实现源服务
 
@@ -152,7 +152,7 @@ while (!sink->stop) {
 媒体接口的设计降低了停止顺序的脆弱性：
 
 - 源服务停止时应调用 `esp_media_track_write_abort()`，通过 `ESP_MEDIA_PROVIDER_EVENT_TRACKS_ABORT` 通知下游 provider。
-- 接收端停止时应设置本地停止标志，调用 `esp_media_provider_abort()`，等待任务退出，释放已获取的帧，并取消链接。
+- 接收端停止时应设置本地停止标志，调用 `esp_media_provider_abort()`，等待任务退出，并取消链接。abort（与 `esp_media_track_write_abort()` 相同）会一直阻塞到所有已获取的帧都被释放，因此消费任务在看到停止标志或错误返回时必须释放持有的帧；不要在仍持有帧的任务中调用 abort（先释放）。
 - 如果 track manager 通过链接共享，取消链接后再 reset 或 destroy。
 - 当其他任务仍可能持有已获取帧或阻塞在队列上时，不要 reset 或 destroy track manager。
 

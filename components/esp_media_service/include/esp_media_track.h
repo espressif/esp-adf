@@ -54,6 +54,10 @@ esp_err_t esp_media_track_release_frame(esp_media_track_mngr_t *mngr, esp_media_
  *         commits that acquired buffer. Otherwise, the manager may copy or queue
  *         the caller-provided frame according to its cache mode
  *
+ * @note  The track is selected by frame type and track_id. When only one track
+ *        of that type exists, a different track_id is accepted; the queued frame
+ *        always carries the track's own id
+ *
  * @param[in]  mngr        Track manager handle
  * @param[in]  frame       Frame to write
  * @param[in]  timeout_ms  Timeout in milliseconds; 0 means no wait, UINT32_MAX means wait forever
@@ -65,17 +69,24 @@ esp_err_t esp_media_track_release_frame(esp_media_track_mngr_t *mngr, esp_media_
  *       - ESP_ERR_NOT_SUPPORTED  Operation is not supported for the track cache mode
  *       - Others                 Error returned by the track manager implementation
  */
-esp_err_t esp_media_track_write_frame(esp_media_track_mngr_t *mngr, const esp_media_frame_t *frame, uint32_t timeout_ms);
+esp_err_t esp_media_track_write_frame(esp_media_track_mngr_t *mngr, const esp_media_frame_t *frame,
+                                      uint32_t timeout_ms);
 
 /**
  * @brief  Abort from the write side
  *
- *         Sets abort, notifies TRACKS_ABORT, then waits if a consumer still
- *         holds a read frame (USER payload stays valid until release). On
- *         release under abort the consumer drains queued USER frames and
- *         signals abort to continue. If no frame is held, pending USER frames
- *         are drained here. Finally queues are woken (quit set). Further reads
- *         fail until esp_media_track_clear_abort().
+ *         Sets abort, notifies TRACKS_ABORT, then waits while a consumer still
+ *         holds a read frame (USER payload stays valid until release) or is
+ *         about to take a queued frame. Once the read side is idle, pending USER
+ *         frames are drained here. Finally queues are woken (quit set) and this
+ *         call waits until no task is inside a queue. Further reads fail until
+ *         esp_media_track_clear_abort().
+ *
+ * @note  A frame acquired by another writer task with esp_media_track_acquire_frame()
+ *        is not released by the abort (the queue write lock belongs to that task).
+ *        That writer must still call esp_media_track_write_frame() (returns
+ *        ESP_ERR_INVALID_STATE and drops the frame) or esp_media_track_release_frame();
+ *        the abort returns after that
  *
  * @param[in]  mngr  Track manager handle
  *
@@ -88,7 +99,11 @@ esp_err_t esp_media_track_write_abort(esp_media_track_mngr_t *mngr);
 /**
  * @brief  Clear abort and reset data queues, keeping added tracks
  *
- *         Clears abort and resets data queues. USER-cache frames should already
+ *         Only acts when the manager is aborted: clears abort and resets data
+ *         queues (in-flight read/write nodes are dropped). When the manager is
+ *         not aborted this is a no-op and queued frames are kept, so stop the
+ *         source (esp_media_track_write_abort()) before re-linking if frames of
+ *         the previous link must be discarded. USER-cache frames should already
  *         have been released by esp_media_track_write_abort() or provider abort.
  *         Does not wake blocked waiters; start the source before the sink so
  *         consumers are not waiting. Track metadata is kept so callers do not

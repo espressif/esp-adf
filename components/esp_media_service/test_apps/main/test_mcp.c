@@ -10,6 +10,8 @@
 
 #if CONFIG_ESP_MEDIA_SERVICE_MCP_ENABLE
 
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "cJSON.h"
@@ -71,6 +73,39 @@ TEST_CASE("media dummy sink mcp schema exposes get_stats", "[esp_media_service][
     TEST_ASSERT_TRUE(schema_has_tool(schema, "esp_media_dummy_service_start"));
     TEST_ASSERT_TRUE(schema_has_tool(schema, "esp_media_dummy_service_stop"));
     cJSON_Delete(schema);
+}
+
+TEST_CASE("media service mcp table full fails init", "[esp_media_service][mcp]")
+{
+    enum { N = 32 };
+    esp_media_service_t *svcs = calloc(N, sizeof(*svcs));
+    TEST_ASSERT_NOT_NULL(svcs);
+    char names[N][16];
+    int n = 0;
+    bool saw_full = false;
+    esp_err_t ret = ESP_OK;
+    for (int i = 0; i < N; i++) {
+        snprintf(names[i], sizeof(names[i]), "mcp_full_%d", i);
+        esp_media_service_config_t cfg = ESP_MEDIA_SERVICE_CONFIG_DEFAULT();
+        cfg.name = names[i];
+        ret = esp_media_service_init(&svcs[i], &cfg);
+        if (ret == ESP_ERR_NO_MEM) {
+            saw_full = true;
+            break;
+        }
+        if (ret != ESP_OK) {
+            break;
+        }
+        n++;
+    }
+    for (int i = 0; i < n; i++) {
+        TEST_ASSERT_EQUAL(ESP_OK, esp_media_service_deinit(ESP_SERVICE_BASE(&svcs[i])));
+    }
+    free(svcs);
+    if (!saw_full) {
+        TEST_ASSERT_EQUAL(ESP_OK, ret);
+    }
+    TEST_ASSERT_TRUE(saw_full);
 }
 
 TEST_CASE("media service mcp register is idempotent and link resolves names", "[esp_media_service][mcp]")

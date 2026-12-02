@@ -72,10 +72,12 @@ esp_err_t esp_media_dummy_service_create(const esp_media_dummy_service_cfg_t *cf
 /**
  * @brief  Destroy a dummy service
  *
- *         Stops the service if still running. Single-owner operation after
- *         unlinking endpoints and stopping external callers; not for event or
- *         lifecycle callbacks. Only ESP_OK invalidates svc. On error retain
- *         it for destroy retry and never free it manually.
+ *         Stops the service if still running and frees the source provider
+ *         context. Unlink every sink first; a sink that still holds the
+ *         provider is left with a dangling context. The call does not check
+ *         that. Single-owner operation after stopping external callers; not
+ *         for event or lifecycle callbacks. Only ESP_OK invalidates svc. On
+ *         error retain it for destroy retry and never free it manually.
  *
  * @param[in]  svc  Dummy service handle
  *
@@ -112,6 +114,10 @@ esp_err_t esp_media_dummy_service_add_track(esp_media_dummy_service_t *svc,
 /**
  * @brief  Remove all tracks from one dummy source stream
  *
+ * @note  Destroys this stream's track manager, which is the provider context
+ *        copied to a linked sink. Unlink that sink first. The call does not
+ *        check for a remaining link. Refused while this service is running
+ *
  * @param[in]  svc     Dummy source service
  * @param[in]  stream  Stream ID
  *
@@ -131,13 +137,18 @@ esp_err_t esp_media_dummy_service_reset_tracks(esp_media_dummy_service_t *svc,
  *         one video frame (H264 IDR) and some audio during element open. Call
  *         after capture service start and before start_record.
  *
+ * @note  Queued frames are dropped, so the downstream consumer must be paused:
+ *        it must not hold an acquired frame or be reading from this stream
+ *        during the call. ESP_ERR_INVALID_STATE is returned when a frame is
+ *        still held or being taken; release it and retry
+ *
  * @param[in]  svc     Dummy source service (must be running)
  * @param[in]  stream  Stream ID
  *
  * @return
  *       - ESP_OK                 On success
  *       - ESP_ERR_INVALID_ARG    Invalid service or stream
- *       - ESP_ERR_INVALID_STATE  Service is not running
+ *       - ESP_ERR_INVALID_STATE  Service is not running, or a consumer still holds or reads a frame
  *       - ESP_ERR_NOT_SUPPORTED  Source support is disabled
  */
 esp_err_t esp_media_dummy_service_sync_record(esp_media_dummy_service_t *svc,

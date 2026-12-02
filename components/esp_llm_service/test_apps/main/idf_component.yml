@@ -9,7 +9,7 @@ dependencies:
     override_path: "../mocks/esp_llm_mock"
   espressif/esp_media_service:
     require: public
-    version: "^0.5"
+    version: "~1.0.0-beta1"
     override_path: "../../../esp_media_service"
   espressif/cjson:
     require: private
