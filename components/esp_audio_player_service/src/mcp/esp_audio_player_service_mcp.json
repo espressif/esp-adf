@@ -1,13 +1,15 @@
 [
   {
     "name": "esp_audio_player_service_get_status",
-    "description": "Get playback state, position, duration, and volume for one stream (default stream 0)",
+    "description": "Get playback state, position, duration, and volume for one stream (default stream 0). A field that cannot be read (e.g. position before a player exists) is null",
     "inputSchema": {
       "type": "object",
       "properties": {
         "stream": {
           "type": "integer",
-          "description": "Stream id; default 0"
+          "description": "Stream id; default 0",
+          "minimum": 0,
+          "maximum": 255
         }
       }
     }
@@ -46,7 +48,9 @@
       "properties": {
         "stream": {
           "type": "integer",
-          "description": "Stream id; default 0"
+          "description": "Stream id; default 0",
+          "minimum": 0,
+          "maximum": 255
         },
         "volume": {
           "type": "integer",
@@ -68,7 +72,9 @@
       "properties": {
         "stream": {
           "type": "integer",
-          "description": "Stream id; default 0"
+          "description": "Stream id; default 0",
+          "minimum": 0,
+          "maximum": 255
         }
       }
     }
@@ -81,7 +87,9 @@
       "properties": {
         "stream": {
           "type": "integer",
-          "description": "Stream id; default 0"
+          "description": "Stream id; default 0",
+          "minimum": 0,
+          "maximum": 255
         },
         "url": {
           "type": "string",
@@ -101,7 +109,9 @@
       "properties": {
         "stream": {
           "type": "integer",
-          "description": "Stream id; default 0"
+          "description": "Stream id; default 0",
+          "minimum": 0,
+          "maximum": 255
         }
       }
     }
@@ -114,7 +124,9 @@
       "properties": {
         "stream": {
           "type": "integer",
-          "description": "Stream id; default 0"
+          "description": "Stream id; default 0",
+          "minimum": 0,
+          "maximum": 255
         }
       }
     }
@@ -127,7 +139,9 @@
       "properties": {
         "stream": {
           "type": "integer",
-          "description": "Stream id; default 0"
+          "description": "Stream id; default 0",
+          "minimum": 0,
+          "maximum": 255
         }
       }
     }
@@ -140,7 +154,9 @@
       "properties": {
         "stream": {
           "type": "integer",
-          "description": "Stream id; default 0"
+          "description": "Stream id; default 0",
+          "minimum": 0,
+          "maximum": 255
         }
       }
     }
@@ -153,11 +169,14 @@
       "properties": {
         "stream": {
           "type": "integer",
-          "description": "Stream id; default 0"
+          "description": "Stream id; default 0",
+          "minimum": 0,
+          "maximum": 255
         },
         "time_ms": {
           "type": "integer",
-          "description": "Target position in milliseconds"
+          "description": "Target position in milliseconds",
+          "minimum": 0
         }
       },
       "required": [
@@ -173,11 +192,15 @@
       "properties": {
         "stream": {
           "type": "integer",
-          "description": "Stream id; default 0"
+          "description": "Stream id; default 0",
+          "minimum": 0,
+          "maximum": 255
         },
         "speed": {
           "type": "number",
-          "description": "Speed multiplier; must be > 0"
+          "description": "Speed multiplier 0.5-2.0",
+          "minimum": 0.5,
+          "maximum": 2.0
         }
       },
       "required": [
@@ -193,7 +216,9 @@
       "properties": {
         "stream": {
           "type": "integer",
-          "description": "Stream id; default 0"
+          "description": "Stream id; default 0",
+          "minimum": 0,
+          "maximum": 255
         }
       }
     }
@@ -206,7 +231,9 @@
       "properties": {
         "stream": {
           "type": "integer",
-          "description": "Stream id; default 0"
+          "description": "Stream id; default 0",
+          "minimum": 0,
+          "maximum": 255
         }
       }
     }
@@ -219,11 +246,14 @@
       "properties": {
         "stream": {
           "type": "integer",
-          "description": "Stream id; default 0"
+          "description": "Stream id; default 0",
+          "minimum": 0,
+          "maximum": 255
         },
         "index": {
           "type": "integer",
-          "description": "Zero-based playlist index"
+          "description": "Zero-based playlist index",
+          "minimum": 0
         }
       },
       "required": [
@@ -239,11 +269,14 @@
       "properties": {
         "stream": {
           "type": "integer",
-          "description": "Stream id; default 0"
+          "description": "Stream id; default 0",
+          "minimum": 0,
+          "maximum": 255
         },
         "repeat_mode": {
           "type": "string",
-          "description": "Repeat mode: none | one | all"
+          "description": "Repeat mode: none | one | all",
+          "enum": ["none", "one", "all"]
         }
       },
       "required": [
@@ -253,37 +286,45 @@
   },
   {
     "name": "esp_audio_player_service_set_mix_cfg",
-    "description": "Set per-stream mix priority and preemption policy (before first play). Same priority streams coexist; higher priority can duck (coexist) or exclusive-preempt",
+    "description": "Set per-stream mix priority and preemption policy (before first play). Same priority streams coexist; higher priority can duck (coexist) or exclusive-preempt. Replaces the whole mix config of the stream: omitted fields take the defaults below, not earlier values, so pass every field you set before",
     "inputSchema": {
       "type": "object",
       "properties": {
         "stream": {
           "type": "integer",
-          "description": "Stream id; default 0"
+          "description": "Stream id; default 0",
+          "minimum": 0,
+          "maximum": 255
         },
         "priority": {
           "type": "string",
-          "description": "background | notify | urgent"
+          "description": "background | notify | urgent; default background",
+          "enum": ["background", "notify", "urgent"]
         },
         "preempt_mode": {
           "type": "string",
-          "description": "coexist (duck lower) | exclusive (force make-way)"
+          "description": "coexist (duck lower) | exclusive (force make-way); default coexist",
+          "enum": ["coexist", "exclusive"]
         },
         "on_preempt": {
           "type": "string",
-          "description": "pause (URL only) | drop (feed/link only)"
+          "description": "pause (URL only) | drop (feed/link only); default pause, so feed/link streams must pass drop",
+          "enum": ["pause", "drop"]
         },
         "active_gain": {
           "type": "number",
-          "description": "Linear mixer gain when not suppressed; default 1.0"
+          "description": "Linear mixer gain when not suppressed; must be > 0 and >= duck_gain; default 1.0",
+          "exclusiveMinimum": 0
         },
         "duck_gain": {
           "type": "number",
-          "description": "Linear mixer gain when ducked; default 0.2"
+          "description": "Linear mixer gain when ducked; must be <= active_gain; default 0.2",
+          "minimum": 0
         },
         "transition_ms": {
           "type": "integer",
-          "description": "Fade time between gains in ms; default 200"
+          "description": "Fade time between gains in ms; default 200",
+          "minimum": 0
         }
       }
     }
@@ -296,7 +337,9 @@
       "properties": {
         "stream": {
           "type": "integer",
-          "description": "Stream id; default 0"
+          "description": "Stream id; default 0",
+          "minimum": 0,
+          "maximum": 255
         }
       }
     }
@@ -309,7 +352,9 @@
       "properties": {
         "stream": {
           "type": "integer",
-          "description": "Stream id; default 0"
+          "description": "Stream id; default 0",
+          "minimum": 0,
+          "maximum": 255
         },
         "enable": {
           "type": "boolean",
@@ -329,7 +374,9 @@
       "properties": {
         "stream": {
           "type": "integer",
-          "description": "Stream id; default 0"
+          "description": "Stream id; default 0",
+          "minimum": 0,
+          "maximum": 255
         }
       }
     }

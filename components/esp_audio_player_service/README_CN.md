@@ -81,6 +81,7 @@ esp_player_service_destroy(p);
 - 调用这些接口前，先用 `esp_board_manager` 初始化板级设备。
 - 播放前注册全局 extractor 与音频 decoder 表。本服务不调用 `register_default`。
 - `esp_audio_player_service_apply_setup()` 会丢弃此前建立的 player，因此 URL 或 feed 轨声明需要重新下发。
+- `dev_name == NULL` 时，`esp_audio_player_service_apply_setup()` 只保留经它（或视频子类 setup）设置的出口。若出口是直接调用 `esp_player_service_apply_setup()` 设置的（自定义 writer 或 codec 句柄），它会返回 `ESP_ERR_INVALID_STATE`，不会替换该出口；此时请通过父类接口修改格式。
 - 混音与抢占（`apply_setup` 之后调用 `set_mix_cfg`）、播控以及每路输入的启停契约属于父类：`esp_player_service_stop()` 不会结束输入，已 link 的 stream 必须先 unlink 才能切换到 URL 或 feed。详见 [`esp_player_service`](../esp_player_service/README_CN.md#混音与抢占)。
 
 ## 示例

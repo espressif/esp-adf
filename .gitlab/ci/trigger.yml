@@ -4,6 +4,7 @@ include:
 generate-trigger-config:
   stage: pre_check
   image: "$ADF_CI_ESP_ENV_DEFAULT"
+  interruptible: true
   extends:
     - .rules:build:adf-idfs-example-test
   script:

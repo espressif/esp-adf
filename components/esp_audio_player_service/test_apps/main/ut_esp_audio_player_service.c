@@ -12,6 +12,7 @@
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 
 #include "esp_board_manager_includes.h"
@@ -62,6 +63,12 @@ typedef struct {
 typedef struct {
     EventGroupHandle_t  events;
 } playback_wait_ctx_t;
+
+typedef struct {
+    const char        *name;
+    int                failures;
+    SemaphoreHandle_t  done;
+} audio_ut_churn_ctx_t;
 
 static esp_err_t mock_get_role(esp_service_t *service, esp_media_role_t *out_role);
 static esp_err_t mock_get_provider(esp_service_t *service, esp_media_stream_id_t stream,
@@ -306,6 +313,29 @@ static esp_err_t audio_ut_setup_custom(esp_player_service_t *service,
     return esp_audio_player_service_cache_parent_setup(service, &setup_cfg);
 }
 
+static void audio_ut_churn_task(void *arg)
+{
+    audio_ut_churn_ctx_t *ctx = (audio_ut_churn_ctx_t *)arg;
+    for (int i = 0; i < 20; i++) {
+        esp_audio_player_service_cfg_t cfg = ESP_AUDIO_PLAYER_SERVICE_CFG_DEFAULT();
+        cfg.name = ctx->name;
+        esp_player_service_t *service = NULL;
+        if (esp_audio_player_service_create(&cfg, &service) != ESP_OK) {
+            ctx->failures++;
+            continue;
+        }
+        esp_audio_player_service_setup_t setup_cfg = ESP_AUDIO_PLAYER_SERVICE_SETUP_DEFAULT();
+        if (esp_audio_player_service_apply_setup(service, &setup_cfg) != ESP_OK) {
+            ctx->failures++;
+        }
+        if (esp_player_service_destroy(service) != ESP_OK) {
+            ctx->failures++;
+        }
+    }
+    xSemaphoreGive(ctx->done);
+    vTaskDelete(NULL);
+}
+
 void esp_audio_player_service_ut_force_link(void)  { }
 
 #if CONFIG_AUDIO_PLAYER_SERVICE_MCP_ENABLE
@@ -353,6 +383,77 @@ TEST_CASE("audio player service mcp schema and volume tools", "[esp_audio_player
 
     TEST_ASSERT_EQUAL(ESP_ERR_NOT_SUPPORTED,
                       ut_mcp_invoke(service, "esp_audio_player_service_unknown_tool", "{}", result, sizeof(result)));
+    audio_ut_destroy_service(service);
+}
+
+TEST_CASE("audio player service mcp rejects bad arguments and small buffers", "[esp_audio_player_service][mcp]")
+{
+    esp_audio_player_service_cfg_t cfg = ESP_AUDIO_PLAYER_SERVICE_CFG_DEFAULT();
+    esp_player_service_t *service = NULL;
+    TEST_ASSERT_EQUAL(ESP_OK, esp_audio_player_service_create(&cfg, &service));
+
+    char result[512];
+    /* Malformed JSON and wrong stream types / ranges */
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, ut_mcp_invoke(service, "esp_audio_player_service_get_status",
+                                                         "not json", result, sizeof(result)));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, ut_mcp_invoke(service, "esp_audio_player_service_get_status",
+                                                         "{\"stream\":256}", result, sizeof(result)));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, ut_mcp_invoke(service, "esp_audio_player_service_get_status",
+                                                         "{\"stream\":-1}", result, sizeof(result)));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, ut_mcp_invoke(service, "esp_audio_player_service_get_status",
+                                                         "{\"stream\":1.5}", result, sizeof(result)));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, ut_mcp_invoke(service, "esp_audio_player_service_get_status",
+                                                         "{\"stream\":\"0\"}", result, sizeof(result)));
+
+    /* Out-of-range values are reported, not forwarded */
+    memset(result, 0, sizeof(result));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, ut_mcp_invoke(service, "esp_audio_player_service_set_output_volume",
+                                                         "{\"volume\":101}", result, sizeof(result)));
+    TEST_ASSERT_NOT_NULL(strstr(result, "\"ok\":false"));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, ut_mcp_invoke(service, "esp_audio_player_service_set_output_volume",
+                                                         "{\"volume\":\"loud\"}", result, sizeof(result)));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, ut_mcp_invoke(service, "esp_audio_player_service_set_speed",
+                                                         "{\"speed\":1000000}", result, sizeof(result)));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, ut_mcp_invoke(service, "esp_audio_player_service_set_speed",
+                                                         "{\"speed\":3.0}", result, sizeof(result)));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, ut_mcp_invoke(service, "esp_audio_player_service_set_speed",
+                                                         "{\"speed\":0.1}", result, sizeof(result)));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, ut_mcp_invoke(service, "esp_audio_player_service_set_speed",
+                                                         "{\"speed\":0}", result, sizeof(result)));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, ut_mcp_invoke(service, "esp_audio_player_service_seek",
+                                                         "{\"time_ms\":-1}", result, sizeof(result)));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, ut_mcp_invoke(service, "esp_audio_player_service_set_mix_cfg",
+                                                         "{\"priority\":\"loud\"}", result, sizeof(result)));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, ut_mcp_invoke(service, "esp_audio_player_service_set_mix_cfg",
+                                                         "{\"transition_ms\":-5}", result, sizeof(result)));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, ut_mcp_invoke(service, "esp_audio_player_service_set_repeat_mode",
+                                                         "{\"repeat_mode\":\"twice\"}", result, sizeof(result)));
+
+    /* Result buffer too small for the JSON payload */
+    char tiny[8];
+    TEST_ASSERT_EQUAL(ESP_ERR_NO_MEM, ut_mcp_invoke(service, "esp_audio_player_service_get_output_volume",
+                                                    "{}", tiny, sizeof(tiny)));
+
+    /* Unreadable status fields are null, not 0: no player exists before play */
+    memset(result, 0, sizeof(result));
+    TEST_ASSERT_EQUAL(ESP_OK, ut_mcp_invoke(service, "esp_audio_player_service_get_status",
+                                            "{}", result, sizeof(result)));
+    cJSON *root = cJSON_Parse(result);
+    TEST_ASSERT_NOT_NULL(root);
+    TEST_ASSERT_TRUE(cJSON_IsNull(cJSON_GetObjectItemCaseSensitive(root, "position_ms")));
+    TEST_ASSERT_TRUE(cJSON_IsNumber(cJSON_GetObjectItemCaseSensitive(root, "output_volume")));
+    cJSON_Delete(root);
+
+    /* set_mix_cfg full replacement resets omitted on_preempt to pause (rejected on feed) */
+    esp_audio_player_service_setup_t setup_cfg = ESP_AUDIO_PLAYER_SERVICE_SETUP_DEFAULT();
+    TEST_ASSERT_EQUAL(ESP_OK, esp_audio_player_service_apply_setup(service, &setup_cfg));
+    esp_media_track_info_t track = make_audio_track(1);
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_set_track(service, ESP_MEDIA_DEFAULT_STREAM, &track));
+    TEST_ASSERT_EQUAL(ESP_OK, ut_mcp_invoke(service, "esp_audio_player_service_set_mix_cfg",
+                                            "{\"priority\":\"notify\",\"on_preempt\":\"drop\"}",
+                                            result, sizeof(result)));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, ut_mcp_invoke(service, "esp_audio_player_service_set_mix_cfg",
+                                                         "{\"duck_gain\":0.3}", result, sizeof(result)));
     audio_ut_destroy_service(service);
 }
 #endif  /* CONFIG_AUDIO_PLAYER_SERVICE_MCP_ENABLE */
@@ -533,6 +634,152 @@ TEST_CASE("esp_audio_player_service setup can be called multiple times before st
                       esp_audio_player_service_apply_setup(service, &second_cfg));
     TEST_ASSERT_EQUAL(ESP_OK, esp_service_stop(ESP_SERVICE_BASE(service)));
     audio_ut_destroy_service(service);
+}
+
+TEST_CASE("audio player service setup keeps a parent-set writer", "[esp_audio_player_service]")
+{
+    esp_audio_player_service_cfg_t cfg = ESP_AUDIO_PLAYER_SERVICE_CFG_DEFAULT();
+    esp_player_service_t *service = NULL;
+    TEST_ASSERT_EQUAL(ESP_OK, esp_audio_player_service_create(&cfg, &service));
+
+    /* Custom writer installed on the parent directly, without the private cache helper */
+    audio_ut_capture_ctx_t cap = {0};
+    esp_player_service_setup_t parent_cfg = ESP_PLAYER_SERVICE_SETUP_DEFAULT();
+    parent_cfg.out_writer = audio_ut_writer;
+    parent_cfg.out_ctx = &cap;
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_apply_setup(service, &parent_cfg));
+    esp_player_service_info_t before = {0};
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_get_info(service, &before));
+    TEST_ASSERT_NOT_NULL(before.audio_render);
+
+    /* dev_name == NULL must not silently drop the writer */
+    esp_audio_player_service_setup_t setup_cfg = ESP_AUDIO_PLAYER_SERVICE_SETUP_DEFAULT();
+    setup_cfg.fixed_out_sample_info = (esp_player_service_pcm_fmt_t) {
+        .sample_rate = 44100,
+        .bits_per_sample = 16,
+        .channel = 2,
+    };
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, esp_audio_player_service_apply_setup(service, &setup_cfg));
+    esp_player_service_info_t after = {0};
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_get_info(service, &after));
+    TEST_ASSERT_EQUAL_PTR(before.audio_render, after.audio_render);
+
+    /* Once the cache knows the writer, a format-only audio apply keeps it */
+    TEST_ASSERT_EQUAL(ESP_OK, audio_ut_setup_custom(service, &setup_cfg.fixed_out_sample_info,
+                                                    audio_ut_writer, &cap));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_audio_player_service_apply_setup(service, &setup_cfg));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_get_info(service, &after));
+    TEST_ASSERT_NOT_NULL(after.audio_render);
+    TEST_ASSERT_NULL(after.codec_dev);
+
+    /* Cached DAC followed by a direct parent custom writer must not fall back to the cached DAC */
+    esp_player_service_setup_t fake_dac_cache = ESP_PLAYER_SERVICE_SETUP_DEFAULT();
+    fake_dac_cache.codec_dev = (void *)0x1;
+    TEST_ASSERT_EQUAL(ESP_OK, esp_audio_player_service_cache_parent_setup(service, &fake_dac_cache));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_apply_setup(service, &parent_cfg));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_get_info(service, &before));
+    TEST_ASSERT_NULL(before.codec_dev);
+    TEST_ASSERT_NOT_NULL(before.audio_render);
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, esp_audio_player_service_apply_setup(service, &setup_cfg));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_get_info(service, &after));
+    TEST_ASSERT_NULL(after.codec_dev);
+    TEST_ASSERT_EQUAL_PTR(before.audio_render, after.audio_render);
+    audio_ut_destroy_service(service);
+}
+
+TEST_CASE("audio player service setup rejects an unattached parent handle", "[esp_audio_player_service]")
+{
+    esp_player_service_cfg_t parent_cfg = ESP_PLAYER_SERVICE_CFG_DEFAULT();
+    esp_player_service_t *service = NULL;
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_create(&parent_cfg, &service));
+
+    audio_ut_capture_ctx_t cap = {0};
+    esp_player_service_setup_t setup = ESP_PLAYER_SERVICE_SETUP_DEFAULT();
+    setup.out_writer = audio_ut_writer;
+    setup.out_ctx = &cap;
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_apply_setup(service, &setup));
+    esp_player_service_info_t before = {0};
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_get_info(service, &before));
+    TEST_ASSERT_NOT_NULL(before.audio_render);
+
+    /* No audio context: fail before the parent output is rebuilt */
+    esp_audio_player_service_setup_t setup_cfg = ESP_AUDIO_PLAYER_SERVICE_SETUP_DEFAULT();
+    TEST_ASSERT_EQUAL(ESP_ERR_NOT_FOUND, esp_audio_player_service_apply_setup(service, &setup_cfg));
+    esp_player_service_info_t after = {0};
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_get_info(service, &after));
+    TEST_ASSERT_EQUAL_PTR(before.audio_render, after.audio_render);
+    TEST_ASSERT_EQUAL(ESP_ERR_NOT_FOUND, esp_audio_player_service_detach(service));
+    audio_ut_destroy_service(service);
+}
+
+TEST_CASE("audio player service attach and detach error codes", "[esp_audio_player_service]")
+{
+    esp_player_service_setup_t setup = ESP_PLAYER_SERVICE_SETUP_DEFAULT();
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, esp_audio_player_service_attach(NULL, NULL));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, esp_audio_player_service_detach(NULL));
+    TEST_ASSERT_FALSE(esp_audio_player_service_is_attached(NULL));
+
+    esp_audio_player_service_cfg_t cfg = ESP_AUDIO_PLAYER_SERVICE_CFG_DEFAULT();
+    esp_player_service_t *service = NULL;
+    TEST_ASSERT_EQUAL(ESP_OK, esp_audio_player_service_create(&cfg, &service));
+    TEST_ASSERT_TRUE(esp_audio_player_service_is_attached(service));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, esp_audio_player_service_attach(service, NULL));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, esp_audio_player_service_fill_parent_setup(service, NULL));
+    TEST_ASSERT_EQUAL(ESP_ERR_NOT_FOUND, esp_audio_player_service_fill_parent_setup(service, &setup));
+
+    esp_audio_player_service_setup_t setup_cfg = ESP_AUDIO_PLAYER_SERVICE_SETUP_DEFAULT();
+    TEST_ASSERT_EQUAL(ESP_OK, esp_audio_player_service_apply_setup(service, &setup_cfg));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_audio_player_service_fill_parent_setup(service, &setup));
+
+    TEST_ASSERT_EQUAL(ESP_OK, esp_audio_player_service_detach(service));
+    TEST_ASSERT_FALSE(esp_audio_player_service_is_attached(service));
+    TEST_ASSERT_EQUAL(ESP_ERR_NOT_FOUND, esp_audio_player_service_detach(service));
+    TEST_ASSERT_EQUAL(ESP_ERR_NOT_FOUND, esp_audio_player_service_cache_parent_setup(service, &setup));
+    TEST_ASSERT_EQUAL(ESP_ERR_NOT_FOUND, esp_audio_player_service_fill_parent_setup(service, &setup));
+
+    /* Re-attach so destroy's deinit callback detaches a live context */
+    TEST_ASSERT_EQUAL(ESP_OK, esp_audio_player_service_attach(service, NULL));
+    audio_ut_destroy_service(service);
+}
+
+TEST_CASE("audio player service instances churn concurrently", "[esp_audio_player_service]")
+{
+    audio_ut_churn_ctx_t ctx[2] = {
+        {.name = "aps_churn_a"},
+        {.name = "aps_churn_b"},
+    };
+    for (int i = 0; i < 2; i++) {
+        ctx[i].done = xSemaphoreCreateBinary();
+    }
+    if (ctx[0].done == NULL || ctx[1].done == NULL) {
+        for (int i = 0; i < 2; i++) {
+            if (ctx[i].done != NULL) {
+                vSemaphoreDelete(ctx[i].done);
+            }
+        }
+        TEST_FAIL_MESSAGE("failed to create churn semaphores");
+    }
+
+    BaseType_t started[2] = {pdFAIL, pdFAIL};
+    BaseType_t joined[2] = {pdFALSE, pdFALSE};
+    for (int i = 0; i < 2; i++) {
+        started[i] = xTaskCreate(audio_ut_churn_task, ctx[i].name, 6144, &ctx[i], 5, NULL);
+    }
+    for (int i = 0; i < 2; i++) {
+        if (started[i] == pdPASS) {
+            joined[i] = xSemaphoreTake(ctx[i].done, pdMS_TO_TICKS(60000));
+        }
+        if (started[i] != pdPASS || joined[i] == pdTRUE) {
+            vSemaphoreDelete(ctx[i].done);
+        }
+    }
+    /* Let the idle task reclaim the churn tasks and pool workers finish */
+    vTaskDelay(pdMS_TO_TICKS(500));
+    for (int i = 0; i < 2; i++) {
+        TEST_ASSERT_EQUAL(pdPASS, started[i]);
+        TEST_ASSERT_EQUAL(pdTRUE, joined[i]);
+        TEST_ASSERT_EQUAL(0, ctx[i].failures);
+    }
 }
 
 TEST_CASE("audio player service get_role is invalid before setup", "[esp_audio_player_service]")

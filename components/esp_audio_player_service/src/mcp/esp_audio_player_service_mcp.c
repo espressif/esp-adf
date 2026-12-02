@@ -19,6 +19,9 @@
 #include "esp_audio_player_service.h"
 #include "esp_audio_player_service_mcp.h"
 
+#define APS_MCP_SPEED_MIN  (0.5)
+#define APS_MCP_SPEED_MAX  (2.0)
+
 static const char *TAG = "APS_MCP";
 
 extern const uint8_t esp_audio_player_service_mcp_json_start[] asm("_binary_esp_audio_player_service_mcp_json_start");
@@ -211,6 +214,22 @@ static bool parse_on_preempt(const char *s, esp_player_on_preempt_t *out)
     return false;
 }
 
+static bool add_number_or_null(cJSON *obj, const char *name, esp_err_t read_ret, double value)
+{
+    if (read_ret != ESP_OK) {
+        return cJSON_AddNullToObject(obj, name) != NULL;
+    }
+    return cJSON_AddNumberToObject(obj, name, value) != NULL;
+}
+
+static bool add_bool_or_null(cJSON *obj, const char *name, esp_err_t read_ret, bool value)
+{
+    if (read_ret != ESP_OK) {
+        return cJSON_AddNullToObject(obj, name) != NULL;
+    }
+    return cJSON_AddBoolToObject(obj, name, value) != NULL;
+}
+
 static esp_err_t tool_get_status(esp_player_service_t *svc, const char *args, char *result, size_t result_size)
 {
     cJSON *root = NULL;
@@ -236,11 +255,11 @@ static esp_err_t tool_get_status(esp_player_service_t *svc, const char *args, ch
     if (ret != ESP_OK) {
         return write_simple_result(result, result_size, "get_status", ret);
     }
-    (void)esp_player_service_get_position(svc, stream, &position);
-    (void)esp_player_service_get_duration(svc, stream, &duration);
-    (void)esp_player_service_get_volume(svc, stream, &stream_vol);
-    (void)esp_player_service_get_output_volume(svc, &out_vol);
-    (void)esp_player_service_get_preempt_state(svc, stream, &preempted);
+    esp_err_t pos_ret = esp_player_service_get_position(svc, stream, &position);
+    esp_err_t dur_ret = esp_player_service_get_duration(svc, stream, &duration);
+    esp_err_t vol_ret = esp_player_service_get_volume(svc, stream, &stream_vol);
+    esp_err_t out_vol_ret = esp_player_service_get_output_volume(svc, &out_vol);
+    esp_err_t preempt_ret = esp_player_service_get_preempt_state(svc, stream, &preempted);
 
     cJSON *out = cJSON_CreateObject();
     if (out == NULL) {
@@ -251,11 +270,11 @@ static esp_err_t tool_get_status(esp_player_service_t *svc, const char *args, ch
         !cJSON_AddBoolToObject(out, "ok", true) ||
         !cJSON_AddNumberToObject(out, "stream", stream) ||
         !cJSON_AddStringToObject(out, "state", play_state_to_str(state)) ||
-        !cJSON_AddNumberToObject(out, "position_ms", (double)position) ||
-        !cJSON_AddNumberToObject(out, "duration_ms", (double)duration) ||
-        !cJSON_AddNumberToObject(out, "volume", stream_vol) ||
-        !cJSON_AddNumberToObject(out, "output_volume", out_vol) ||
-        !cJSON_AddBoolToObject(out, "preempted", preempted)) {
+        !add_number_or_null(out, "position_ms", pos_ret, (double)position) ||
+        !add_number_or_null(out, "duration_ms", dur_ret, (double)duration) ||
+        !add_number_or_null(out, "volume", vol_ret, stream_vol) ||
+        !add_number_or_null(out, "output_volume", out_vol_ret, out_vol) ||
+        !add_bool_or_null(out, "preempted", preempt_ret, preempted)) {
         json_ret = ESP_ERR_NO_MEM;
     } else {
         json_ret = write_json_result(out, result, result_size);
@@ -429,7 +448,8 @@ static esp_err_t tool_set_speed(esp_player_service_t *svc, const char *args, cha
     }
     esp_media_stream_id_t stream = ESP_MEDIA_DEFAULT_STREAM;
     double speed = 0.0;
-    if (!json_get_stream(root, &stream) || !json_get_number(root, "speed", &speed) || speed <= 0.0) {
+    if (!json_get_stream(root, &stream) || !json_get_number(root, "speed", &speed) ||
+        !(speed >= APS_MCP_SPEED_MIN && speed <= APS_MCP_SPEED_MAX)) {
         cJSON_Delete(root);
         return ESP_ERR_INVALID_ARG;
     }

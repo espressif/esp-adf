@@ -54,7 +54,8 @@ typedef struct {
  *         Destroy with `esp_player_service_destroy()`.
  *
  * @note  Register global extractor / audio decoder tables before play. See
- *        `esp_player_service_create()`.
+ *        `esp_player_service_create()`. Uses `esp_player_service_set_deinit_cb()`
+ *        internally; do not overwrite that callback without chaining it.
  *
  * @param[in]   cfg          Optional configuration; NULL uses defaults
  * @param[out]  out_service  Receives the parent player handle
