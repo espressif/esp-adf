@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -62,6 +63,7 @@ typedef enum {
 typedef struct {
     esp_gmf_oal_thread_t  task;   /*!< Worker thread; NULL once it has left */
     SemaphoreHandle_t     wake;   /*!< Binary semaphore; extra wakes coalesce */
+    portMUX_TYPE          lock;   /*!< Guards state / busy: the quiesce handshake needs both ordered */
     player_defer_state_t  state;  /*!< What the worker does on the next wake */
     bool                  busy;   /*!< True while the worker runs one batch */
 } player_defer_t;
@@ -70,16 +72,18 @@ typedef struct {
  * @brief  Per-stream mix and preemption runtime state
  */
 typedef struct {
-    bool                       cfg_set;         /*!< True after set_mix_cfg() */
-    bool                       gain_applied;    /*!< True after mixer gain is programmed */
-    esp_player_priority_t      priority;        /*!< Static mix priority */
-    esp_player_preempt_mode_t  preempt_mode;    /*!< Inserter suppression policy */
-    esp_player_on_preempt_t    on_preempt;      /*!< Victim timeline policy */
-    player_source_kind_t       source_kind;     /*!< Current input kind */
-    bool                       preempted;       /*!< True while suppressed by a higher stream */
-    bool                       preempt_paused;  /*!< True if exclusively paused */
-    int8_t                     fade_state;      /*!< Last fade direction; -1 forces apply */
-    player_out_mixer_gain_t    gain;            /*!< Mixer gain parameters */
+    bool                       cfg_set;          /*!< True after set_mix_cfg() */
+    bool                       gain_applied;     /*!< True after mixer gain is programmed */
+    esp_player_priority_t      priority;         /*!< Static mix priority */
+    esp_player_preempt_mode_t  preempt_mode;     /*!< Inserter suppression policy */
+    esp_player_on_preempt_t    on_preempt;       /*!< Victim timeline policy */
+    player_source_kind_t       source_kind;      /*!< Current input kind */
+    bool                       preempted;        /*!< True while suppressed by a higher stream */
+    bool                       preempt_paused;   /*!< True if exclusively paused */
+    bool                       preempt_dropped;  /*!< True if DROP stream stopped by EXCLUSIVE preempt */
+    bool                       user_paused;      /*!< Caller wants it paused; arbitration must not resume */
+    int8_t                     fade_state;       /*!< Last fade direction; -1 forces apply */
+    player_out_mixer_gain_t    gain;             /*!< Mixer gain parameters */
 } player_mix_slot_t;
 
 /**
@@ -91,15 +95,17 @@ typedef struct player_stream_slot {
     uint16_t                      track_id;                                           /*!< Last audio track id */
     esp_media_codec_fourcc_t      codec;                                              /*!< Audio codec fourcc */
     esp_player_service_pcm_fmt_t  sample_info;                                        /*!< PCM format for mixer / feed URL */
-    void                         *audio_slot;                                         /*!< Mixer slot from player_out; NULL until audio out exists */
-    bool                          stop_task;                                          /*!< Provider task stop flag */
-    esp_gmf_oal_thread_t          provider_task;                                      /*!< Linked-source audio reader */
-    esp_gmf_oal_thread_t          video_provider_task;                                /*!< Linked-source video reader */
+    void                         *audio_slot;                                         /*!< Mixer slot; NULL until audio out exists */
+    volatile bool                 stop_task;                                          /*!< Provider task stop flag */
+    volatile bool                 provider_running;                                   /*!< Audio reader alive; set by starter, cleared by task */
+    volatile bool                 video_provider_running;                             /*!< Video reader alive; same protocol */
     esp_media_provider_t          provider;                                           /*!< Linked provider copy; ops NULL if unused */
     esp_player_handle_t           player;                                             /*!< Per-stream esp_player handle */
     char                         *url;                                                /*!< Duplicated URL; NULL if unused */
     esp_playlist_handle_t         playlist;                                           /*!< Caller-owned playlist; NULL if unused */
-    bool                          auto_advance_pending;                               /*!< Defer task should advance this slot */
+    volatile bool                 auto_advance_pending;                               /*!< Defer task should advance this slot */
+    volatile uint32_t             transport_gen;                                      /*!< Bumped by user transport calls (under ctrl_lock) */
+    volatile uint32_t             advance_gen;                                        /*!< transport_gen seen when FINISHED was raised */
     uint8_t                       volume;                                             /*!< Stream ALC volume 0-100 */
     bool                          id3_parse_enable;                                   /*!< Stored ID3 parse preference */
     player_mix_slot_t             mix;                                                /*!< Mix / preemption state */
@@ -109,7 +115,10 @@ typedef struct player_stream_slot {
     bool                          feed_session_block;                                 /*!< True when the feed URL uses block:// */
     uint8_t                       feed_session_mask;                                  /*!< av_mask last applied to the running feed session */
     bool                          feed_decl_reset;                                    /*!< Next set_track starts a new track set */
-    SemaphoreHandle_t             feed_lock;                                          /*!< Serializes feed session start */
+    SemaphoreHandle_t             ctrl_lock;                                          /*!< Recursive; serializes transport control on the slot */
+    portMUX_TYPE                  player_lock;                                        /*!< Guards player pointer and query_inflight */
+    uint32_t                      query_inflight;                                     /*!< Active lock-free query calls on player */
+    _Atomic uint32_t              submit_inflight;                                    /*!< Active esp_player_submit_frame calls */
     esp_player_sync_mode_t        sync_mode;                                          /*!< A/V clock for this slot's player */
     esp_player_buffer_config_t    buffer_cfg;                                         /*!< Optional buffer override for this player */
     bool                          buffer_cfg_set;                                     /*!< True when buffer_cfg is valid */
@@ -135,6 +144,7 @@ struct esp_player_service {
     player_stream_slot_t           *streams;         /*!< Stream slot array */
     esp_player_service_event_cb_t   event_cb;        /*!< Optional playback event callback */
     void                           *event_ctx;       /*!< User context for event_cb */
+    portMUX_TYPE                    event_lock;      /*!< Keeps event_cb / event_ctx a consistent pair */
     player_defer_t                  defer;           /*!< Deferred work runner */
     esp_player_service_deinit_cb_t  deinit_cb;       /*!< Optional subclass deinit callback */
     void                           *deinit_ctx;      /*!< User context for deinit_cb */
@@ -145,11 +155,12 @@ player_stream_slot_t *ps_find_slot_by_stream(esp_player_service_t *service, esp_
 esp_err_t ps_player_err_to_esp(esp_player_err_t err);
 void ps_emit_service_event(esp_player_service_t *service, esp_media_stream_id_t stream,
                            esp_player_service_event_type_t type, void *data, uint32_t data_len);
-esp_err_t ps_apply_stream_volume(player_stream_slot_t *slot);
+esp_err_t ps_apply_stream_volume(player_stream_slot_t *slot, uint8_t volume);
 esp_err_t ps_ensure_player(esp_player_service_t *service, player_stream_slot_t *slot,
                            esp_media_stream_id_t stream);
 esp_err_t ps_open_audio_out(esp_player_service_t *service);
-esp_err_t ps_stop_runtime(esp_player_service_t *service);
+esp_err_t ps_stop_runtime(esp_player_service_t *service, bool keep_stopped);
+void ps_resume_runtime_gate(esp_player_service_t *service);
 
 esp_err_t ps_ensure_defer(esp_player_service_t *service);
 void ps_defer_run_pending(esp_player_service_t *service);
@@ -182,20 +193,75 @@ static inline esp_media_stream_id_t ps_slot_stream(const player_stream_slot_t *s
     return (esp_media_stream_id_t)(slot - slot->service->streams);
 }
 
+/* Slot transport lock. Recursive, because public transport calls nest (next ->
+   set_url -> play). Never taken on a player state-machine thread (the event
+   bridge only raises flags), so holding it across a blocking esp_player call
+   cannot deadlock against that player's own events. */
+static inline void ps_slot_lock(player_stream_slot_t *slot)
+{
+    if (slot != NULL && slot->ctrl_lock != NULL) {
+        xSemaphoreTakeRecursive(slot->ctrl_lock, portMAX_DELAY);
+    }
+}
+
+static inline void ps_slot_unlock(player_stream_slot_t *slot)
+{
+    if (slot != NULL && slot->ctrl_lock != NULL) {
+        xSemaphoreGiveRecursive(slot->ctrl_lock);
+    }
+}
+
+/* A user transport call supersedes any FINISHED-driven auto-advance that was
+   raised before it. Call with ctrl_lock held. */
+static inline void ps_slot_cancel_auto_advance(player_stream_slot_t *slot)
+{
+    slot->transport_gen++;
+    slot->auto_advance_pending = false;
+}
+
 static inline bool ps_state_needs_stop(esp_player_state_t st)
 {
     return st != ESP_PLAYER_STATE_IDLE && st != ESP_PLAYER_STATE_STOPPED;
 }
 
+static inline esp_player_handle_t ps_slot_acquire_player(player_stream_slot_t *slot)
+{
+    if (slot == NULL) {
+        return NULL;
+    }
+    portENTER_CRITICAL(&slot->player_lock);
+    esp_player_handle_t player = slot->player;
+    if (player != NULL) {
+        slot->query_inflight++;
+    }
+    portEXIT_CRITICAL(&slot->player_lock);
+    return player;
+}
+
+static inline void ps_slot_release_player(player_stream_slot_t *slot)
+{
+    if (slot == NULL) {
+        return;
+    }
+    portENTER_CRITICAL(&slot->player_lock);
+    if (slot->query_inflight > 0) {
+        slot->query_inflight--;
+    }
+    portEXIT_CRITICAL(&slot->player_lock);
+}
+
 static inline esp_player_state_t ps_slot_get_play_state(const player_stream_slot_t *slot)
 {
-    if (slot == NULL || slot->player == NULL) {
+    player_stream_slot_t *mut_slot = (player_stream_slot_t *)slot;
+    esp_player_handle_t player = ps_slot_acquire_player(mut_slot);
+    if (player == NULL) {
         return ESP_PLAYER_STATE_IDLE;
     }
     esp_player_state_t st = ESP_PLAYER_STATE_IDLE;
-    if (esp_player_get_state(slot->player, &st) != ESP_PLAYER_ERR_OK) {
-        return ESP_PLAYER_STATE_IDLE;
+    if (esp_player_get_state(player, &st) != ESP_PLAYER_ERR_OK) {
+        st = ESP_PLAYER_STATE_IDLE;
     }
+    ps_slot_release_player(mut_slot);
     return st;
 }
 

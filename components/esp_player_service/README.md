@@ -107,7 +107,7 @@ Only one input is active per stream.
 
 Each path has its own start and stop, shown per path below. `esp_player_service_play()` / `_pause()` / `_resume()` / `_stop()` are player transport on one stream (thin `esp_player_*` wrappers): they never create or tear down a producer. Stopping the whole instance is a different call: `esp_service_stop()` / `esp_player_service_destroy()`.
 
-Do **not** call `play()` on the feed or link path: `play()` requires a URL, feed starts on the first `write_frame`, and a linked stream starts from its bridge. Each stream is limited to one audio and one video track; extra audio (TTS) uses another stream. PCM needs `sample_rate` / `channel` / `bits`; ADTS AAC and MP3 need only `codec`. For A/V, call `set_track` once per type and route with `frame->type`. `write_frame` returns `ESP_ERR_INVALID_STATE` while a provider is linked. For audio-only next: `esp_player_service_stop()` then `set_track` audio once (drops video); this session's `av_mask` is A. `set_url` restores the output A/V mask. A successful `esp_player_service_stop()` clears the remembered input kind, so PAUSE vs DROP is re-checked for the next path.
+Do **not** call `play()` on the feed or link path: `play()` requires a URL, feed starts on the first `write_frame`, and a linked stream starts from its bridge. Each stream is limited to one audio and one video track; extra audio (TTS) uses another stream. PCM needs `sample_rate` / `channel` / `bits`; ADTS AAC and MP3 need only `codec`. For A/V, call `set_track` once per type and route with `frame->type`. `write_frame` returns `ESP_ERR_INVALID_STATE` while a provider is linked. For audio-only next: `esp_player_service_stop()` then `set_track` audio once (drops video); this session's `av_mask` is A. `set_url` restores the output A/V mask. A successful `esp_player_service_stop()` clears the remembered input kind (a linked stream stays linked until unlinked), so PAUSE vs DROP is re-checked for the next path.
 
 **URL:**
 
@@ -172,7 +172,7 @@ ESP_ERROR_CHECK(esp_media_service_unlink(ESP_SERVICE_BASE(src), src_stream,
  *         ESP_SERVICE_BASE(p), play_stream, NULL)); */
 ```
 
-On teardown the SRC should `esp_media_track_write_abort()`. On the sink side `unlink` / `set_provider(NULL)` and `esp_service_stop()` / `destroy` abort the provider and join the bridge task; `esp_player_service_stop()` does not, because it is player transport only.
+On teardown the SRC should `esp_media_track_write_abort()`. On the sink side `unlink` / `set_provider(NULL)` and `esp_service_stop()` / `destroy` abort the provider and join the bridge task; `esp_player_service_stop()` does not, because it is player transport only. The abort stays set on the SRC tracks, so after `esp_service_stop()` on the sink alone a later `esp_service_start()` cannot read the link again: relink (or restart the SRC, which clears the abort) before starting the sink again. The bridge logs a warning when it finds the provider aborted.
 
 See `audio_player_mix_cli_example` for all three paths on one mixer.
 

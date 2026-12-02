@@ -17,6 +17,8 @@
 #include "esp_audio_dec_default.h"
 #include "esp_extractor_defaults.h"
 
+#include "player_fake_wav.h"
+
 #define TEST_MEMORY_LEAK_THRESHOLD  512
 
 extern void esp_player_service_ut_force_link(void);
@@ -35,6 +37,7 @@ void tearDown(void)
 void app_main(void)
 {
     esp_player_service_ut_force_link();
+    ESP_ERROR_CHECK(player_fake_wav_mount());
     ESP_ERROR_CHECK(esp_extractor_register_default());
     ESP_ERROR_CHECK(esp_audio_dec_register_default());
 

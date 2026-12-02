@@ -176,7 +176,8 @@ static esp_err_t get_slot_stream(player_out_handle_t handle, uint8_t idx,
     return ESP_OK;
 }
 
-/* UI volume [0,100] -> ALC dB (0 -> mute, 100 -> 0). */
+/* UI volume [0,100] -> ALC dB: 0 -> mute, 1..99 -> -63..-1 dB, 100 -> 0 dB.
+   Only 0 may reach the mute value, so volume 1 is still audible. */
 static int8_t volume_to_alc_db(uint8_t volume)
 {
     if (volume == 0) {
@@ -185,7 +186,7 @@ static int8_t volume_to_alc_db(uint8_t volume)
     if (volume >= 100) {
         return 0;
     }
-    return (int8_t)((volume * 64 / 100) - 64);
+    return (int8_t)(PLAYER_OUT_ALC_MUTE_DB + 1 + ((int)(volume - 1) * 63) / 99);
 }
 
 esp_err_t player_out_audio_register_elements(void *pool)
@@ -314,7 +315,12 @@ esp_err_t player_out_audio_open(player_out_handle_t handle)
         .core = handle->task_cfg.core,
         .stack_in_ext = handle->task_cfg.stack_in_ext,
     };
-    esp_audio_render_task_reconfigure(handle->render, &task_cfg);
+    esp_audio_render_err_t task_ret = esp_audio_render_task_reconfigure(handle->render, &task_cfg);
+    if (task_ret != ESP_AUDIO_RENDER_ERR_OK) {
+        /* Not fatal: the render keeps its default task settings. */
+        ESP_LOGW(TAG, "Failed to apply mixer task config (stack %u, prio %d, core %d): %d",
+                 (unsigned)task_cfg.stack, (int)task_cfg.prio, (int)task_cfg.core, (int)task_ret);
+    }
     /* Codec open uses the fixed render format; fail -> tear down render. */
     ret = open_codec_dev_if_needed(handle);
     if (ret != ESP_OK) {
@@ -393,11 +399,37 @@ esp_err_t player_out_slot_set_volume(player_out_handle_t handle, uint8_t idx,
         alc == NULL) {
         return ESP_ERR_NOT_FOUND;
     }
-    /* alc_set_gain rejects 0xFF; set each channel (default max_ch=2). */
+    /* alc_set_gain rejects 0xFF; set each active channel. While ALC is opened,
+       its AE handle rejects indices >= alc_cfg->channel (e.g. a mono URL has
+       1 channel even though max_ch=2). While closed, sync up to default stereo
+       so a later 1ch -> 2ch switch never leaves channel 1 at an older gain. */
     int8_t db = volume_to_alc_db(volume);
-    uint8_t ch = channels != 0 ? channels : PLAYER_OUT_DEFAULT_CHANNEL;
+    const esp_ae_alc_cfg_t *alc_cfg = (const esp_ae_alc_cfg_t *)OBJ_GET_CFG(alc);
+    esp_gmf_event_state_t alc_state = ESP_GMF_EVENT_STATE_NONE;
+    (void)esp_gmf_element_get_state(alc, &alc_state);
+    uint8_t cfg_ch = (alc_cfg != NULL && alc_cfg->channel != 0) ? alc_cfg->channel : 0;
+    bool alc_open = (alc_state == ESP_GMF_EVENT_STATE_OPENING || alc_state == ESP_GMF_EVENT_STATE_RUNNING);
+    alc_open = alc_open || (alc_state == ESP_GMF_EVENT_STATE_PAUSED);
+    uint8_t ch;
+    if (alc_open && cfg_ch != 0) {
+        ch = cfg_ch;
+    } else {
+        uint8_t want = channels != 0 ? channels : PLAYER_OUT_DEFAULT_CHANNEL;
+        ch = cfg_ch > want ? cfg_ch : want;
+    }
+    /* All channels carry the same gain (this is the only writer), so channel 0
+       holds the value to roll back to if a later channel is rejected. */
+    int8_t prev_db = db;
+    if (esp_gmf_alc_get_gain(alc, 0, &prev_db) != ESP_GMF_ERR_OK) {
+        prev_db = db;
+    }
     for (uint8_t i = 0; i < ch; i++) {
         if (esp_gmf_alc_set_gain(alc, i, db) != ESP_GMF_ERR_OK) {
+            ESP_LOGE(TAG, "Failed to set ALC gain on slot %u channel %u", (unsigned)idx, (unsigned)i);
+            /* Undo the channels already changed so they stay matched. */
+            for (uint8_t j = 0; j < i; j++) {
+                (void)esp_gmf_alc_set_gain(alc, j, prev_db);
+            }
             return ESP_FAIL;
         }
     }
@@ -444,14 +476,13 @@ esp_err_t player_out_set_device_volume(player_out_handle_t handle, uint8_t volum
     if (handle == NULL) {
         return ESP_ERR_INVALID_ARG;
     }
-    handle->device_volume = volume;
-    if (handle->codec_dev == NULL) {
-        return ESP_OK;
-    }
-    if (esp_codec_dev_set_out_vol(handle->codec_dev, (int)volume) != ESP_CODEC_DEV_OK) {
+    if (handle->codec_dev != NULL &&
+        esp_codec_dev_set_out_vol(handle->codec_dev, (int)volume) != ESP_CODEC_DEV_OK) {
         ESP_LOGE(TAG, "Failed to set codec output volume to %u", (unsigned)volume);
         return ESP_FAIL;
     }
+    /* Remember only what was applied (or is applied when the codec opens). */
+    handle->device_volume = volume;
     return ESP_OK;
 }
 

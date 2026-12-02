@@ -1,6 +1,13 @@
 # Changelog
 
-## Unreleased
+## v1.0.0-beta1
+
+### Bug Fixes
+
+- Fixed race between playlist auto-advance and user transport/navigation calls via per-slot generation counter and control lock (`ctrl_lock`)
+- Fixed linked-stream lifecycle across `esp_service_stop()` / `esp_service_start()` and rejected direct `set_url()` / `play()` on linked streams
+- Preserved user pause intent across `EXCLUSIVE` preemption and rolled back state on failed configuration calls
+- Hardened parameter validation for playback speed, mix configuration, volume mapping, and excluded `test_apps/` from the component archive in `idf_component.yml`
 
 ### Changes
 

@@ -1,10 +1,14 @@
-version: "0.5.2~1"
+version: "1.0.0-beta1"
 description: >-
   Multi-stream playback SINK service on esp_media_service: mixer, stream,
   URL / feed / link, playlist, ID3, optional video output via subclass attach
 url: https://github.com/espressif/esp-adf/tree/master/components/esp_player_service
 documentation: "https://github.com/espressif/esp-adf/blob/master/components/esp_player_service/README.md"
 issues: "https://github.com/espressif/esp-adf/issues"
+
+files:
+  exclude:
+    - "test_apps/**/*"
 
 tags:
   - "player_service"

@@ -5,12 +5,14 @@
  * See LICENSE file for details.
  */
 
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 
 #include "esp_fourcc.h"
@@ -25,6 +27,9 @@
 #include "esp_player_service.h"
 #include "esp_player_service_playback.h"
 #include "esp_player_service_setup.h"
+#include "internal/esp_player_service_subclass.h"
+
+#include "player_fake_wav.h"
 
 #define UT_PLAYBACK_PLAYED_BIT    BIT0
 #define UT_PLAYBACK_FINISHED_BIT  BIT1
@@ -49,6 +54,24 @@ typedef struct {
 typedef struct {
     EventGroupHandle_t  events;
 } playback_wait_ctx_t;
+
+typedef struct {
+    esp_player_service_t  *service;
+    esp_media_stream_id_t  stream;
+    SemaphoreHandle_t      finished;   /* Given from the event callback on FINISHED */
+    SemaphoreHandle_t      done;       /* Given by the worker task after action returns */
+    bool                   call_next;  /* true: esp_player_service_next, false: esp_player_service_stop */
+    esp_err_t              stop_ret;
+    volatile int           track_changed_count;
+} ut_stop_race_ctx_t;
+
+typedef struct {
+    esp_player_service_t  *service;
+    esp_media_stream_id_t  stream;
+    SemaphoreHandle_t      entered;
+    SemaphoreHandle_t      done;
+    volatile bool          stop;
+} ut_feed_teardown_ctx_t;
 
 static esp_err_t mock_get_role(esp_service_t *service, esp_media_role_t *out_role);
 static esp_err_t mock_get_provider(esp_service_t *service, esp_media_stream_id_t stream,
@@ -266,6 +289,115 @@ static esp_err_t audio_ut_setup_custom(esp_player_service_t *service,
     return esp_player_service_apply_setup(service, &setup_cfg);
 }
 
+static esp_err_t ut_stop_race_event_cb(const esp_player_service_event_msg_t *msg, void *ctx)
+{
+    ut_stop_race_ctx_t *race = (ut_stop_race_ctx_t *)ctx;
+    if (race == NULL || msg == NULL) {
+        return ESP_OK;
+    }
+    if (msg->type == ESP_PLAYER_SERVICE_EVENT_FINISHED) {
+        /* Hand off to an application task, as the callback contract asks. */
+        xSemaphoreGive(race->finished);
+    } else if (msg->type == ESP_PLAYER_SERVICE_EVENT_TRACK_CHANGED) {
+        race->track_changed_count++;
+    }
+    return ESP_OK;
+}
+
+static void ut_stop_race_task(void *arg)
+{
+    ut_stop_race_ctx_t *race = (ut_stop_race_ctx_t *)arg;
+    if (xSemaphoreTake(race->finished, pdMS_TO_TICKS(3000)) == pdTRUE) {
+        if (race->call_next) {
+            race->stop_ret = esp_player_service_next(race->service, race->stream);
+        } else {
+            race->stop_ret = esp_player_service_stop(race->service, race->stream);
+        }
+    } else {
+        race->stop_ret = ESP_ERR_TIMEOUT;
+    }
+    xSemaphoreGive(race->done);
+    vTaskDelete(NULL);
+}
+
+static void ut_feed_teardown_task(void *arg)
+{
+    ut_feed_teardown_ctx_t *ctx = (ut_feed_teardown_ctx_t *)arg;
+    static uint8_t pcm[3840];
+    bool notified = false;
+    int64_t pts = 0;
+    while (!ctx->stop) {
+        esp_media_frame_t frame = {
+            .track_id = 1,
+            .type = ESP_MEDIA_TRACK_TYPE_AUDIO,
+            .data = pcm,
+            .size = sizeof(pcm),
+            .pts = pts,
+        };
+        pts += 20;
+        if (!notified) {
+            notified = true;
+            xSemaphoreGive(ctx->entered);
+        }
+        esp_err_t ret = esp_player_service_write_frame(ctx->service, ctx->stream, &frame);
+        if (ret != ESP_OK && ret != ESP_ERR_TIMEOUT) {
+            break;
+        }
+    }
+    xSemaphoreGive(ctx->done);
+    vTaskDelete(NULL);
+}
+
+static void ut_query_poll_task(void *arg)
+{
+    ut_feed_teardown_ctx_t *ctx = (ut_feed_teardown_ctx_t *)arg;
+    xSemaphoreGive(ctx->entered);
+    while (!ctx->stop) {
+        esp_player_state_t st = ESP_PLAYER_STATE_IDLE;
+        uint64_t pos = 0;
+        uint64_t dur = 0;
+        const esp_extractor_id3_info_t *id3 = NULL;
+        (void)esp_player_service_get_state(ctx->service, ctx->stream, &st);
+        (void)esp_player_service_get_position(ctx->service, ctx->stream, &pos);
+        (void)esp_player_service_get_duration(ctx->service, ctx->stream, &dur);
+        (void)esp_player_service_get_id3_info(ctx->service, ctx->stream, &id3);
+        taskYIELD();
+    }
+    xSemaphoreGive(ctx->done);
+    vTaskDelete(NULL);
+}
+
+static void ut_transport_churn_task(void *arg)
+{
+    ut_feed_teardown_ctx_t *ctx = (ut_feed_teardown_ctx_t *)arg;
+    xSemaphoreGive(ctx->entered);
+    while (!ctx->stop) {
+        esp_player_service_info_t info = {0};
+        (void)esp_player_service_set_url(ctx->service, ctx->stream,
+                                         PLAYER_FAKE_WAV_STEREO_48K_URL);
+        (void)esp_player_service_play(ctx->service, ctx->stream);
+        (void)esp_player_service_set_volume(ctx->service, ctx->stream, 60);
+        (void)esp_player_service_set_output_volume(ctx->service, 70);
+        (void)esp_player_service_get_info(ctx->service, &info);
+        vTaskDelay(pdMS_TO_TICKS(2));
+    }
+    xSemaphoreGive(ctx->done);
+    vTaskDelete(NULL);
+}
+
+static bool ut_wait_stream_state(esp_player_service_t *service, esp_media_stream_id_t stream,
+                                 esp_player_state_t target, int timeout_ms)
+{
+    esp_player_state_t st = ESP_PLAYER_STATE_IDLE;
+    for (int waited = 0; waited < timeout_ms; waited += 20) {
+        if (esp_player_service_get_state(service, stream, &st) == ESP_OK && st == target) {
+            return true;
+        }
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+    return esp_player_service_get_state(service, stream, &st) == ESP_OK && st == target;
+}
+
 void esp_player_service_ut_force_link(void)  { }
 
 TEST_CASE("player service get_role is invalid before setup", "[esp_player_service]")
@@ -441,6 +573,12 @@ TEST_CASE("player service volume APIs for output and per-stream ALC", "[esp_play
         TEST_ASSERT_TRUE(wr == ESP_OK || wr == ESP_ERR_NOT_SUPPORTED);
         vTaskDelay(pdMS_TO_TICKS(5));
     }
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_set_volume(service, stream0, 0));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_get_volume(service, stream0, &vol));
+    TEST_ASSERT_EQUAL(0, vol);
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_set_volume(service, stream0, 1));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_get_volume(service, stream0, &vol));
+    TEST_ASSERT_EQUAL(1, vol);
     TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_set_volume(service, stream0, 70));
     TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_get_volume(service, stream0, &vol));
     TEST_ASSERT_EQUAL(70, vol);
@@ -1029,9 +1167,32 @@ TEST_CASE("player service feed path can re-feed after stop", "[esp_player_servic
     int count_after_first = cap.pcm_count;
     TEST_ASSERT_GREATER_THAN(0, count_after_first);
 
-    /* Stop the stream; re-feed without set_track keeps the configured track. */
+    /* Stop the stream; re-feed without set_track keeps the configured track,
+       but must still reject a URL-only PAUSE preempt policy set while stopped. */
     TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_stop(service, stream));
     vTaskDelay(pdMS_TO_TICKS(50));
+
+    esp_player_mix_cfg_t pause_mix = {
+        .active_gain = 1.0f,
+        .duck_gain = 0.5f,
+        .transition_ms = 50,
+        .priority = ESP_PLAYER_PRIO_BACKGROUND,
+        .preempt_mode = ESP_PLAYER_PREEMPT_COEXIST,
+        .on_preempt = ESP_PLAYER_ON_PREEMPT_PAUSE,
+    };
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_set_mix_cfg(service, stream, &pause_mix));
+    esp_media_frame_t probe_frame = {
+        .track_id = 1,
+        .type = ESP_MEDIA_TRACK_TYPE_AUDIO,
+        .data = pcm,
+        .size = sizeof(pcm),
+        .pts = 0,
+    };
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, esp_player_service_write_frame(service, stream, &probe_frame));
+
+    esp_player_mix_cfg_t drop_mix = pause_mix;
+    drop_mix.on_preempt = ESP_PLAYER_ON_PREEMPT_DROP;
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_set_mix_cfg(service, stream, &drop_mix));
 
     /* Re-feed: write_audio_frame must reopen a fresh fill:// player. */
     for (int i = 0; i < 20; i++) {
@@ -1043,8 +1204,7 @@ TEST_CASE("player service feed path can re-feed after stop", "[esp_player_servic
             .size = sizeof(pcm),
             .pts = (int64_t)i * 20,
         };
-        esp_err_t ret = esp_player_service_write_frame(service, stream, &frame);
-        TEST_ASSERT_TRUE(ret == ESP_OK || ret == ESP_ERR_NOT_SUPPORTED);
+        TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_write_frame(service, stream, &frame));
         vTaskDelay(pdMS_TO_TICKS(5));
     }
     vTaskDelay(pdMS_TO_TICKS(100));
@@ -1183,6 +1343,18 @@ TEST_CASE("player service mix cfg rejects DROP on URL source", "[esp_player_serv
     pause_cfg.on_preempt = ESP_PLAYER_ON_PREEMPT_PAUSE;
     TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_set_mix_cfg(service, stream, &pause_cfg));
 
+    /* Linking a source onto a PAUSE-configured slot must fail cleanly without
+       marking the slot linked. */
+    mock_source_t source;
+    esp_media_track_info_t track = make_audio_track(1);
+    init_source(&source, &track, 1);
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG,
+                      esp_media_service_link(ESP_SERVICE_BASE(&source.service),
+                                             ESP_MEDIA_DEFAULT_STREAM,
+                                             ESP_SERVICE_BASE(service), stream));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_set_url(service, stream, "file:///nonexistent.mp3"));
+    deinit_source(&source);
+
     audio_ut_destroy_service(service);
 }
 
@@ -1193,10 +1365,11 @@ TEST_CASE("player service mix cfg rejects DROP on URL source", "[esp_player_serv
 TEST_CASE("player service auto-advances playlist on finish", "[esp_player_service]")
 {
     /* Drive the feed path to EOS so the player emits FINISHED. With a playlist
-       attached, player_event_bridge arms the advance timer, which calls
-       esp_playlist_next + restart_with_url and emits TRACK_CHANGED. The next
-       item's URL need not be decodable: TRACK_CHANGED is emitted once the URL
-       stream is (re)started. */
+       attached, player_event_bridge raises auto_advance_pending and wakes the
+       ps_defer task, which calls esp_playlist_next + restart_with_url and emits
+       TRACK_CHANGED. The next item's URL need not be decodable: TRACK_CHANGED
+       is emitted once the URL stream is (re)started, and an undecodable item
+       ends in ERROR, which does not advance again. */
     audio_ut_capture_ctx_t cap = {0};
     playlist_event_ctx_t ev = {0};
     esp_player_service_cfg_t cfg = ESP_PLAYER_SERVICE_CFG_DEFAULT();
@@ -1245,8 +1418,7 @@ TEST_CASE("player service auto-advances playlist on finish", "[esp_player_servic
             .pts = (int64_t)i * 20,
             .flags = (i == 4) ? ESP_MEDIA_FRAME_FLAG_EOS : 0,
         };
-        esp_err_t ret = esp_player_service_write_frame(service, stream, &frame);
-        TEST_ASSERT_TRUE(ret == ESP_OK || ret == ESP_ERR_NOT_SUPPORTED);
+        TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_write_frame(service, stream, &frame));
         vTaskDelay(pdMS_TO_TICKS(10));
     }
 
@@ -1257,15 +1429,870 @@ TEST_CASE("player service auto-advances playlist on finish", "[esp_player_servic
         vTaskDelay(pdMS_TO_TICKS(10));
     }
     TEST_ASSERT_TRUE(advanced);
+    /* Let any second (wrong) advance show up before checking. */
+    vTaskDelay(pdMS_TO_TICKS(300));
+    TEST_ASSERT_EQUAL(1, ev.track_changed_count);
 
-    /* Playlist should have moved off index 0. */
+    /* One FINISHED moves the playlist exactly one item. */
     esp_playlist_info_t info = {0};
     TEST_ASSERT_EQUAL(ESP_OK, esp_playlist_curr(pl, &info));
-    TEST_ASSERT_NOT_EQUAL(0, info.index);
+    TEST_ASSERT_EQUAL(1, info.index);
 
     esp_player_service_stop(service, stream);
     vTaskDelay(pdMS_TO_TICKS(50));
     TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_set_playlist(service, stream, NULL));
     audio_ut_destroy_service(service);
     TEST_ASSERT_EQUAL(ESP_OK, esp_playlist_del(pl));
+}
+
+/* ------------------------------------------------------------------------- */
+/* Transport vs. deferred auto-advance                                        */
+/* ------------------------------------------------------------------------- */
+
+TEST_CASE("player service stop after FINISHED cancels playlist auto-advance", "[esp_player_service]")
+{
+    /* The application reacts to FINISHED by stopping the stream from its own
+       (high priority) task. That stop lands between the FINISHED callback and
+       the ps_defer auto-advance; once it returns ESP_OK the stream must stay
+       stopped and the playlist must not move. Previously the defer task still
+       ran set_url + play on the next item after the stop. */
+    /* Static: the helper task and callbacks may outlive a failed assertion. */
+    static ut_stop_race_ctx_t race;
+    memset(&race, 0, sizeof(race));
+    race.stream = ESP_MEDIA_DEFAULT_STREAM;
+    race.stop_ret = ESP_FAIL;
+    race.finished = xSemaphoreCreateBinary();
+    race.done = xSemaphoreCreateBinary();
+    TEST_ASSERT_NOT_NULL(race.finished);
+    TEST_ASSERT_NOT_NULL(race.done);
+
+    audio_ut_capture_ctx_t cap = {0};
+    esp_player_service_cfg_t cfg = ESP_PLAYER_SERVICE_CFG_DEFAULT();
+    cfg.max_stream_num = 1;
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_create(&cfg, &race.service));
+    esp_player_service_pcm_fmt_t fixed_info = {
+        .sample_rate = 48000,
+        .bits_per_sample = 16,
+        .channel = 2,
+    };
+    TEST_ASSERT_EQUAL(ESP_OK, audio_ut_setup_custom(race.service, &fixed_info, audio_ut_writer, &cap));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_set_event_cb(race.service, ut_stop_race_event_cb, &race));
+
+    esp_playlist_handle_t pl = NULL;
+    esp_playlist_cfg_t pl_cfg = {.playlist_name = "ut"};
+    TEST_ASSERT_EQUAL(ESP_OK, esp_playlist_new(&pl_cfg, &pl));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_playlist_import_ram(pl, k_playlist_json, 0));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_set_playlist(race.service, race.stream, pl));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_set_repeat_mode(race.service, race.stream,
+                                                                 ESP_PLAYLIST_REPEAT_ALL));
+
+    esp_media_track_info_t track = {
+        .id = 1,
+        .type = ESP_MEDIA_TRACK_TYPE_AUDIO,
+    };
+    track.info.audio.codec = ESP_FOURCC_PCM;
+    track.info.audio.sample_rate = 48000;
+    track.info.audio.bits_per_sample = 16;
+    track.info.audio.channel = 2;
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_set_track(race.service, race.stream, &track));
+
+    /* Above the defer task, so the stop is issued before the advance runs. */
+    TEST_ASSERT_EQUAL(pdPASS, xTaskCreate(ut_stop_race_task, "ut_stop_race", 4096, &race,
+                                          configMAX_PRIORITIES - 2, NULL));
+
+    uint8_t pcm[3840];
+    for (int i = 0; i < 5; i++) {
+        memset(pcm, (uint8_t)i, sizeof(pcm));
+        esp_media_frame_t frame = {
+            .track_id = 1,
+            .type = ESP_MEDIA_TRACK_TYPE_AUDIO,
+            .data = pcm,
+            .size = sizeof(pcm),
+            .pts = (int64_t)i * 20,
+            .flags = (i == 4) ? ESP_MEDIA_FRAME_FLAG_EOS : 0,
+        };
+        TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_write_frame(race.service, race.stream, &frame));
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+
+    TEST_ASSERT_EQUAL(pdTRUE, xSemaphoreTake(race.done, pdMS_TO_TICKS(5000)));
+    TEST_ASSERT_EQUAL(ESP_OK, race.stop_ret);
+
+    /* Give a (wrong) deferred advance time to restart the stream. */
+    vTaskDelay(pdMS_TO_TICKS(300));
+    esp_player_state_t st = ESP_PLAYER_STATE_IDLE;
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_get_state(race.service, race.stream, &st));
+    TEST_ASSERT_EQUAL(ESP_PLAYER_STATE_STOPPED, st);
+    TEST_ASSERT_EQUAL(0, race.track_changed_count);
+    esp_playlist_info_t info = {0};
+    TEST_ASSERT_EQUAL(ESP_OK, esp_playlist_curr(pl, &info));
+    TEST_ASSERT_EQUAL(0, info.index);
+
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_set_playlist(race.service, race.stream, NULL));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_set_event_cb(race.service, NULL, NULL));
+    audio_ut_destroy_service(race.service);
+    TEST_ASSERT_EQUAL(ESP_OK, esp_playlist_del(pl));
+    vSemaphoreDelete(race.finished);
+    vSemaphoreDelete(race.done);
+}
+
+TEST_CASE("player service set_url while playing switches input", "[esp_player_service]")
+{
+    /* A new URL on a running stream stops the current input first instead of
+       failing with ESP_ERR_NOT_SUPPORTED from esp_player. */
+    audio_ut_capture_ctx_t cap = {0};
+    esp_player_service_cfg_t cfg = ESP_PLAYER_SERVICE_CFG_DEFAULT();
+    cfg.max_stream_num = 1;
+    esp_player_service_t *service = NULL;
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_create(&cfg, &service));
+    esp_player_service_pcm_fmt_t fixed_info = {
+        .sample_rate = 48000,
+        .bits_per_sample = 16,
+        .channel = 2,
+    };
+    TEST_ASSERT_EQUAL(ESP_OK, audio_ut_setup_custom(service, &fixed_info, audio_ut_writer, &cap));
+
+    esp_media_stream_id_t stream = ESP_MEDIA_DEFAULT_STREAM;
+    esp_media_track_info_t track = {
+        .id = 1,
+        .type = ESP_MEDIA_TRACK_TYPE_AUDIO,
+    };
+    track.info.audio.codec = ESP_FOURCC_PCM;
+    track.info.audio.sample_rate = 48000;
+    track.info.audio.bits_per_sample = 16;
+    track.info.audio.channel = 2;
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_set_track(service, stream, &track));
+
+    /* No EOS: the fill:// session keeps the player active. */
+    uint8_t pcm[3840] = {0};
+    for (int i = 0; i < 3; i++) {
+        esp_media_frame_t frame = {
+            .track_id = 1,
+            .type = ESP_MEDIA_TRACK_TYPE_AUDIO,
+            .data = pcm,
+            .size = sizeof(pcm),
+            .pts = (int64_t)i * 20,
+        };
+        TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_write_frame(service, stream, &frame));
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    esp_player_state_t st = ESP_PLAYER_STATE_IDLE;
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_get_state(service, stream, &st));
+    TEST_ASSERT_TRUE(st == ESP_PLAYER_STATE_PREPARING || st == ESP_PLAYER_STATE_PLAYING ||
+                     st == ESP_PLAYER_STATE_PAUSED);
+
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_set_url(service, stream, "file:///nonexistent.mp3"));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_get_state(service, stream, &st));
+    TEST_ASSERT_FALSE(st == ESP_PLAYER_STATE_PREPARING || st == ESP_PLAYER_STATE_PLAYING ||
+                      st == ESP_PLAYER_STATE_PAUSED);
+
+    esp_player_service_stop(service, stream);
+    vTaskDelay(pdMS_TO_TICKS(50));
+    audio_ut_destroy_service(service);
+}
+
+TEST_CASE("player service next after FINISHED advances playlist only once", "[esp_player_service]")
+{
+    /* When an application task reacts to FINISHED by calling esp_player_service_next(),
+       that manual navigation must supersede the pending ps_defer auto-advance so the
+       playlist moves by 1 item instead of 2. */
+    static ut_stop_race_ctx_t race;
+    memset(&race, 0, sizeof(race));
+    race.stream = ESP_MEDIA_DEFAULT_STREAM;
+    race.call_next = true;
+    race.stop_ret = ESP_FAIL;
+    race.finished = xSemaphoreCreateBinary();
+    race.done = xSemaphoreCreateBinary();
+    TEST_ASSERT_NOT_NULL(race.finished);
+    TEST_ASSERT_NOT_NULL(race.done);
+
+    audio_ut_capture_ctx_t cap = {0};
+    esp_player_service_cfg_t cfg = ESP_PLAYER_SERVICE_CFG_DEFAULT();
+    cfg.max_stream_num = 1;
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_create(&cfg, &race.service));
+    esp_player_service_pcm_fmt_t fixed_info = {
+        .sample_rate = 48000,
+        .bits_per_sample = 16,
+        .channel = 2,
+    };
+    TEST_ASSERT_EQUAL(ESP_OK, audio_ut_setup_custom(race.service, &fixed_info, audio_ut_writer, &cap));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_set_event_cb(race.service, ut_stop_race_event_cb, &race));
+
+    esp_playlist_handle_t pl = NULL;
+    esp_playlist_cfg_t pl_cfg = {.playlist_name = "ut"};
+    TEST_ASSERT_EQUAL(ESP_OK, esp_playlist_new(&pl_cfg, &pl));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_playlist_import_ram(pl, k_playlist_json, 0));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_set_playlist(race.service, race.stream, pl));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_set_repeat_mode(race.service, race.stream,
+                                                                 ESP_PLAYLIST_REPEAT_ALL));
+
+    esp_media_track_info_t track = {
+        .id = 1,
+        .type = ESP_MEDIA_TRACK_TYPE_AUDIO,
+    };
+    track.info.audio.codec = ESP_FOURCC_PCM;
+    track.info.audio.sample_rate = 48000;
+    track.info.audio.bits_per_sample = 16;
+    track.info.audio.channel = 2;
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_set_track(race.service, race.stream, &track));
+
+    TEST_ASSERT_EQUAL(pdPASS, xTaskCreate(ut_stop_race_task, "ut_next_race", 4096, &race,
+                                          configMAX_PRIORITIES - 2, NULL));
+
+    uint8_t pcm[3840];
+    for (int i = 0; i < 5; i++) {
+        memset(pcm, (uint8_t)i, sizeof(pcm));
+        esp_media_frame_t frame = {
+            .track_id = 1,
+            .type = ESP_MEDIA_TRACK_TYPE_AUDIO,
+            .data = pcm,
+            .size = sizeof(pcm),
+            .pts = (int64_t)i * 20,
+            .flags = (i == 4) ? ESP_MEDIA_FRAME_FLAG_EOS : 0,
+        };
+        TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_write_frame(race.service, race.stream, &frame));
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+
+    TEST_ASSERT_EQUAL(pdTRUE, xSemaphoreTake(race.done, pdMS_TO_TICKS(5000)));
+    TEST_ASSERT_EQUAL(ESP_OK, race.stop_ret);
+
+    /* Wait for ps_defer to run and confirm no second advance occurs. */
+    vTaskDelay(pdMS_TO_TICKS(300));
+    TEST_ASSERT_EQUAL(1, race.track_changed_count);
+    esp_playlist_info_t info = {0};
+    TEST_ASSERT_EQUAL(ESP_OK, esp_playlist_curr(pl, &info));
+    TEST_ASSERT_EQUAL(1, info.index);
+
+    esp_player_service_stop(race.service, race.stream);
+    vTaskDelay(pdMS_TO_TICKS(50));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_set_playlist(race.service, race.stream, NULL));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_set_event_cb(race.service, NULL, NULL));
+    audio_ut_destroy_service(race.service);
+    TEST_ASSERT_EQUAL(ESP_OK, esp_playlist_del(pl));
+    vSemaphoreDelete(race.finished);
+    vSemaphoreDelete(race.done);
+}
+
+TEST_CASE("player service linked stream start-stop-start cycle and transport guards", "[esp_player_service]")
+{
+    esp_media_track_info_t track = make_audio_track(1);
+    mock_source_t source;
+    init_source(&source, &track, 1);
+
+    audio_ut_capture_ctx_t cap = {0};
+    esp_player_service_cfg_t cfg = ESP_PLAYER_SERVICE_CFG_DEFAULT();
+    cfg.max_stream_num = 1;
+    esp_player_service_t *sink = NULL;
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_create(&cfg, &sink));
+
+    esp_player_service_pcm_fmt_t fixed_info = {
+        .sample_rate = 48000,
+        .bits_per_sample = 16,
+        .channel = 2,
+    };
+    TEST_ASSERT_EQUAL(ESP_OK, audio_ut_setup_custom(sink, &fixed_info, audio_ut_writer, &cap));
+    esp_media_stream_id_t stream = ESP_MEDIA_DEFAULT_STREAM;
+    esp_service_t *sink_base = ESP_SERVICE_BASE(sink);
+
+    TEST_ASSERT_EQUAL(ESP_OK, esp_media_service_link(ESP_SERVICE_BASE(&source.service),
+                                                     ESP_MEDIA_DEFAULT_STREAM, sink_base, stream));
+
+    /* A linked stream is owned by the provider bridge; set_url and play must be rejected. */
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE,
+                      esp_player_service_set_url(sink, stream, "file:///nonexistent.mp3"));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, esp_player_service_play(sink, stream));
+
+    /* Cycle 1: start -> push frames -> stop sink service. */
+    TEST_ASSERT_EQUAL(ESP_OK, esp_service_start(sink_base));
+    TEST_ASSERT_GREATER_THAN(0, audio_ut_push_link_pcm(source.mngr, 15, 0x20, 1));
+    TEST_ASSERT_TRUE(audio_ut_wait_pcm_above(&cap, 0, 1500));
+
+    /* Transport stop on a linked stream keeps it linked. */
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_stop(sink, stream));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE,
+                      esp_player_service_set_url(sink, stream, "file:///nonexistent.mp3"));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, esp_player_service_play(sink, stream));
+
+    TEST_ASSERT_EQUAL(ESP_OK, esp_service_stop(sink_base));
+
+    /* Starting and stopping again while the linked provider is still aborted must not deadlock. */
+    TEST_ASSERT_EQUAL(ESP_OK, esp_service_start(sink_base));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_service_stop(sink_base));
+
+    /* Cycle 2: unlink old source, relink a fresh source, and verify frames flow again. */
+    TEST_ASSERT_EQUAL(ESP_OK, esp_media_service_unlink(ESP_SERVICE_BASE(&source.service),
+                                                       ESP_MEDIA_DEFAULT_STREAM, sink_base, stream));
+    deinit_source(&source);
+    init_source(&source, &track, 1);
+    TEST_ASSERT_EQUAL(ESP_OK, esp_media_service_link(ESP_SERVICE_BASE(&source.service),
+                                                     ESP_MEDIA_DEFAULT_STREAM, sink_base, stream));
+    int before_second = cap.pcm_count;
+    TEST_ASSERT_EQUAL(ESP_OK, esp_service_start(sink_base));
+    TEST_ASSERT_GREATER_THAN(0, audio_ut_push_link_pcm(source.mngr, 15, 0x40, 1));
+    TEST_ASSERT_TRUE(audio_ut_wait_pcm_above(&cap, before_second, 1500));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_service_stop(sink_base));
+
+    audio_ut_destroy_service(sink);
+    deinit_source(&source);
+}
+
+TEST_CASE("player service EXCLUSIVE preemption preserves user pause and resume intent", "[esp_player_service]")
+{
+    audio_ut_capture_ctx_t cap = {0};
+    esp_player_service_cfg_t cfg = ESP_PLAYER_SERVICE_CFG_DEFAULT();
+    cfg.max_stream_num = 2;
+    esp_player_service_t *service = NULL;
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_create(&cfg, &service));
+
+    esp_player_service_pcm_fmt_t fixed_info = {
+        .sample_rate = 48000,
+        .bits_per_sample = 16,
+        .channel = 2,
+    };
+    TEST_ASSERT_EQUAL(ESP_OK, audio_ut_setup_custom(service, &fixed_info, audio_ut_writer, &cap));
+
+    esp_media_stream_id_t bg_stream = ESP_MEDIA_DEFAULT_STREAM;
+    esp_media_stream_id_t fg_stream = (esp_media_stream_id_t)1;
+
+    esp_media_track_info_t track = {
+        .id = 1,
+        .type = ESP_MEDIA_TRACK_TYPE_AUDIO,
+    };
+    track.info.audio.codec = ESP_FOURCC_PCM;
+    track.info.audio.sample_rate = 48000;
+    track.info.audio.bits_per_sample = 16;
+    track.info.audio.channel = 2;
+
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_set_url(service, bg_stream,
+                                                         PLAYER_FAKE_WAV_STEREO_48K_URL));
+    esp_player_mix_cfg_t bg_cfg = {
+        .active_gain = 1.0f,
+        .duck_gain = 0.4f,
+        .transition_ms = 50,
+        .priority = ESP_PLAYER_PRIO_BACKGROUND,
+        .preempt_mode = ESP_PLAYER_PREEMPT_COEXIST,
+        .on_preempt = ESP_PLAYER_ON_PREEMPT_PAUSE,
+    };
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_set_mix_cfg(service, bg_stream, &bg_cfg));
+
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_set_track(service, fg_stream, &track));
+    esp_player_mix_cfg_t fg_cfg = {
+        .active_gain = 1.0f,
+        .duck_gain = 1.0f,
+        .transition_ms = 50,
+        .priority = ESP_PLAYER_PRIO_URGENT,
+        .preempt_mode = ESP_PLAYER_PREEMPT_EXCLUSIVE,
+        .on_preempt = ESP_PLAYER_ON_PREEMPT_DROP,
+    };
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_set_mix_cfg(service, fg_stream, &fg_cfg));
+
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_play(service, bg_stream));
+    TEST_ASSERT_TRUE(ut_wait_stream_state(service, bg_stream, ESP_PLAYER_STATE_PLAYING, 2000));
+    TEST_ASSERT_TRUE(audio_ut_wait_pcm_above(&cap, 0, 2000));
+
+    static uint8_t pcm[3840];
+    esp_player_state_t st = ESP_PLAYER_STATE_IDLE;
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_get_state(service, bg_stream, &st));
+    TEST_ASSERT_EQUAL(ESP_PLAYER_STATE_PLAYING, st);
+
+    /* Start EXCLUSIVE fg_stream; bg_stream must be preempt-paused. */
+    for (int i = 0; i < 5; i++) {
+        esp_media_frame_t frame = {
+            .track_id = 1,
+            .type = ESP_MEDIA_TRACK_TYPE_AUDIO,
+            .data = pcm,
+            .size = sizeof(pcm),
+            .pts = (int64_t)i * 20,
+        };
+        TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_write_frame(service, fg_stream, &frame));
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    vTaskDelay(pdMS_TO_TICKS(100));
+    bool preempted = false;
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_get_preempt_state(service, bg_stream, &preempted));
+    TEST_ASSERT_TRUE(preempted);
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_get_state(service, bg_stream, &st));
+    TEST_ASSERT_EQUAL(ESP_PLAYER_STATE_PAUSED, st);
+
+    /* User calls pause() while bg_stream is preempt-paused; when fg_stream stops,
+       bg_stream must remain PAUSED instead of auto-resuming. */
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_pause(service, bg_stream));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_stop(service, fg_stream));
+    vTaskDelay(pdMS_TO_TICKS(100));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_get_preempt_state(service, bg_stream, &preempted));
+    TEST_ASSERT_FALSE(preempted);
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_get_state(service, bg_stream, &st));
+    TEST_ASSERT_EQUAL(ESP_PLAYER_STATE_PAUSED, st);
+
+    /* Start EXCLUSIVE fg_stream again while bg_stream is already user-paused. */
+    for (int i = 0; i < 5; i++) {
+        esp_media_frame_t frame = {
+            .track_id = 1,
+            .type = ESP_MEDIA_TRACK_TYPE_AUDIO,
+            .data = pcm,
+            .size = sizeof(pcm),
+            .pts = (int64_t)i * 20,
+        };
+        TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_write_frame(service, fg_stream, &frame));
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    vTaskDelay(pdMS_TO_TICKS(100));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_get_preempt_state(service, bg_stream, &preempted));
+    TEST_ASSERT_TRUE(preempted);
+
+    /* User calls resume() while fg_stream still holds EXCLUSIVE floor: bg_stream
+       must stay PAUSED until fg_stream stops, then auto-resume to PLAYING. */
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_resume(service, bg_stream));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_get_state(service, bg_stream, &st));
+    TEST_ASSERT_EQUAL(ESP_PLAYER_STATE_PAUSED, st);
+
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_stop(service, fg_stream));
+    vTaskDelay(pdMS_TO_TICKS(100));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_get_preempt_state(service, bg_stream, &preempted));
+    TEST_ASSERT_FALSE(preempted);
+    TEST_ASSERT_TRUE(ut_wait_stream_state(service, bg_stream, ESP_PLAYER_STATE_PLAYING, 2000));
+
+    /* Stop + play immediately after EXCLUSIVE preempt-pause (before defer task
+       clears off-floor state) must clear preempt_paused so a later pause()
+       actually pauses the running stream instead of short-circuiting. */
+    for (int i = 0; i < 5; i++) {
+        esp_media_frame_t frame = {
+            .track_id = 1,
+            .type = ESP_MEDIA_TRACK_TYPE_AUDIO,
+            .data = pcm,
+            .size = sizeof(pcm),
+            .pts = (int64_t)i * 20,
+        };
+        TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_write_frame(service, fg_stream, &frame));
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    vTaskDelay(pdMS_TO_TICKS(100));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_get_state(service, bg_stream, &st));
+    TEST_ASSERT_EQUAL(ESP_PLAYER_STATE_PAUSED, st);
+
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_stop(service, bg_stream));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_set_url(service, bg_stream,
+                                                         PLAYER_FAKE_WAV_STEREO_48K_URL));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_play(service, bg_stream));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_stop(service, fg_stream));
+    TEST_ASSERT_TRUE(ut_wait_stream_state(service, bg_stream, ESP_PLAYER_STATE_PLAYING, 2000));
+    vTaskDelay(pdMS_TO_TICKS(100));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_get_state(service, bg_stream, &st));
+    TEST_ASSERT_EQUAL(ESP_PLAYER_STATE_PLAYING, st);
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_pause(service, bg_stream));
+    TEST_ASSERT_TRUE(ut_wait_stream_state(service, bg_stream, ESP_PLAYER_STATE_PAUSED, 1000));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_resume(service, bg_stream));
+    TEST_ASSERT_TRUE(ut_wait_stream_state(service, bg_stream, ESP_PLAYER_STATE_PLAYING, 1000));
+
+    esp_player_service_stop(service, bg_stream);
+    vTaskDelay(pdMS_TO_TICKS(50));
+    audio_ut_destroy_service(service);
+}
+
+TEST_CASE("player service validates speed and mix configuration bounds", "[esp_player_service]")
+{
+    esp_player_service_cfg_t cfg = ESP_PLAYER_SERVICE_CFG_DEFAULT();
+    esp_player_service_t *service = NULL;
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_create(&cfg, &service));
+
+    esp_player_service_setup_t setup_cfg = ESP_PLAYER_SERVICE_SETUP_DEFAULT();
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_apply_setup(service, &setup_cfg));
+
+    esp_media_stream_id_t stream = ESP_MEDIA_DEFAULT_STREAM;
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, esp_player_service_set_speed(service, stream, NAN));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, esp_player_service_set_speed(service, stream, INFINITY));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, esp_player_service_set_speed(service, stream, 0.0f));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, esp_player_service_set_speed(service, stream, -1.0f));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, esp_player_service_set_speed(service, stream, 4.01f));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, esp_player_service_set_speed(service, stream, 32.0f));
+
+    esp_player_mix_cfg_t mix = {
+        .active_gain = NAN,
+        .duck_gain = 0.5f,
+        .transition_ms = 50,
+        .priority = ESP_PLAYER_PRIO_BACKGROUND,
+        .preempt_mode = ESP_PLAYER_PREEMPT_COEXIST,
+        .on_preempt = ESP_PLAYER_ON_PREEMPT_PAUSE,
+    };
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, esp_player_service_set_mix_cfg(service, stream, &mix));
+    mix.active_gain = INFINITY;
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, esp_player_service_set_mix_cfg(service, stream, &mix));
+    mix.active_gain = 1.0f;
+    mix.duck_gain = NAN;
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, esp_player_service_set_mix_cfg(service, stream, &mix));
+    mix.duck_gain = 0.5f;
+    mix.priority = (esp_player_priority_t)99;
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, esp_player_service_set_mix_cfg(service, stream, &mix));
+
+    audio_ut_destroy_service(service);
+}
+
+TEST_CASE("player service concurrent write_frame during esp_service_stop is safe", "[esp_player_service]")
+{
+    audio_ut_capture_ctx_t cap = {0};
+    esp_player_service_cfg_t cfg = ESP_PLAYER_SERVICE_CFG_DEFAULT();
+    esp_player_service_t *service = NULL;
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_create(&cfg, &service));
+
+    esp_player_service_pcm_fmt_t fixed_info = {
+        .sample_rate = 48000,
+        .bits_per_sample = 16,
+        .channel = 2,
+    };
+    TEST_ASSERT_EQUAL(ESP_OK, audio_ut_setup_custom(service, &fixed_info, audio_ut_writer, &cap));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_service_start(ESP_SERVICE_BASE(service)));
+
+    esp_media_stream_id_t stream = ESP_MEDIA_DEFAULT_STREAM;
+    esp_media_track_info_t track = {
+        .id = 1,
+        .type = ESP_MEDIA_TRACK_TYPE_AUDIO,
+    };
+    track.info.audio.codec = ESP_FOURCC_PCM;
+    track.info.audio.sample_rate = 48000;
+    track.info.audio.bits_per_sample = 16;
+    track.info.audio.channel = 2;
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_set_track(service, stream, &track));
+
+    static uint8_t warm_pcm[3840];
+    for (int i = 0; i < 10; i++) {
+        esp_media_frame_t frame = {
+            .track_id = 1,
+            .type = ESP_MEDIA_TRACK_TYPE_AUDIO,
+            .data = warm_pcm,
+            .size = sizeof(warm_pcm),
+            .pts = (int64_t)i * 20,
+        };
+        TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_write_frame(service, stream, &frame));
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    /* Pause so the fill queue saturates and the writer task blocks inside submit_frame. */
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_pause(service, stream));
+
+    ut_feed_teardown_ctx_t feed_ctx = {
+        .service = service,
+        .stream = stream,
+        .entered = xSemaphoreCreateBinary(),
+        .done = xSemaphoreCreateBinary(),
+        .stop = false,
+    };
+    TEST_ASSERT_NOT_NULL(feed_ctx.entered);
+    TEST_ASSERT_NOT_NULL(feed_ctx.done);
+
+    ut_feed_teardown_ctx_t query_ctx = {
+        .service = service,
+        .stream = stream,
+        .entered = xSemaphoreCreateBinary(),
+        .done = xSemaphoreCreateBinary(),
+        .stop = false,
+    };
+    TEST_ASSERT_NOT_NULL(query_ctx.entered);
+    TEST_ASSERT_NOT_NULL(query_ctx.done);
+
+    TEST_ASSERT_EQUAL(pdPASS, xTaskCreate(ut_feed_teardown_task, "ut_feed_td", 4096,
+                                          &feed_ctx, uxTaskPriorityGet(NULL), NULL));
+    TEST_ASSERT_EQUAL(pdPASS, xTaskCreate(ut_query_poll_task, "ut_qry_td", 4096,
+                                          &query_ctx, uxTaskPriorityGet(NULL), NULL));
+    TEST_ASSERT_EQUAL(pdTRUE, xSemaphoreTake(feed_ctx.entered, pdMS_TO_TICKS(1000)));
+    TEST_ASSERT_EQUAL(pdTRUE, xSemaphoreTake(query_ctx.entered, pdMS_TO_TICKS(1000)));
+    vTaskDelay(pdMS_TO_TICKS(80));
+
+    /* Stop runtime while feeder and lock-free queries are in flight; must not UAF. */
+    TEST_ASSERT_EQUAL(ESP_OK, esp_service_stop(ESP_SERVICE_BASE(service)));
+    feed_ctx.stop = true;
+    query_ctx.stop = true;
+    TEST_ASSERT_EQUAL(pdTRUE, xSemaphoreTake(feed_ctx.done, pdMS_TO_TICKS(2000)));
+    TEST_ASSERT_EQUAL(pdTRUE, xSemaphoreTake(query_ctx.done, pdMS_TO_TICKS(2000)));
+
+    vSemaphoreDelete(query_ctx.entered);
+    vSemaphoreDelete(query_ctx.done);
+    vSemaphoreDelete(feed_ctx.entered);
+    vSemaphoreDelete(feed_ctx.done);
+    audio_ut_destroy_service(service);
+}
+
+TEST_CASE("player service volume works on playing mono URL and 1ch-to-2ch switch", "[esp_player_service]")
+{
+    audio_ut_capture_ctx_t cap = {0};
+    esp_player_service_cfg_t cfg = ESP_PLAYER_SERVICE_CFG_DEFAULT();
+    esp_player_service_t *service = NULL;
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_create(&cfg, &service));
+
+    esp_player_service_pcm_fmt_t fixed_info = {
+        .sample_rate = 16000,
+        .bits_per_sample = 16,
+        .channel = 2,
+    };
+    TEST_ASSERT_EQUAL(ESP_OK, audio_ut_setup_custom(service, &fixed_info, audio_ut_writer, &cap));
+
+    esp_media_stream_id_t stream = ESP_MEDIA_DEFAULT_STREAM;
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_set_url(service, stream,
+                                                         PLAYER_FAKE_WAV_MONO_16K_URL));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_play(service, stream));
+    TEST_ASSERT_TRUE(ut_wait_stream_state(service, stream, ESP_PLAYER_STATE_PLAYING, 2000));
+    TEST_ASSERT_TRUE(audio_ut_wait_pcm_above(&cap, 0, 2000));
+
+    /* Setting volume on a playing 1-channel URL must succeed without rolling back. */
+    uint8_t vol = 0;
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_set_volume(service, stream, 50));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_get_volume(service, stream, &vol));
+    TEST_ASSERT_EQUAL(50, vol);
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_set_volume(service, stream, 0));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_get_volume(service, stream, &vol));
+    TEST_ASSERT_EQUAL(0, vol);
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_stop(service, stream));
+
+    /* Switch the same slot from 1ch feed to 2ch stereo URL and mute: sample_info
+       from the 1ch feed must not leave channel 1 unmuted. */
+    esp_media_track_info_t mono_track = make_audio_track(1);
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_set_track(service, stream, &mono_track));
+    static uint8_t mono_pcm[640];
+    memset(mono_pcm, 0x20, sizeof(mono_pcm));
+    for (int i = 0; i < 4; i++) {
+        esp_media_frame_t frame = {
+            .track_id = 1,
+            .type = ESP_MEDIA_TRACK_TYPE_AUDIO,
+            .data = mono_pcm,
+            .size = sizeof(mono_pcm),
+            .pts = (int64_t)i * 20,
+        };
+        TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_write_frame(service, stream, &frame));
+    }
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_stop(service, stream));
+
+    int prev_pcm = cap.pcm_count;
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_set_url(service, stream,
+                                                         PLAYER_FAKE_WAV_STEREO_16K_URL));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_play(service, stream));
+    TEST_ASSERT_TRUE(ut_wait_stream_state(service, stream, ESP_PLAYER_STATE_PLAYING, 2000));
+    TEST_ASSERT_TRUE(audio_ut_wait_pcm_above(&cap, prev_pcm, 2000));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_set_volume(service, stream, 0));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_stop(service, stream));
+    audio_ut_destroy_service(service);
+}
+
+TEST_CASE("player service EXCLUSIVE preemption flushes ON_PREEMPT_DROP stream", "[esp_player_service]")
+{
+    audio_ut_capture_ctx_t cap = {0};
+    esp_player_service_cfg_t cfg = ESP_PLAYER_SERVICE_CFG_DEFAULT();
+    cfg.max_stream_num = 2;
+    esp_player_service_t *service = NULL;
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_create(&cfg, &service));
+
+    esp_player_service_pcm_fmt_t fixed_info = {
+        .sample_rate = 48000,
+        .bits_per_sample = 16,
+        .channel = 2,
+    };
+    TEST_ASSERT_EQUAL(ESP_OK, audio_ut_setup_custom(service, &fixed_info, audio_ut_writer, &cap));
+
+    esp_media_stream_id_t bg_stream = ESP_MEDIA_DEFAULT_STREAM;
+    esp_media_stream_id_t fg_stream = (esp_media_stream_id_t)1;
+
+    esp_media_track_info_t track = {
+        .id = 1,
+        .type = ESP_MEDIA_TRACK_TYPE_AUDIO,
+    };
+    track.info.audio.codec = ESP_FOURCC_PCM;
+    track.info.audio.sample_rate = 48000;
+    track.info.audio.bits_per_sample = 16;
+    track.info.audio.channel = 2;
+
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_set_track(service, bg_stream, &track));
+    esp_player_mix_cfg_t bg_cfg = {
+        .active_gain = 1.0f,
+        .duck_gain = 0.4f,
+        .transition_ms = 50,
+        .priority = ESP_PLAYER_PRIO_BACKGROUND,
+        .preempt_mode = ESP_PLAYER_PREEMPT_COEXIST,
+        .on_preempt = ESP_PLAYER_ON_PREEMPT_DROP,
+    };
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_set_mix_cfg(service, bg_stream, &bg_cfg));
+
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_set_track(service, fg_stream, &track));
+    esp_player_mix_cfg_t fg_cfg = {
+        .active_gain = 1.0f,
+        .duck_gain = 1.0f,
+        .transition_ms = 50,
+        .priority = ESP_PLAYER_PRIO_URGENT,
+        .preempt_mode = ESP_PLAYER_PREEMPT_EXCLUSIVE,
+        .on_preempt = ESP_PLAYER_ON_PREEMPT_DROP,
+    };
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_set_mix_cfg(service, fg_stream, &fg_cfg));
+
+    static uint8_t pcm[3840];
+    for (int i = 0; i < 12; i++) {
+        esp_media_frame_t frame = {
+            .track_id = 1,
+            .type = ESP_MEDIA_TRACK_TYPE_AUDIO,
+            .data = pcm,
+            .size = sizeof(pcm),
+            .pts = (int64_t)i * 20,
+        };
+        TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_write_frame(service, bg_stream, &frame));
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    esp_player_state_t st = ESP_PLAYER_STATE_IDLE;
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_get_state(service, bg_stream, &st));
+    TEST_ASSERT_EQUAL(ESP_PLAYER_STATE_PLAYING, st);
+
+    /* Rejected set_mix_cfg while mixer is running must not corrupt active mix state. */
+    esp_player_mix_cfg_t bad_cfg = bg_cfg;
+    bad_cfg.on_preempt = ESP_PLAYER_ON_PREEMPT_PAUSE;
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, esp_player_service_set_mix_cfg(service, bg_stream, &bad_cfg));
+
+    /* Start EXCLUSIVE fg_stream: DROP bg_stream must immediately stop and stay
+       preempted even as new frames are pushed (dropped without restarting). */
+    for (int i = 0; i < 5; i++) {
+        esp_media_frame_t frame = {
+            .track_id = 1,
+            .type = ESP_MEDIA_TRACK_TYPE_AUDIO,
+            .data = pcm,
+            .size = sizeof(pcm),
+            .pts = (int64_t)i * 20,
+        };
+        TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_write_frame(service, fg_stream, &frame));
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    vTaskDelay(pdMS_TO_TICKS(100));
+    bool preempted = false;
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_get_preempt_state(service, bg_stream, &preempted));
+    TEST_ASSERT_TRUE(preempted);
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_get_state(service, bg_stream, &st));
+    TEST_ASSERT_EQUAL(ESP_PLAYER_STATE_STOPPED, st);
+
+    for (int i = 0; i < 5; i++) {
+        esp_media_frame_t frame = {
+            .track_id = 1,
+            .type = ESP_MEDIA_TRACK_TYPE_AUDIO,
+            .data = pcm,
+            .size = sizeof(pcm),
+            .pts = (int64_t)(20 + i) * 20,
+        };
+        TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_write_frame(service, bg_stream, &frame));
+    }
+    vTaskDelay(pdMS_TO_TICKS(50));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_get_preempt_state(service, bg_stream, &preempted));
+    TEST_ASSERT_TRUE(preempted);
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_get_state(service, bg_stream, &st));
+    TEST_ASSERT_EQUAL(ESP_PLAYER_STATE_STOPPED, st);
+
+    /* An EOS tail frame arriving while bg_stream is preempt-dropped must also
+       be discarded instead of restarting the stopped player. */
+    esp_media_frame_t eos_frame = {
+        .track_id = 1,
+        .type = ESP_MEDIA_TRACK_TYPE_AUDIO,
+        .data = pcm,
+        .size = sizeof(pcm),
+        .pts = 500,
+        .flags = ESP_MEDIA_FRAME_FLAG_EOS,
+    };
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_write_frame(service, bg_stream, &eos_frame));
+    vTaskDelay(pdMS_TO_TICKS(80));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_get_preempt_state(service, bg_stream, &preempted));
+    TEST_ASSERT_TRUE(preempted);
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_get_state(service, bg_stream, &st));
+    TEST_ASSERT_EQUAL(ESP_PLAYER_STATE_STOPPED, st);
+
+    /* Video frames (normal and EOS) on the A/V write path must likewise be
+       discarded while preempt-dropped instead of rebuilding the stopped player. */
+    int dummy_video_render = 1;
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_set_video_render(service, &dummy_video_render));
+    esp_media_track_info_t vtrack = make_video_track(2);
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_set_track(service, bg_stream, &vtrack));
+    uint8_t dummy_jpeg[64] = {0xFF, 0xD8, 0xFF, 0xD9};
+    esp_media_frame_t vframe = {
+        .track_id = 2,
+        .type = ESP_MEDIA_TRACK_TYPE_VIDEO,
+        .data = dummy_jpeg,
+        .size = sizeof(dummy_jpeg),
+        .pts = 520,
+    };
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_write_frame(service, bg_stream, &vframe));
+    vframe.flags = ESP_MEDIA_FRAME_FLAG_EOS;
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_write_frame(service, bg_stream, &vframe));
+    vTaskDelay(pdMS_TO_TICKS(80));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_get_preempt_state(service, bg_stream, &preempted));
+    TEST_ASSERT_TRUE(preempted);
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_get_state(service, bg_stream, &st));
+    TEST_ASSERT_EQUAL(ESP_PLAYER_STATE_STOPPED, st);
+
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_set_video_render(service, NULL));
+
+    /* Stop EXCLUSIVE fg_stream: bg_stream leaves preempted and restarts on next write. */
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_stop(service, fg_stream));
+    vTaskDelay(pdMS_TO_TICKS(100));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_get_preempt_state(service, bg_stream, &preempted));
+    TEST_ASSERT_FALSE(preempted);
+
+    for (int i = 0; i < 8; i++) {
+        esp_media_frame_t frame = {
+            .track_id = 1,
+            .type = ESP_MEDIA_TRACK_TYPE_AUDIO,
+            .data = pcm,
+            .size = sizeof(pcm),
+            .pts = (int64_t)(30 + i) * 20,
+        };
+        TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_write_frame(service, bg_stream, &frame));
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_get_state(service, bg_stream, &st));
+    TEST_ASSERT_EQUAL(ESP_PLAYER_STATE_PLAYING, st);
+
+    esp_player_service_stop(service, bg_stream);
+    audio_ut_destroy_service(service);
+}
+
+TEST_CASE("player service concurrent transport and apply_setup during stop is safe", "[esp_player_service]")
+{
+    audio_ut_capture_ctx_t cap = {0};
+    esp_player_service_cfg_t cfg = ESP_PLAYER_SERVICE_CFG_DEFAULT();
+    cfg.max_stream_num = 2;
+    esp_player_service_t *service = NULL;
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_create(&cfg, &service));
+
+    esp_player_service_pcm_fmt_t fixed_info = {
+        .sample_rate = 48000,
+        .bits_per_sample = 16,
+        .channel = 2,
+    };
+    TEST_ASSERT_EQUAL(ESP_OK, audio_ut_setup_custom(service, &fixed_info, audio_ut_writer, &cap));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_service_start(ESP_SERVICE_BASE(service)));
+
+    esp_media_stream_id_t stream1 = (esp_media_stream_id_t)1;
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_set_url(service, stream1,
+                                                         PLAYER_FAKE_WAV_STEREO_48K_URL));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_play(service, stream1));
+    TEST_ASSERT_TRUE(ut_wait_stream_state(service, stream1, ESP_PLAYER_STATE_PLAYING, 2000));
+
+    ut_feed_teardown_ctx_t churn = {
+        .service = service,
+        .stream = ESP_MEDIA_DEFAULT_STREAM,
+        .entered = xSemaphoreCreateBinary(),
+        .done = xSemaphoreCreateBinary(),
+        .stop = false,
+    };
+    TEST_ASSERT_NOT_NULL(churn.entered);
+    TEST_ASSERT_NOT_NULL(churn.done);
+    TEST_ASSERT_EQUAL(pdPASS, xTaskCreate(ut_transport_churn_task, "ut_url_td", 6144,
+                                          &churn, uxTaskPriorityGet(NULL), NULL));
+    TEST_ASSERT_EQUAL(pdTRUE, xSemaphoreTake(churn.entered, pdMS_TO_TICKS(1000)));
+    vTaskDelay(pdMS_TO_TICKS(40));
+
+    TEST_ASSERT_EQUAL(ESP_OK, esp_service_stop(ESP_SERVICE_BASE(service)));
+    TEST_ASSERT_EQUAL(ESP_OK, audio_ut_setup_custom(service, &fixed_info, audio_ut_writer, &cap));
+
+    churn.stop = true;
+    TEST_ASSERT_EQUAL(pdTRUE, xSemaphoreTake(churn.done, pdMS_TO_TICKS(3000)));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_service_start(ESP_SERVICE_BASE(service)));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_service_stop(ESP_SERVICE_BASE(service)));
+
+    esp_player_service_stream_info_t sinfo = {0};
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_get_stream_info(service, ESP_MEDIA_DEFAULT_STREAM, &sinfo));
+    TEST_ASSERT_NULL(sinfo.player);
+    TEST_ASSERT_NULL(sinfo.mixer_stream);
+
+    vSemaphoreDelete(churn.entered);
+    vSemaphoreDelete(churn.done);
+    audio_ut_destroy_service(service);
 }

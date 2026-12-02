@@ -86,22 +86,35 @@ static void overlay_gmf_task_from_scheduler(esp_player_service_t *service,
     task_cfg->stack_in_ext = thread_cfg.is_ext ? 1 : 0;
 }
 
+static void ps_defer_set_state(esp_player_service_t *service, player_defer_state_t state)
+{
+    portENTER_CRITICAL(&service->defer.lock);
+    service->defer.state = state;
+    portEXIT_CRITICAL(&service->defer.lock);
+}
+
 static void ps_defer_task(void *arg)
 {
     esp_player_service_t *service = (esp_player_service_t *)arg;
     player_defer_t *defer = &service->defer;
     while (1) {
         xSemaphoreTake(defer->wake, portMAX_DELAY);
-        if (defer->state == PS_DEFER_EXIT) {
+        /* Publish busy and read the state in one critical section: a quiesce
+           either sees busy and waits for this batch, or has already set DROP
+           (and cleared the pending flags) so this batch is skipped. */
+        portENTER_CRITICAL(&defer->lock);
+        player_defer_state_t state = defer->state;
+        defer->busy = (state == PS_DEFER_RUN);
+        portEXIT_CRITICAL(&defer->lock);
+        if (state == PS_DEFER_EXIT) {
             break;
         }
-        /* Set busy before reading the state: a quiesce that misses this batch
-           has already cleared the pending flags, so the batch is a no-op. */
-        defer->busy = true;
-        if (defer->state == PS_DEFER_RUN) {
+        if (state == PS_DEFER_RUN) {
             ps_defer_run_pending(service);
+            portENTER_CRITICAL(&defer->lock);
+            defer->busy = false;
+            portEXIT_CRITICAL(&defer->lock);
         }
-        defer->busy = false;
     }
     defer->task = NULL;
     esp_gmf_oal_thread_delete(NULL);
@@ -115,10 +128,18 @@ static void ps_defer_notify(esp_player_service_t *service)
     }
 }
 
-static void ps_defer_wait_idle(const esp_player_service_t *service, const char *what)
+static bool ps_defer_is_busy(esp_player_service_t *service)
+{
+    portENTER_CRITICAL(&service->defer.lock);
+    bool busy = service->defer.busy;
+    portEXIT_CRITICAL(&service->defer.lock);
+    return busy;
+}
+
+static void ps_defer_wait_idle(esp_player_service_t *service, const char *what)
 {
     unsigned polls = 0;
-    while (service->defer.busy) {
+    while (ps_defer_is_busy(service)) {
         vTaskDelay(pdMS_TO_TICKS(ESP_PLAYER_SERVICE_TASK_JOIN_POLL_MS));
         polls++;
         if ((polls % ESP_PLAYER_SERVICE_TASK_JOIN_WARN_EVERY) == 0) {
@@ -131,9 +152,11 @@ static void ps_defer_wait_idle(const esp_player_service_t *service, const char *
    down players without racing an auto-advance. */
 static void ps_defer_quiesce(esp_player_service_t *service)
 {
+    portENTER_CRITICAL(&service->defer.lock);
     if (service->defer.state != PS_DEFER_EXIT) {
         service->defer.state = PS_DEFER_DROP;
     }
+    portEXIT_CRITICAL(&service->defer.lock);
     service->arb_pending = false;
     for (uint8_t i = 0; service->streams != NULL && i < service->max_stream_num; i++) {
         service->streams[i].auto_advance_pending = false;
@@ -145,7 +168,7 @@ static void ps_defer_stop(esp_player_service_t *service)
 {
     if (service->defer.task != NULL) {
         ps_defer_quiesce(service);
-        service->defer.state = PS_DEFER_EXIT;
+        ps_defer_set_state(service, PS_DEFER_EXIT);
         ps_defer_notify(service);
         unsigned polls = 0;
         while (service->defer.task != NULL) {
@@ -440,6 +463,10 @@ static esp_player_err_t player_event_bridge(esp_player_event_msg_t *msg, void *c
     if (type == ESP_PLAYER_SERVICE_EVENT_NONE) {
         return ESP_PLAYER_ERR_OK;
     }
+    /* Snapshot before the user sees FINISHED: any transport call made in reaction
+       to it (stop / next / set_url ...) bumps transport_gen, so the defer task
+       drops this auto-advance instead of restarting a stream the user stopped. */
+    uint32_t gen = slot->transport_gen;
     ps_emit_service_event(service, stream, type, msg->data, msg->data_len);
     /* Defer pause/resume/run off the player SM thread onto the defer task. */
     bool wake_defer = false;
@@ -453,6 +480,7 @@ static esp_player_err_t player_event_bridge(esp_player_event_msg_t *msg, void *c
         }
     }
     if (type == ESP_PLAYER_SERVICE_EVENT_FINISHED && slot->playlist != NULL) {
+        slot->advance_gen = gen;
         slot->auto_advance_pending = true;
         wake_defer = true;
     }
@@ -469,9 +497,8 @@ static esp_err_t write_audio_frame(esp_player_service_t *service, esp_media_stre
         frame->data == NULL || frame->size == 0 || stream >= service->max_stream_num) {
         return ESP_ERR_INVALID_ARG;
     }
-    player_stream_slot_t *slot = NULL;
-    slot = &service->streams[stream];
-    if (slot == NULL || !slot->configured || slot->track_id != frame->track_id) {
+    player_stream_slot_t *slot = &service->streams[stream];
+    if (!slot->configured || slot->track_id != frame->track_id) {
         slot = find_slot_by_track(service, frame->track_id);
     }
     if (slot == NULL || !slot->configured) {
@@ -486,40 +513,89 @@ static esp_err_t write_audio_frame(esp_player_service_t *service, esp_media_stre
         return ESP_OK;
     }
     esp_media_stream_id_t slot_stream = (esp_media_stream_id_t)(slot - service->streams);
+    /* The (re)start below must not interleave with user transport calls or the
+       defer task on this slot: both rewrite slot->url and drive the player. */
+    ps_slot_lock(slot);
+    if (slot->stop_task) {
+        ps_slot_unlock(slot);
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (!slot->configured || slot->track_id != frame->track_id) {
+        ps_slot_unlock(slot);
+        return ESP_ERR_NOT_FOUND;
+    }
+    if (slot->mix.preempted && slot->mix.on_preempt == ESP_PLAYER_ON_PREEMPT_DROP) {
+        esp_player_state_t cur_st = ps_slot_get_play_state(slot);
+        bool cur_active = (cur_st == ESP_PLAYER_STATE_PLAYING || cur_st == ESP_PLAYER_STATE_PREPARING || cur_st == ESP_PLAYER_STATE_PAUSED);
+        if (!(frame->flags & ESP_MEDIA_FRAME_FLAG_EOS) ||
+            slot->mix.preempt_dropped || !cur_active) {
+            ps_slot_unlock(slot);
+            return ESP_OK;
+        }
+    }
+    /* Same test as the A/V path: linked means block:// with no submit timeout. */
+    bool block = ps_slot_linked(slot);
+    player_source_kind_t new_kind = block ? PS_SRC_LINK : PS_SRC_FEED;
+    player_source_kind_t old_kind = slot->mix.source_kind;
+    slot->mix.source_kind = new_kind;
+    if (ps_validate_preempt_source(slot) != ESP_OK) {
+        slot->mix.source_kind = old_kind;
+        ps_slot_unlock(slot);
+        ESP_LOGE(TAG, "Write frame failed: invalid preempt policy on stream %u", (unsigned)slot_stream);
+        return ESP_ERR_INVALID_ARG;
+    }
+    slot->mix.source_kind = old_kind;
+
     esp_err_t ret = ps_ensure_player(service, slot, slot_stream);
     if (ret != ESP_OK) {
+        ps_slot_unlock(slot);
         return ret;
     }
-    bool block = (slot->mix.source_kind == PS_SRC_LINK);
     esp_player_state_t st = ps_slot_get_play_state(slot);
     bool active = (st == ESP_PLAYER_STATE_PLAYING || st == ESP_PLAYER_STATE_PREPARING || st == ESP_PLAYER_STATE_PAUSED);
     if (!active || (block != feed_url_is_block(slot->url))) {
-        if (slot->stop_task) {
-            return ESP_ERR_INVALID_STATE;
-        }
         char *url = NULL;
         ret = build_feed_url(slot, block, &url);
         if (ret != ESP_OK) {
+            ps_slot_unlock(slot);
             return ret;
         }
         if (ps_state_needs_stop(st)) {
+            ps_slot_cancel_auto_advance(slot);
             esp_player_stop(slot->player);
+            ps_slot_cancel_auto_advance(slot);
         }
         ret = ps_player_err_to_esp(esp_player_set_url(slot->player, url));
         if (ret != ESP_OK) {
             free(url);
+            ps_slot_unlock(slot);
             return ret;
         }
+        ps_slot_cancel_auto_advance(slot);
+        slot->mix.source_kind = new_kind;
+        slot->mix.user_paused = false;
+        slot->mix.preempt_paused = false;
+        slot->mix.preempt_dropped = false;
+        (void)ps_apply_stream_volume(slot, slot->volume);
         free(slot->url);
         slot->url = url;
         ret = ps_player_err_to_esp(esp_player_run(slot->player));
         if (ret != ESP_OK) {
+            slot->mix.source_kind = old_kind;
+            ps_slot_unlock(slot);
             return ret;
         }
+    } else {
+        slot->mix.source_kind = new_kind;
     }
-    if (slot->stop_task) {
+    if (slot->stop_task || slot->player == NULL) {
+        ps_slot_unlock(slot);
         return ESP_ERR_INVALID_STATE;
     }
+    esp_player_handle_t player = slot->player;
+    atomic_fetch_add(&slot->submit_inflight, 1);
+    ps_slot_unlock(slot);
+
     esp_player_frame_t pf = {
         .data = frame->data,
         .data_len = (uint32_t)frame->size,
@@ -527,7 +603,9 @@ static esp_err_t write_audio_frame(esp_player_service_t *service, esp_media_stre
         .eos = (frame->flags & ESP_MEDIA_FRAME_FLAG_EOS) != 0,
     };
     uint32_t timeout_ms = block ? 0 : ESP_PLAYER_SERVICE_FEED_TIMEOUT_MS;
-    return ps_player_err_to_esp(esp_player_submit_frame(slot->player, &pf, timeout_ms));
+    ret = ps_player_err_to_esp(esp_player_submit_frame(player, &pf, timeout_ms));
+    atomic_fetch_sub(&slot->submit_inflight, 1);
+    return ret;
 }
 
 static int feed_track_slot_from_media(esp_media_track_type_t type)
@@ -592,6 +670,16 @@ static esp_err_t ensure_av_feed_session(esp_player_service_t *service,
     if (mask == 0) {
         return ESP_ERR_NOT_FOUND;
     }
+    player_source_kind_t new_kind = want_block ? PS_SRC_LINK : PS_SRC_FEED;
+    player_source_kind_t old_kind = slot->mix.source_kind;
+    slot->mix.source_kind = new_kind;
+    if (ps_validate_preempt_source(slot) != ESP_OK) {
+        slot->mix.source_kind = old_kind;
+        ESP_LOGE(TAG, "Write frame failed: invalid preempt policy on stream %u", (unsigned)stream);
+        return ESP_ERR_INVALID_ARG;
+    }
+    slot->mix.source_kind = old_kind;
+
     esp_player_state_t st = ps_slot_get_play_state(slot);
     bool active = (st == ESP_PLAYER_STATE_PLAYING || st == ESP_PLAYER_STATE_PREPARING || st == ESP_PLAYER_STATE_PAUSED);
     /* feed_session alone is not enough: an in-flight session start can set it
@@ -599,6 +687,7 @@ static esp_err_t ensure_av_feed_session(esp_player_service_t *service,
        tracks no longer match the running player, either order. */
     if (active && slot->feed_session && slot->feed_session_block == want_block &&
         slot->feed_session_mask == mask) {
+        slot->mix.source_kind = new_kind;
         return ESP_OK;
     }
     esp_err_t ret = ps_ensure_player(service, slot, stream);
@@ -606,7 +695,9 @@ static esp_err_t ensure_av_feed_session(esp_player_service_t *service,
         return ret;
     }
     if (ps_state_needs_stop(st)) {
+        ps_slot_cancel_auto_advance(slot);
         esp_player_stop(slot->player);
+        ps_slot_cancel_auto_advance(slot);
     }
     ret = ps_apply_player_av_mask(slot, mask);
     if (ret != ESP_OK) {
@@ -620,7 +711,7 @@ static esp_err_t ensure_av_feed_session(esp_player_service_t *service,
     for (int i = 0; i < ESP_PLAYER_SERVICE_FEED_TRACK_MAX; i++) {
         uint8_t track_mask = (i == ESP_PLAYER_SERVICE_FEED_TRACK_AUDIO) ? ESP_PLAYER_MASK_AUDIO
                                                                         : ESP_PLAYER_MASK_VIDEO;
-        if (!slot->feed_track_set[i] || (mask & track_mask) == 0) {
+        if (!slot->feed_track_set[i] || (mask & track_mask) != track_mask) {
             continue;
         }
         ret = apply_feed_track_info(slot, i);
@@ -634,8 +725,15 @@ static esp_err_t ensure_av_feed_session(esp_player_service_t *service,
             return ret;
         }
     }
+    ps_slot_cancel_auto_advance(slot);
+    slot->mix.source_kind = new_kind;
+    slot->mix.user_paused = false;
+    slot->mix.preempt_paused = false;
+    slot->mix.preempt_dropped = false;
+    (void)ps_apply_stream_volume(slot, slot->volume);
     ret = ps_player_err_to_esp(esp_player_run(slot->player));
     if (ret != ESP_OK) {
+        slot->mix.source_kind = old_kind;
         return ret;
     }
     slot->feed_session = true;
@@ -669,22 +767,42 @@ static esp_err_t write_av_frame(esp_player_service_t *service, esp_media_stream_
         return ESP_ERR_INVALID_STATE;
     }
     if (slot->mix.preempted && slot->mix.on_preempt == ESP_PLAYER_ON_PREEMPT_DROP &&
-        !(frame->flags & ESP_MEDIA_FRAME_FLAG_EOS) && frame->type == ESP_MEDIA_TRACK_TYPE_AUDIO) {
+        (slot->mix.preempt_dropped ||
+         (!(frame->flags & ESP_MEDIA_FRAME_FLAG_EOS) && frame->type == ESP_MEDIA_TRACK_TYPE_AUDIO))) {
         return ESP_OK;
     }
-    if (slot->feed_lock != NULL) {
-        xSemaphoreTake(slot->feed_lock, portMAX_DELAY);
-    }
-    esp_err_t ret = ensure_av_feed_session(service, slot, stream);
-    if (slot->feed_lock != NULL) {
-        xSemaphoreGive(slot->feed_lock);
-    }
-    if (ret != ESP_OK) {
-        return ret;
-    }
+    ps_slot_lock(slot);
     if (slot->stop_task) {
+        ps_slot_unlock(slot);
         return ESP_ERR_INVALID_STATE;
     }
+    if (!slot->feed_track_set[track_slot]) {
+        ps_slot_unlock(slot);
+        return ESP_ERR_NOT_FOUND;
+    }
+    if (slot->mix.preempted && slot->mix.on_preempt == ESP_PLAYER_ON_PREEMPT_DROP) {
+        esp_player_state_t cur_st = ps_slot_get_play_state(slot);
+        bool cur_active = (cur_st == ESP_PLAYER_STATE_PLAYING || cur_st == ESP_PLAYER_STATE_PREPARING || cur_st == ESP_PLAYER_STATE_PAUSED);
+        if (slot->mix.preempt_dropped || !cur_active ||
+            (!(frame->flags & ESP_MEDIA_FRAME_FLAG_EOS) && frame->type == ESP_MEDIA_TRACK_TYPE_AUDIO)) {
+            ps_slot_unlock(slot);
+            return ESP_OK;
+        }
+    }
+    bool block = ps_slot_linked(slot);
+    esp_err_t ret = ensure_av_feed_session(service, slot, stream);
+    if (ret != ESP_OK) {
+        ps_slot_unlock(slot);
+        return ret;
+    }
+    if (slot->stop_task || slot->player == NULL) {
+        ps_slot_unlock(slot);
+        return ESP_ERR_INVALID_STATE;
+    }
+    esp_player_handle_t player = slot->player;
+    atomic_fetch_add(&slot->submit_inflight, 1);
+    ps_slot_unlock(slot);
+
     esp_player_frame_t pf = {
         .data = frame->data,
         .data_len = (uint32_t)frame->size,
@@ -693,8 +811,10 @@ static esp_err_t write_av_frame(esp_player_service_t *service, esp_media_stream_
         .track_type = (track_slot == ESP_PLAYER_SERVICE_FEED_TRACK_AUDIO) ? ESP_PLAYER_TRACK_TYPE_AUDIO
                                                                           : ESP_PLAYER_TRACK_TYPE_VIDEO,
     };
-    uint32_t timeout_ms = ps_slot_linked(slot) ? 0 : ESP_PLAYER_SERVICE_FEED_TIMEOUT_MS;
-    return ps_player_err_to_esp(esp_player_submit_frame(slot->player, &pf, timeout_ms));
+    uint32_t timeout_ms = block ? 0 : ESP_PLAYER_SERVICE_FEED_TIMEOUT_MS;
+    ret = ps_player_err_to_esp(esp_player_submit_frame(player, &pf, timeout_ms));
+    atomic_fetch_sub(&slot->submit_inflight, 1);
+    return ret;
 }
 
 static esp_err_t feed_media_frame(esp_player_service_t *service, esp_media_stream_id_t stream,
@@ -803,6 +923,12 @@ static void player_provider_task(void *arg)
             continue;
         }
         if (ret == ESP_ERR_INVALID_STATE) {
+            if (!slot->stop_task) {
+                /* An earlier sink stop / unlink aborted the provider and only a
+                   relink or an SRC restart clears that. */
+                ESP_LOGW(TAG, "Provider on stream %u is aborted; relink or restart the SRC to resume",
+                         (unsigned)stream);
+            }
             break;
         }
         if (ret != ESP_OK) {
@@ -834,10 +960,11 @@ static void player_provider_task(void *arg)
         }
         esp_media_provider_release_frame(&slot->provider, &frame);
     }
+    /* Last access to the slot: the joiner may free it once this reads false. */
     if (type == ESP_MEDIA_TRACK_TYPE_VIDEO) {
-        slot->video_provider_task = NULL;
+        slot->video_provider_running = false;
     } else {
-        slot->provider_task = NULL;
+        slot->provider_running = false;
     }
     esp_gmf_oal_thread_delete(NULL);
 }
@@ -845,10 +972,13 @@ static void player_provider_task(void *arg)
 static esp_err_t start_one_provider_task(esp_player_service_t *service, player_stream_slot_t *slot,
                                          esp_media_stream_id_t stream, esp_media_track_type_t type)
 {
-    esp_gmf_oal_thread_t *task_slot = (type == ESP_MEDIA_TRACK_TYPE_VIDEO)
-                                          ? &slot->video_provider_task
-                                          : &slot->provider_task;
-    if (*task_slot != NULL) {
+    /* The running flag, not the task handle, tracks the reader: the creator
+       raises it before the task exists and only the task clears it, so a task
+       that exits before thread_create returns cannot leave a stale marker. */
+    volatile bool *running = (type == ESP_MEDIA_TRACK_TYPE_VIDEO)
+                                 ? &slot->video_provider_running
+                                 : &slot->provider_running;
+    if (*running) {
         return ESP_OK;
     }
     if (type == ESP_MEDIA_TRACK_TYPE_VIDEO && !slot->feed_track_set[ESP_PLAYER_SERVICE_FEED_TRACK_VIDEO]) {
@@ -878,12 +1008,14 @@ static esp_err_t start_one_provider_task(esp_player_service_t *service, player_s
     esp_service_thread_cfg_t thread_cfg = default_thread_cfg;
     (void)get_thread_cfg(service, (uint16_t)stream, name, &default_thread_cfg, &thread_cfg);
 
-    esp_gmf_err_t gret = esp_gmf_oal_thread_create(task_slot, name, player_provider_task, ctx,
+    esp_gmf_oal_thread_t task = NULL;
+    *running = true;
+    esp_gmf_err_t gret = esp_gmf_oal_thread_create(&task, name, player_provider_task, ctx,
                                                    thread_cfg.stack_size, thread_cfg.priority,
                                                    thread_cfg.is_ext,
                                                    (thread_cfg.core_id >= 0) ? thread_cfg.core_id : tskNO_AFFINITY);
     if (gret != ESP_GMF_ERR_OK) {
-        *task_slot = NULL;
+        *running = false;
         free(ctx);
         return ESP_ERR_NO_MEM;
     }
@@ -910,16 +1042,20 @@ static esp_err_t start_slot_provider_task(esp_player_service_t *service,
     return ESP_OK;
 }
 
+/* Acquiring ps_slot_lock here also acts as the memory/ordering barrier between
+   setting slot->stop_task = true and polling ps_wait_slot_submit_idle(). */
 static void wake_slot_player(player_stream_slot_t *slot)
 {
+    ps_slot_lock(slot);
     if (slot->player != NULL && ps_state_needs_stop(ps_slot_get_play_state(slot))) {
         (void)esp_player_stop(slot->player);
     }
+    ps_slot_unlock(slot);
 }
 
 static bool ps_slot_provider_running(const player_stream_slot_t *slot)
 {
-    return slot->provider_task != NULL || slot->video_provider_task != NULL;
+    return slot->provider_running || slot->video_provider_running;
 }
 
 static void ps_wait_slot_provider_join(const player_stream_slot_t *slot, unsigned stream)
@@ -930,6 +1066,18 @@ static void ps_wait_slot_provider_join(const player_stream_slot_t *slot, unsigne
         polls++;
         if ((polls % ESP_PLAYER_SERVICE_TASK_JOIN_WARN_EVERY) == 0) {
             ESP_LOGW(TAG, "Still waiting for provider bridge join on stream %u", stream);
+        }
+    }
+}
+
+static void ps_wait_slot_submit_idle(const player_stream_slot_t *slot, unsigned stream)
+{
+    unsigned polls = 0;
+    while (atomic_load(&slot->submit_inflight) != 0) {
+        vTaskDelay(pdMS_TO_TICKS(ESP_PLAYER_SERVICE_TASK_JOIN_POLL_MS));
+        polls++;
+        if ((polls % ESP_PLAYER_SERVICE_TASK_JOIN_WARN_EVERY) == 0) {
+            ESP_LOGW(TAG, "Still waiting for in-flight frame submit on stream %u", stream);
         }
     }
 }
@@ -1058,30 +1206,56 @@ static esp_err_t media_set_provider(esp_service_t *base, esp_media_stream_id_t s
     if (provider == NULL) {
         if (ps_slot_linked(slot)) {
             stop_slot_provider_task(slot, (unsigned)stream);
+            ps_wait_slot_submit_idle(slot, (unsigned)stream);
             esp_media_provider_set_event_cb(&slot->provider, NULL, NULL);
         }
+        ps_slot_lock(slot);
         slot->provider.ops = NULL;
         slot->provider.ctx = NULL;
         slot->stop_task = false;
         if (slot->mix.source_kind == PS_SRC_LINK) {
+            memset(&slot->sample_info, 0, sizeof(slot->sample_info));
             slot->mix.source_kind = PS_SRC_NONE;
         }
+        ps_slot_unlock(slot);
         return ESP_OK;
+    }
+    ps_slot_lock(slot);
+    player_source_kind_t pre_kind = slot->mix.source_kind;
+    slot->mix.source_kind = PS_SRC_LINK;
+    esp_err_t policy_ret = ps_validate_preempt_source(slot);
+    slot->mix.source_kind = pre_kind;
+    ps_slot_unlock(slot);
+    if (policy_ret != ESP_OK) {
+        ESP_LOGE(TAG, "Set provider failed: invalid preempt policy on stream %u", (unsigned)stream);
+        return ESP_ERR_INVALID_ARG;
     }
     if (ps_slot_linked(slot)) {
         stop_slot_provider_task(slot, (unsigned)stream);
+        ps_wait_slot_submit_idle(slot, (unsigned)stream);
         esp_media_provider_set_event_cb(&slot->provider, NULL, NULL);
     }
-    slot->provider = *provider;
+    ps_slot_lock(slot);
+    player_source_kind_t old_source_kind = slot->mix.source_kind;
     slot->mix.source_kind = PS_SRC_LINK;
     if (ps_validate_preempt_source(slot) != ESP_OK) {
         slot->provider.ops = NULL;
         slot->provider.ctx = NULL;
-        slot->mix.source_kind = PS_SRC_NONE;
+        slot->stop_task = false;
+        if (old_source_kind == PS_SRC_LINK) {
+            memset(&slot->sample_info, 0, sizeof(slot->sample_info));
+            slot->mix.source_kind = PS_SRC_NONE;
+        } else {
+            slot->mix.source_kind = old_source_kind;
+        }
+        ps_slot_unlock(slot);
         ESP_LOGE(TAG, "Set provider failed: invalid preempt policy on stream %u", (unsigned)stream);
         return ESP_ERR_INVALID_ARG;
     }
+    slot->stop_task = false;
+    slot->provider = *provider;
     configure_tracks_from_provider(service, stream);
+    ps_slot_unlock(slot);
     esp_media_provider_set_event_cb(&slot->provider, audio_provider_event_handler, slot);
 
     esp_service_state_t state = ESP_SERVICE_STATE_UNINITIALIZED;
@@ -1105,16 +1279,32 @@ static esp_err_t audio_player_service_on_start(esp_service_t *base)
 static esp_err_t audio_player_service_on_stop(esp_service_t *base)
 {
     esp_player_service_t *service = (esp_player_service_t *)base;
-    return ps_stop_runtime(service);
+    return ps_stop_runtime(service, false);
 }
 
 static void release_slot_player(player_stream_slot_t *slot)
 {
-    if (slot->player != NULL) {
-        esp_player_handle_t player = slot->player;
+    portENTER_CRITICAL(&slot->player_lock);
+    esp_player_handle_t player = slot->player;
+    slot->player = NULL;
+    portEXIT_CRITICAL(&slot->player_lock);
+    if (player != NULL) {
         esp_player_set_event_cb(player, NULL, NULL);
-        slot->player = NULL;
         esp_player_stop(player);
+        unsigned polls = 0;
+        while (true) {
+            portENTER_CRITICAL(&slot->player_lock);
+            uint32_t inflight = slot->query_inflight;
+            portEXIT_CRITICAL(&slot->player_lock);
+            if (inflight == 0) {
+                break;
+            }
+            vTaskDelay(pdMS_TO_TICKS(ESP_PLAYER_SERVICE_TASK_JOIN_POLL_MS));
+            polls++;
+            if ((polls % ESP_PLAYER_SERVICE_TASK_JOIN_WARN_EVERY) == 0) {
+                ESP_LOGW(TAG, "Still waiting for in-flight player query");
+            }
+        }
         esp_player_deinit(player);
     }
 }
@@ -1128,18 +1318,27 @@ static esp_err_t audio_player_service_on_deinit(esp_service_t *base)
     /* Drop provider cbs and slot resources before invoking deinit_cb (unlink may be skipped). */
     for (uint8_t i = 0; service->streams != NULL && i < service->max_stream_num; i++) {
         player_stream_slot_t *slot = &service->streams[i];
+        slot->stop_task = true;
         if (ps_slot_linked(slot)) {
+            esp_media_provider_abort(&slot->provider);
             esp_media_provider_set_event_cb(&slot->provider, NULL, NULL);
+        }
+        wake_slot_player(slot);
+        ps_wait_slot_provider_join(slot, i);
+        ps_wait_slot_submit_idle(slot, i);
+        if (ps_slot_linked(slot)) {
             slot->provider.ops = NULL;
             slot->provider.ctx = NULL;
         }
         /* Setting a URL can allocate a player even before service start. */
+        ps_slot_lock(slot);
         release_slot_player(slot);
         free(slot->url);
         slot->url = NULL;
-        if (slot->feed_lock != NULL) {
-            vSemaphoreDelete(slot->feed_lock);
-            slot->feed_lock = NULL;
+        ps_slot_unlock(slot);
+        if (slot->ctrl_lock != NULL) {
+            vSemaphoreDelete(slot->ctrl_lock);
+            slot->ctrl_lock = NULL;
         }
     }
     player_out_audio_destroy(&service->out);
@@ -1179,7 +1378,7 @@ static esp_err_t ps_ensure_audio_slot(esp_player_service_t *service,
         slot->audio_slot = NULL;
         return ret;
     }
-    (void)ps_apply_stream_volume(slot);
+    (void)ps_apply_stream_volume(slot, slot->volume);
     return ESP_OK;
 }
 
@@ -1251,8 +1450,15 @@ esp_err_t ps_player_err_to_esp(esp_player_err_t err)
 void ps_emit_service_event(esp_player_service_t *service, esp_media_stream_id_t stream,
                            esp_player_service_event_type_t type, void *data, uint32_t data_len)
 {
-    if (service == NULL || service->event_cb == NULL ||
-        type == ESP_PLAYER_SERVICE_EVENT_NONE) {
+    if (service == NULL || type == ESP_PLAYER_SERVICE_EVENT_NONE) {
+        return;
+    }
+    /* Read cb and ctx as one pair: set_event_cb may run concurrently. */
+    portENTER_CRITICAL(&service->event_lock);
+    esp_player_service_event_cb_t cb = service->event_cb;
+    void *ctx = service->event_ctx;
+    portEXIT_CRITICAL(&service->event_lock);
+    if (cb == NULL) {
         return;
     }
     esp_player_service_event_msg_t out = {
@@ -1261,16 +1467,19 @@ void ps_emit_service_event(esp_player_service_t *service, esp_media_stream_id_t 
         .data = data,
         .data_len = data_len,
     };
-    service->event_cb(&out, service->event_ctx);
+    cb(&out, ctx);
 }
 
-esp_err_t ps_apply_stream_volume(player_stream_slot_t *slot)
+esp_err_t ps_apply_stream_volume(player_stream_slot_t *slot, uint8_t volume)
 {
     if (slot == NULL || slot->service == NULL || slot->audio_slot == NULL) {
         return ESP_OK;
     }
+    uint8_t ch = (slot->mix.source_kind == PS_SRC_FEED || slot->mix.source_kind == PS_SRC_LINK)
+                     ? slot->sample_info.channel
+                     : 0;
     return player_out_slot_set_volume(slot->service->out, (uint8_t)ps_slot_stream(slot),
-                                      slot->volume, slot->sample_info.channel);
+                                      volume, ch);
 }
 
 esp_err_t ps_ensure_player(esp_player_service_t *service, player_stream_slot_t *slot,
@@ -1298,39 +1507,41 @@ esp_err_t ps_ensure_player(esp_player_service_t *service, player_stream_slot_t *
     if (mask & ESP_PLAYER_MASK_VIDEO) {
         cfg.video_render_hd = service->video_render;
     }
-    if (esp_player_init(&cfg, &slot->player) != ESP_PLAYER_ERR_OK || slot->player == NULL) {
-        slot->player = NULL;
+    esp_player_handle_t player = NULL;
+    if (esp_player_init(&cfg, &player) != ESP_PLAYER_ERR_OK || player == NULL) {
         return ESP_FAIL;
     }
-    esp_err_t ret = ps_player_err_to_esp(esp_player_set_av_mask(slot->player, mask));
+    esp_err_t ret = ps_player_err_to_esp(esp_player_set_av_mask(player, mask));
     if (ret != ESP_OK) {
-        esp_player_deinit(slot->player);
-        slot->player = NULL;
+        esp_player_deinit(player);
         return ret;
     }
     if (mask == ESP_PLAYER_MASK_AV) {
-        ret = ps_player_err_to_esp(esp_player_set_sync_mode(slot->player, slot->sync_mode));
+        ret = ps_player_err_to_esp(esp_player_set_sync_mode(player, slot->sync_mode));
         if (ret != ESP_OK) {
             ESP_LOGW(TAG, "Failed to set sync mode: %s", esp_err_to_name(ret));
         }
     }
     if (slot->buffer_cfg_set && (mask & ESP_PLAYER_MASK_VIDEO) != 0) {
-        ret = ps_player_err_to_esp(esp_player_set_buffer_config(slot->player, &slot->buffer_cfg));
+        ret = ps_player_err_to_esp(esp_player_set_buffer_config(player, &slot->buffer_cfg));
         if (ret != ESP_OK) {
             ESP_LOGW(TAG, "Failed to set buffer config: %s", esp_err_to_name(ret));
         }
     }
-    ret = apply_player_scheduler_tasks(service, stream, slot->player);
+    ret = apply_player_scheduler_tasks(service, stream, player);
     if (ret != ESP_OK) {
         ESP_LOGW(TAG, "Failed to apply player scheduler tasks: %s", esp_err_to_name(ret));
     }
     if (slot->id3_parse_enable) {
-        esp_player_err_t id3_ret = esp_player_enable_id3_parse(slot->player, true);
+        esp_player_err_t id3_ret = esp_player_enable_id3_parse(player, true);
         if (id3_ret != ESP_PLAYER_ERR_OK) {
             ESP_LOGW(TAG, "Failed to enable ID3 parse: %d", (int)id3_ret);
         }
     }
-    esp_player_set_event_cb(slot->player, player_event_bridge, slot);
+    esp_player_set_event_cb(player, player_event_bridge, slot);
+    portENTER_CRITICAL(&slot->player_lock);
+    slot->player = player;
+    portEXIT_CRITICAL(&slot->player_lock);
     return ESP_OK;
 }
 
@@ -1384,7 +1595,22 @@ esp_err_t ps_open_audio_out(esp_player_service_t *service)
     return player_out_audio_open(service->out);
 }
 
-esp_err_t ps_stop_runtime(esp_player_service_t *service)
+void ps_resume_runtime_gate(esp_player_service_t *service)
+{
+    if (service == NULL) {
+        return;
+    }
+    for (uint8_t i = 0; service->streams != NULL && i < service->max_stream_num; i++) {
+        service->streams[i].stop_task = false;
+    }
+    portENTER_CRITICAL(&service->defer.lock);
+    if (service->defer.state == PS_DEFER_DROP) {
+        service->defer.state = PS_DEFER_RUN;
+    }
+    portEXIT_CRITICAL(&service->defer.lock);
+}
+
+esp_err_t ps_stop_runtime(esp_player_service_t *service, bool keep_stopped)
 {
     /* No deferred work may run while the players below are being destroyed. */
     ps_defer_quiesce(service);
@@ -1401,6 +1627,9 @@ esp_err_t ps_stop_runtime(esp_player_service_t *service)
     for (uint8_t i = 0; service->streams != NULL && i < service->max_stream_num; i++) {
         player_stream_slot_t *slot = &service->streams[i];
         ps_wait_slot_provider_join(slot, i);
+        ps_wait_slot_submit_idle(slot, i);
+        /* Wait out any transport call still driving this player. */
+        ps_slot_lock(slot);
         release_slot_player(slot);
         slot->audio_slot = NULL;
         player_out_slot_release(service->out, i);
@@ -1408,21 +1637,30 @@ esp_err_t ps_stop_runtime(esp_player_service_t *service)
         slot->feed_decl_reset = false;
         free(slot->url);
         slot->url = NULL;
-        slot->stop_task = false;
         slot->auto_advance_pending = false;
         slot->configured = false;
         memset(slot->feed_track_set, 0, sizeof(slot->feed_track_set));
+        if (!ps_slot_linked(slot)) {
+            memset(&slot->sample_info, 0, sizeof(slot->sample_info));
+        }
         /* Keep mix cfg/volume; reset runtime mix flags for next render. */
         slot->mix.gain_applied = false;
         slot->mix.fade_state = -1;
         slot->mix.preempted = false;
         slot->mix.preempt_paused = false;
+        slot->mix.preempt_dropped = false;
+        slot->mix.user_paused = false;
+        ps_slot_unlock(slot);
     }
     service->arb_pending = false;
+    player_stream_slot_t *out_guard = (service->streams != NULL && service->max_stream_num > 0)
+                                          ? &service->streams[0]
+                                          : NULL;
+    ps_slot_lock(out_guard);
     player_out_audio_close(service->out);
-    /* Players are gone, so deferred work is harmless again. */
-    if (service->defer.state == PS_DEFER_DROP) {
-        service->defer.state = PS_DEFER_RUN;
+    ps_slot_unlock(out_guard);
+    if (!keep_stopped) {
+        ps_resume_runtime_gate(service);
     }
     return ESP_OK;
 }
@@ -1457,21 +1695,24 @@ esp_err_t esp_player_service_create(const esp_player_service_cfg_t *cfg,
     }
     service->configured = false;
     service->output_volume = ESP_PLAYER_SERVICE_DEFAULT_OUTPUT_VOLUME;
+    portMUX_INITIALIZE(&service->event_lock);
+    portMUX_INITIALIZE(&service->defer.lock);
     for (uint8_t i = 0; i < service->max_stream_num; i++) {
         service->streams[i].service = service;
         service->streams[i].volume = 100;
         service->streams[i].mix.fade_state = -1;
         service->streams[i].sync_mode = ESP_PLAYER_SYNC_MODE_AUDIO;
-        service->streams[i].feed_lock = xSemaphoreCreateMutex();
-        if (service->streams[i].feed_lock == NULL) {
+        portMUX_INITIALIZE(&service->streams[i].player_lock);
+        service->streams[i].ctrl_lock = xSemaphoreCreateRecursiveMutex();
+        if (service->streams[i].ctrl_lock == NULL) {
             for (uint8_t j = 0; j < i; j++) {
-                vSemaphoreDelete(service->streams[j].feed_lock);
+                vSemaphoreDelete(service->streams[j].ctrl_lock);
             }
             free(service->streams);
             service->streams = NULL;
             ps_clear_default_pool(&service->pool, &service->pool_owned);
             free(service);
-            ESP_LOGE(TAG, "Create failed: alloc feed lock");
+            ESP_LOGE(TAG, "Create failed: alloc stream lock");
             return ESP_ERR_NO_MEM;
         }
     }
@@ -1519,11 +1760,16 @@ esp_err_t esp_player_service_get_info(esp_player_service_t *service,
         ESP_LOGE(TAG, "Get info failed: invalid argument");
         return ESP_ERR_INVALID_ARG;
     }
+    player_stream_slot_t *guard = (service->streams != NULL && service->max_stream_num > 0)
+                                      ? &service->streams[0]
+                                      : NULL;
+    ps_slot_lock(guard);
     memset(out_info, 0, sizeof(*out_info));
     out_info->codec_dev = player_out_get_codec_dev(service->out);
     out_info->audio_render = player_out_get_render(service->out);
     out_info->video_render = service->video_render;
     out_info->max_stream_num = service->max_stream_num;
+    ps_slot_unlock(guard);
     return ESP_OK;
 }
 
@@ -1540,9 +1786,11 @@ esp_err_t esp_player_service_get_stream_info(esp_player_service_t *service,
         ESP_LOGE(TAG, "Get stream info failed: invalid stream %u", (unsigned)stream);
         return ESP_ERR_INVALID_ARG;
     }
+    ps_slot_lock(slot);
     memset(out_info, 0, sizeof(*out_info));
     out_info->mixer_stream = slot->audio_slot;
     out_info->player = slot->player;
+    ps_slot_unlock(slot);
     return ESP_OK;
 }
 
@@ -1592,23 +1840,27 @@ esp_err_t esp_player_service_set_track(esp_player_service_t *service,
         ESP_LOGE(TAG, "Set track failed: invalid stream %u", (unsigned)stream);
         return ESP_ERR_INVALID_ARG;
     }
+    ps_slot_lock(slot);
     player_source_kind_t old_source_kind = slot->mix.source_kind;
-    slot->mix.source_kind = PS_SRC_FEED;
+    slot->mix.source_kind = ps_slot_linked(slot) ? PS_SRC_LINK : PS_SRC_FEED;
     esp_err_t ret = ps_validate_preempt_source(slot);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Set track failed: invalid preempt policy on stream %u", (unsigned)stream);
         slot->mix.source_kind = old_source_kind;
+        ps_slot_unlock(slot);
         return ret;
     }
     ret = configure_track(service, stream, track);
     if (ret != ESP_OK) {
         slot->mix.source_kind = old_source_kind;
+        ps_slot_unlock(slot);
         /* configure_track logs busy state; log other failures here */
         if (ret != ESP_ERR_INVALID_STATE) {
             ESP_LOGE(TAG, "Set track failed on stream %u: %s", (unsigned)stream, esp_err_to_name(ret));
         }
         return ret;
     }
+    ps_slot_unlock(slot);
     return ESP_OK;
 }
 
