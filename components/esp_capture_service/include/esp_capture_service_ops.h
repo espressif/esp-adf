@@ -8,6 +8,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #include "esp_capture.h"
@@ -23,8 +24,9 @@ extern "C" {
 /**
  * @brief  Set fixed (raw) capture caps for a registered audio source.
  *
- * @note  Fixed caps shape source negotiation, so they must be set before any
- *        capture opens/negotiates. Returns ESP_ERR_INVALID_STATE when
+ * @note  Call after esp_capture_service_setup_apply() (which registers the
+ *        audio source) and before esp_service_start(): esp_capture negotiates
+ *        source caps when capture starts. Returns ESP_ERR_INVALID_STATE when
  *        the service is running.
  *
  * @param[in]  service     Capture service handle
@@ -97,9 +99,13 @@ esp_err_t esp_capture_service_get_provider(esp_capture_service_t *service, esp_m
  *         The sink muxer is added lazily at capture start, so the URL/type may be
  *         changed any number of times while the service is stopped. After the
  *         muxer is added the URL can still be updated (it applies to the next
- *         record, e.g. stop_record -> set_storage_url -> start_record), but the
+ *         slice or record). The swap is under the same lock the muxer uses to
+ *         copy the URL, so a concurrent slice cannot read a freed pointer. The
  *         container type can no longer change and a mismatching extension returns
- *         ESP_ERR_INVALID_STATE.
+ *         ESP_ERR_INVALID_STATE. A stream whose muxer was not added at start
+ *         cannot gain one while running: the call then returns
+ *         ESP_ERR_INVALID_STATE without changing the stored URL.
+ *         The parent directory is created only after all checks pass.
  *
  * @param[in]  service  Capture service handle
  * @param[in]  stream   Output stream ID
@@ -108,9 +114,10 @@ esp_err_t esp_capture_service_get_provider(esp_capture_service_t *service, esp_m
  * @return
  *       - ESP_OK                 On success
  *       - ESP_ERR_INVALID_ARG    Invalid service or stream ID
- *       - ESP_ERR_INVALID_STATE  Muxer type cannot be changed
+ *       - ESP_ERR_INVALID_STATE  Muxer type cannot be changed, or the service is
+ *                                running and the stream has no storage muxer yet
  *       - ESP_ERR_NO_MEM         Out of memory
- *       - Others                 Failed to configure the storage muxer
+ *       - Others                 Failed to create the storage directory
  */
 esp_err_t esp_capture_service_set_storage_url(esp_capture_service_t *service, esp_media_stream_id_t stream,
                                               const char *url);
@@ -124,6 +131,10 @@ esp_err_t esp_capture_service_set_storage_url(esp_capture_service_t *service, es
  *                       generates another recording URL or the setup/service is
  *                       destroyed. The caller must not free or modify it.
  *
+ * @note  Unsafe. The returned pointer can be freed by the muxer thread as soon
+ *        as this call returns, even if the caller does not record from another
+ *        task. Use esp_capture_service_copy_last_storage_url().
+ *
  * @return
  *       - ESP_OK                 On success
  *       - ESP_ERR_NOT_FOUND      No recording URL has been generated
@@ -133,6 +144,27 @@ esp_err_t esp_capture_service_set_storage_url(esp_capture_service_t *service, es
 esp_err_t esp_capture_service_get_last_storage_url(esp_capture_service_t *service,
                                                    esp_media_stream_id_t stream,
                                                    const char **out_url);
+
+/**
+ * @brief  Copy the URL most recently generated for a recording into a caller buffer.
+ *
+ *         Thread-safe against the muxer thread generating a new URL.
+ *
+ * @param[in]   service   Capture service handle
+ * @param[in]   stream    Output stream ID
+ * @param[out]  buf       Destination buffer, always NUL-terminated on return
+ * @param[in]   buf_size  Size of buf in bytes
+ *
+ * @return
+ *       - ESP_OK                 On success
+ *       - ESP_ERR_NOT_FOUND      No recording URL has been generated
+ *       - ESP_ERR_INVALID_SIZE   buf is too small for the URL
+ *       - ESP_ERR_INVALID_ARG    Invalid argument or stream ID
+ *       - ESP_ERR_INVALID_STATE  Stream is not configured
+ */
+esp_err_t esp_capture_service_copy_last_storage_url(esp_capture_service_t *service,
+                                                    esp_media_stream_id_t stream,
+                                                    char *buf, size_t buf_size);
 
 /**
  * @brief  Storage file metadata returned by esp_capture_service_get_storage_file_info()
@@ -212,17 +244,20 @@ esp_err_t esp_capture_service_enable_stream(esp_capture_service_t *service, esp_
 /**
  * @brief  Enable or disable a track in an output stream
  *
- * @note  Enabling an already disabled track requires sink re-setup.
+ * @note  Enabling an already disabled track requires sink re-setup. Disabling a
+ *        track is only possible while the service is stopped (before
+ *        esp_service_start()); use esp_capture_service_enable_stream() to pause
+ *        a stream while running.
  *
  * @param[in]  service     Capture service handle
  * @param[in]  stream      Output stream ID
- * @param[in]  track_type  Track type to change
+ * @param[in]  track_type  Track type to change (audio, video or muxer)
  * @param[in]  enable      True to enable the track
  *
  * @return
  *       - ESP_OK                 On success
- *       - ESP_ERR_INVALID_ARG    Invalid service or stream ID
- *       - ESP_ERR_INVALID_STATE  Stream is not configured
+ *       - ESP_ERR_INVALID_ARG    Invalid service, stream ID or track type
+ *       - ESP_ERR_INVALID_STATE  Stream is not configured, or the service is running
  *       - ESP_ERR_NOT_SUPPORTED  Enabling a track is not supported
  *       - Others                 Error returned by the capture sink
  */
@@ -249,6 +284,9 @@ esp_err_t esp_capture_service_one_shot(esp_capture_service_t *service, esp_media
  * @note  `timeout_ms` semantics:
  *          - 0          : non-blocking, return immediately if no frame is ready.
  *          - UINT32_MAX : block until a frame is available or the provider aborts.
+ *                         If the stream cannot deliver frames at all (stream
+ *                         disabled, capture not started) the sink error is
+ *                         returned immediately instead of waiting.
  *          - otherwise  : wait up to `timeout_ms`, polling the sink internally.
  *        A finite timeout never blocks indefinitely and always returns once the
  *        provider is aborted.
@@ -262,7 +300,8 @@ esp_err_t esp_capture_service_one_shot(esp_capture_service_t *service, esp_media
  *       - ESP_OK                 On success
  *       - ESP_ERR_TIMEOUT        No frame was available before timeout
  *       - ESP_ERR_INVALID_ARG    Invalid argument or stream ID
- *       - ESP_ERR_INVALID_STATE  Stream is not configured or is aborted
+ *       - ESP_ERR_INVALID_STATE  Stream is not configured, disabled or aborted
+ *       - ESP_ERR_NOT_SUPPORTED  Capture has not been started (UINT32_MAX only)
  *       - Others                 Error returned by the capture sink
  */
 esp_err_t esp_capture_service_acquire_frame(esp_capture_service_t *service, esp_media_stream_id_t stream,

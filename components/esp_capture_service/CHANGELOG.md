@@ -1,6 +1,18 @@
 # Changelog
 
-## Unreleased
+## v1.0.0-beta1
+
+### Bug Fixes
+
+- Copy the last storage URL once. The heap copy is allocated outside the URL spinlock
+- Prefix the public error macros so they no longer clash with other components
+- Reject parent-directory segments in MCP storage paths, and only stat the last recorded URL
+- Reject audio channel and bit-depth values that would be truncated into the stream format
+- Return a sink error from a forever global-cache read once every track rejects it
+- Return `ESP_ERR_INVALID_STATE` when a linked provider is used after its stream is cleared
+- Allow setup to replace a capture that is in the error or paused state
+- Replace the storage mutex with a spinlock, and mark the pointer URL getter unsafe
+- Copy the manual storage URL under the URL spinlock before the muxer uses it
 
 ### Changes
 

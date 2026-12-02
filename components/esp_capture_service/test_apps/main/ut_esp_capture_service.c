@@ -716,7 +716,7 @@ TEST_CASE("capture service manual storage URL infers muxer type", "[esp_capture_
     unregister_fake_muxers();
 }
 
-TEST_CASE("capture service supstreams dual sinks and native overlay path", "[esp_capture_service]")
+TEST_CASE("capture service supports dual sinks and native overlay path", "[esp_capture_service]")
 {
     static fake_overlay_t overlay;
     esp_capture_audio_src_if_t *audio = NULL;
@@ -930,5 +930,251 @@ TEST_CASE("capture service emulates global cache acquire", "[esp_capture_service
     TEST_ASSERT_GREATER_THAN(0, video_frames);
     TEST_ASSERT_EQUAL(ESP_OK, esp_service_stop(ESP_SERVICE_BASE(service)));
     destroy_test_objects(service, setup);
+    destroy_fake_sources(audio, video);
+}
+
+static esp_capture_service_setup_t *apply_av_setup(esp_capture_service_t *service, esp_capture_audio_src_if_t *audio,
+                                                   esp_capture_video_src_if_t *video,
+                                                   const esp_capture_service_muxer_cfg_t *muxer)
+{
+    esp_capture_service_cfg_t setup_cfg = {.max_stream_num = 1};
+    esp_capture_service_setup_t *setup = esp_capture_service_setup_create(&setup_cfg);
+    TEST_ASSERT_NOT_NULL(setup);
+    esp_capture_service_src_cfg_t src_cfg = {
+        .audio_src = audio,
+        .video_src = video,
+    };
+    esp_media_track_info_t audio_track = make_audio_track(1, TEST_AUDIO_RATE);
+    esp_media_track_info_t video_track = make_video_track(2, TEST_VIDEO_W, TEST_VIDEO_H);
+    TEST_ASSERT_EQUAL(ESP_OK, esp_capture_service_setup_src(setup, &src_cfg));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_capture_service_setup_add_track(setup, ESP_MEDIA_DEFAULT_STREAM, &audio_track));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_capture_service_setup_add_track(setup, ESP_MEDIA_DEFAULT_STREAM, &video_track));
+    if (muxer != NULL) {
+        TEST_ASSERT_EQUAL(ESP_OK, esp_capture_service_setup_set_muxer_cfg(setup, ESP_MEDIA_DEFAULT_STREAM, muxer));
+    }
+    TEST_ASSERT_EQUAL(ESP_OK, esp_capture_service_setup_apply(service, setup));
+    return setup;
+}
+
+TEST_CASE("capture service acquire honours timeouts on a disabled stream", "[esp_capture_service]")
+{
+    esp_capture_audio_src_if_t *audio = NULL;
+    esp_capture_video_src_if_t *video = NULL;
+    esp_capture_service_t *service = create_service(&audio, &video);
+    esp_capture_service_setup_t *setup = apply_av_setup(service, audio, video, NULL);
+
+    TEST_ASSERT_EQUAL(ESP_OK, esp_service_start(ESP_SERVICE_BASE(service)));
+    esp_media_frame_t frame = {.type = ESP_MEDIA_TRACK_TYPE_AUDIO};
+    TEST_ASSERT_EQUAL(ESP_OK, esp_capture_service_acquire_frame(service, ESP_MEDIA_DEFAULT_STREAM, &frame, TEST_TIMEOUT_MS));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_capture_service_release_frame(service, ESP_MEDIA_DEFAULT_STREAM, &frame));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_capture_service_enable_stream(service, ESP_MEDIA_DEFAULT_STREAM, false));
+
+    // Waiting forever on a disabled stream must report the error instead of spinning.
+    frame = (esp_media_frame_t) {.type = ESP_MEDIA_TRACK_TYPE_AUDIO};
+    TickType_t start = xTaskGetTickCount();
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE,
+                      esp_capture_service_acquire_frame(service, ESP_MEDIA_DEFAULT_STREAM, &frame, UINT32_MAX));
+    TEST_ASSERT_LESS_THAN_UINT32(TEST_TIMEOUT_MS, (xTaskGetTickCount() - start) * portTICK_PERIOD_MS);
+
+    // A finite timeout is measured in milliseconds, whatever CONFIG_FREERTOS_HZ is.
+    frame = (esp_media_frame_t) {.type = ESP_MEDIA_TRACK_TYPE_AUDIO};
+    start = xTaskGetTickCount();
+    TEST_ASSERT_EQUAL(ESP_ERR_TIMEOUT, esp_capture_service_acquire_frame(service, ESP_MEDIA_DEFAULT_STREAM, &frame, 50));
+    uint32_t elapsed_ms = (xTaskGetTickCount() - start) * portTICK_PERIOD_MS;
+    TEST_ASSERT_GREATER_OR_EQUAL_UINT32(40, elapsed_ms);
+    TEST_ASSERT_LESS_OR_EQUAL_UINT32(100, elapsed_ms);
+
+    TEST_ASSERT_EQUAL(ESP_OK, esp_capture_service_enable_stream(service, ESP_MEDIA_DEFAULT_STREAM, true));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_service_stop(ESP_SERVICE_BASE(service)));
+    destroy_test_objects(service, setup);
+    destroy_fake_sources(audio, video);
+}
+
+TEST_CASE("capture service global cache forever read returns a sink error", "[esp_capture_service]")
+{
+    esp_capture_audio_src_if_t *audio = NULL;
+    esp_capture_video_src_if_t *video = NULL;
+    esp_capture_service_t *service = create_service(&audio, &video);
+    esp_capture_service_setup_t *setup = apply_av_setup(service, audio, video, NULL);
+
+    esp_media_service_request_t req = {.need_global_cache = true};
+    TEST_ASSERT_EQUAL(ESP_OK, esp_media_service_set_request(ESP_SERVICE_BASE(service),
+                                                            ESP_MEDIA_DEFAULT_STREAM, &req));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_service_start(ESP_SERVICE_BASE(service)));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_capture_service_enable_stream(service, ESP_MEDIA_DEFAULT_STREAM, false));
+
+    esp_media_frame_t frame = {.type = ESP_MEDIA_TRACK_TYPE_UNKNOWN};
+    TickType_t start = xTaskGetTickCount();
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE,
+                      esp_capture_service_acquire_frame(service, ESP_MEDIA_DEFAULT_STREAM, &frame, UINT32_MAX));
+    TEST_ASSERT_LESS_THAN_UINT32(TEST_TIMEOUT_MS, (xTaskGetTickCount() - start) * portTICK_PERIOD_MS);
+
+    TEST_ASSERT_EQUAL(ESP_OK, esp_capture_service_enable_stream(service, ESP_MEDIA_DEFAULT_STREAM, true));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_service_stop(ESP_SERVICE_BASE(service)));
+    destroy_test_objects(service, setup);
+    destroy_fake_sources(audio, video);
+}
+
+TEST_CASE("capture service cleared stream provider returns invalid state", "[esp_capture_service]")
+{
+    esp_capture_audio_src_if_t *audio = NULL;
+    esp_capture_video_src_if_t *video = NULL;
+    esp_capture_service_t *service = create_service(&audio, &video);
+
+    esp_capture_service_cfg_t setup_cfg = {.max_stream_num = 2};
+    esp_capture_service_setup_t *setup = esp_capture_service_setup_create(&setup_cfg);
+    TEST_ASSERT_NOT_NULL(setup);
+    esp_capture_service_src_cfg_t src_cfg = {
+        .audio_src = audio,
+        .video_src = video,
+    };
+    esp_media_track_info_t audio_track = make_audio_track(1, TEST_AUDIO_RATE);
+    TEST_ASSERT_EQUAL(ESP_OK, esp_capture_service_setup_src(setup, &src_cfg));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_capture_service_setup_add_track(setup, ESP_MEDIA_DEFAULT_STREAM, &audio_track));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_capture_service_setup_add_track(setup, 1, &audio_track));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_capture_service_setup_apply(service, setup));
+
+    esp_media_provider_t dropped = {0};
+    TEST_ASSERT_EQUAL(ESP_OK, esp_capture_service_get_provider(service, 1, &dropped));
+
+    esp_capture_service_setup_t *narrow = esp_capture_service_setup_create(&setup_cfg);
+    TEST_ASSERT_NOT_NULL(narrow);
+    TEST_ASSERT_EQUAL(ESP_OK, esp_capture_service_setup_src(narrow, &src_cfg));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_capture_service_setup_add_track(narrow, ESP_MEDIA_DEFAULT_STREAM, &audio_track));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_capture_service_setup_apply(service, narrow));
+
+    uint16_t track_num = 99;
+    esp_media_track_info_t info = {0};
+    esp_media_frame_t frame = {.type = ESP_MEDIA_TRACK_TYPE_AUDIO};
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, esp_media_provider_get_track_num(&dropped, &track_num));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, esp_media_provider_get_track_info(&dropped, 0, &info));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, esp_media_provider_acquire_frame(&dropped, &frame, 0));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, esp_media_provider_release_frame(&dropped, &frame));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, esp_media_provider_abort(&dropped));
+
+    esp_capture_service_setup_destroy(narrow);
+    destroy_test_objects(service, setup);
+    destroy_fake_sources(audio, video);
+}
+
+TEST_CASE("capture service setup applies from error and paused states", "[esp_capture_service]")
+{
+    esp_capture_audio_src_if_t *audio = NULL;
+    esp_capture_video_src_if_t *video = NULL;
+    esp_capture_service_t *service = create_service(&audio, &video);
+    esp_service_t *base = ESP_SERVICE_BASE(service);
+    esp_service_state_t state = ESP_SERVICE_STATE_UNINITIALIZED;
+
+    TEST_ASSERT_NOT_EQUAL(ESP_OK, esp_service_start(base));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_service_get_state(base, &state));
+    TEST_ASSERT_EQUAL(ESP_SERVICE_STATE_ERROR, state);
+    esp_capture_service_setup_t *setup = apply_av_setup(service, audio, video, NULL);
+    TEST_ASSERT_EQUAL(ESP_OK, esp_service_stop(base));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_service_start(base));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_service_pause(base));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_service_get_state(base, &state));
+    TEST_ASSERT_EQUAL(ESP_SERVICE_STATE_PAUSED, state);
+
+    esp_capture_service_setup_t *again = apply_av_setup(service, audio, video, NULL);
+    TEST_ASSERT_EQUAL(ESP_OK, esp_service_stop(base));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_service_start(base));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_service_stop(base));
+
+    esp_capture_service_setup_destroy(again);
+    destroy_test_objects(service, setup);
+    destroy_fake_sources(audio, video);
+}
+
+TEST_CASE("capture service provider linked before re-apply stays valid", "[esp_capture_service]")
+{
+    esp_capture_audio_src_if_t *audio = NULL;
+    esp_capture_video_src_if_t *video = NULL;
+    esp_capture_service_t *service = create_service(&audio, &video);
+    esp_capture_service_setup_t *setup = apply_av_setup(service, audio, video, NULL);
+
+    esp_media_provider_t provider = {0};
+    TEST_ASSERT_EQUAL(ESP_OK, esp_capture_service_get_provider(service, ESP_MEDIA_DEFAULT_STREAM, &provider));
+
+    // Re-apply an audio-only setup while the provider is still linked.
+    esp_capture_service_cfg_t setup_cfg = {.max_stream_num = 1};
+    esp_capture_service_setup_t *setup2 = esp_capture_service_setup_create(&setup_cfg);
+    TEST_ASSERT_NOT_NULL(setup2);
+    esp_capture_service_src_cfg_t src_cfg = {.audio_src = audio};
+    esp_media_track_info_t audio_track = make_audio_track(1, TEST_AUDIO_RATE);
+    TEST_ASSERT_EQUAL(ESP_OK, esp_capture_service_setup_src(setup2, &src_cfg));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_capture_service_setup_add_track(setup2, ESP_MEDIA_DEFAULT_STREAM, &audio_track));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_capture_service_setup_apply(service, setup2));
+
+    esp_media_provider_t provider2 = {0};
+    TEST_ASSERT_EQUAL(ESP_OK, esp_capture_service_get_provider(service, ESP_MEDIA_DEFAULT_STREAM, &provider2));
+    TEST_ASSERT_EQUAL_PTR(provider2.ctx, provider.ctx);
+    uint16_t track_num = 0;
+    TEST_ASSERT_EQUAL(ESP_OK, esp_media_provider_get_track_num(&provider, &track_num));
+    TEST_ASSERT_EQUAL_UINT16(1, track_num);
+
+    TEST_ASSERT_EQUAL(ESP_OK, esp_service_start(ESP_SERVICE_BASE(service)));
+    TEST_ASSERT_GREATER_THAN(0, acquire_and_release(&provider, ESP_MEDIA_TRACK_TYPE_AUDIO, true));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_service_stop(ESP_SERVICE_BASE(service)));
+    esp_capture_service_setup_destroy(setup2);
+    destroy_test_objects(service, setup);
+    destroy_fake_sources(audio, video);
+}
+
+TEST_CASE("capture service rejects run-time storage and track changes", "[esp_capture_service]")
+{
+    esp_capture_audio_src_if_t *audio = NULL;
+    esp_capture_video_src_if_t *video = NULL;
+    esp_capture_service_t *service = create_service(&audio, &video);
+    esp_capture_service_setup_t *setup = apply_av_setup(service, audio, video, NULL);
+
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG,
+                      esp_capture_service_enable_track(service, ESP_MEDIA_DEFAULT_STREAM, ESP_MEDIA_TRACK_TYPE_UNKNOWN, false));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_service_start(ESP_SERVICE_BASE(service)));
+    // No muxer was bound at start, so none can be added while running.
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE,
+                      esp_capture_service_set_storage_url(service, ESP_MEDIA_DEFAULT_STREAM, "/fake/late.ts"));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE,
+                      esp_capture_service_enable_track(service, ESP_MEDIA_DEFAULT_STREAM, ESP_MEDIA_TRACK_TYPE_AUDIO, false));
+    // The rejected calls must not disturb the running stream.
+    esp_media_frame_t frame = {.type = ESP_MEDIA_TRACK_TYPE_AUDIO};
+    TEST_ASSERT_EQUAL(ESP_OK, esp_capture_service_acquire_frame(service, ESP_MEDIA_DEFAULT_STREAM, &frame, TEST_TIMEOUT_MS));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_capture_service_release_frame(service, ESP_MEDIA_DEFAULT_STREAM, &frame));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_service_stop(ESP_SERVICE_BASE(service)));
+    destroy_test_objects(service, setup);
+    destroy_fake_sources(audio, video);
+}
+
+TEST_CASE("capture service accepts MUXER_NONE and guesses the container", "[esp_capture_service]")
+{
+    register_fake_muxers();
+    esp_capture_audio_src_if_t *audio = NULL;
+    esp_capture_video_src_if_t *video = NULL;
+    esp_capture_service_t *service = create_service(&audio, &video);
+    esp_capture_service_muxer_cfg_t muxer = {
+        .muxer_type = ESP_CAPTURE_SERVICE_MUXER_NONE,
+        .auto_record = true,
+    };
+    esp_capture_service_setup_t *setup = apply_av_setup(service, audio, video, &muxer);
+    TEST_ASSERT_EQUAL(ESP_OK, esp_capture_service_set_storage_url(service, ESP_MEDIA_DEFAULT_STREAM, "/fake/guess.ts"));
+
+    TEST_ASSERT_EQUAL(ESP_OK, esp_service_start(ESP_SERVICE_BASE(service)));
+    read_all_frames(service, 1, 50);
+    TEST_ASSERT_GREATER_THAN(0, s_muxer_stats.open_count);
+    TEST_ASSERT_EQUAL(ESP_MUXER_TYPE_TS, s_muxer_stats.last_type);
+    TEST_ASSERT_GREATER_THAN(0, s_muxer_stats.bytes);
+    TEST_ASSERT_EQUAL(ESP_OK, esp_capture_service_stop_record(service, ESP_MEDIA_DEFAULT_STREAM));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_service_stop(ESP_SERVICE_BASE(service)));
+    destroy_test_objects(service, setup);
+    destroy_fake_sources(audio, video);
+    unregister_fake_muxers();
+}
+
+TEST_CASE("capture service refuses to start without an applied setup", "[esp_capture_service]")
+{
+    esp_capture_audio_src_if_t *audio = NULL;
+    esp_capture_video_src_if_t *video = NULL;
+    esp_capture_service_t *service = create_service(&audio, &video);
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, esp_service_start(ESP_SERVICE_BASE(service)));
+    destroy_test_objects(service, NULL);
     destroy_fake_sources(audio, video);
 }

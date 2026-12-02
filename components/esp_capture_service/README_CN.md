@@ -12,7 +12,7 @@
 ## 功能
 
 - 通过 `esp_service` 统一管理生命周期（使用 `ESP_SERVICE_BASE(capture)` 进行 start / stop）
-- 声明式 **setup bundle**：一次性描述源、stream、track 与 muxer，并原子应用
+- 声明式 **setup bundle**：一次性描述源、stream、track 与 muxer，并一次调用完成应用（无效 bundle 会在释放当前配置之前被拒绝）
 - 支持多 stream 采集，每个 stream 可独立配置编解码与运行状态
 - 每个 stream 最多 3 条 track：音频、视频与 muxer
 - 支持拉取式取帧（`acquire_frame` / `release_frame` / `read_frame`）以及基于 provider 的服务链接
@@ -189,10 +189,10 @@ muxer 绑定后，仍可更新下一次录制 URL（`stop_record` → `set_stora
 | `timeout_ms` | 行为 |
 | --- | --- |
 | `0` | 非阻塞 |
-| `UINT32_MAX` | 阻塞直到有帧或 provider 中止 |
+| `UINT32_MAX` | 阻塞直到有帧或 provider 中止；若 stream 已禁用或采集尚未启动，立即返回 sink 错误 |
 | 其他 | 最多等待 `timeout_ms` |
 
-> **全局缓存（尽力而为）。** 当链接的 sink 请求 `need_global_cache` 时，请求 `ESP_MEDIA_TRACK_TYPE_UNKNOWN` 的读取会按到达顺序轮询所有 track。底层采集引擎没有原生全局缓存。
+> **全局缓存（尽力而为）。** 当链接的 sink 请求 `need_global_cache` 时，请求 `ESP_MEDIA_TRACK_TYPE_UNKNOWN` 的读取会在每次尝试时按 track 顺序轮询所有 track：帧大致按到达顺序返回，但多个 track 同时有帧时按 track 顺序而非 pts 返回。底层采集引擎没有原生全局缓存。
 
 ## API 概览
 
@@ -213,9 +213,9 @@ muxer 绑定后，仍可更新下一次录制 URL（`stop_record` → `set_stora
 | `esp_capture_service_set_audio_src_fixed_caps()` | 固定原始音频源能力（start 前） |
 | `esp_capture_service_get_provider()` | 获取 stream 的 `esp_media_provider_t` |
 | `esp_capture_service_acquire_frame()` / `_release_frame()` / `_read_frame()` | 取帧 |
-| `esp_capture_service_enable_stream()` / `_enable_track()` | 运行时启停 stream 或单条 track |
+| `esp_capture_service_enable_stream()` / `_enable_track()` | 运行时启停 stream；单条 track 只能在启动前禁用 |
 | `esp_capture_service_one_shot()` | 触发 one-shot 采集 |
-| `esp_capture_service_set_storage_url()` / `_get_last_storage_url()` | 手动录制 URL |
+| `esp_capture_service_set_storage_url()` / `_get_last_storage_url()` / `_copy_last_storage_url()` | 手动录制 URL（录制在其他任务中进行时请使用拷贝版本） |
 | `esp_capture_service_start_record()` / `_stop_record()` | 运行时启停存储 muxer |
 | `esp_capture_service_get_capture_handle()` / `_get_sink_handle()` | 获取原生 `esp_capture` / sink 句柄 |
 
@@ -253,7 +253,9 @@ ESP_ERROR_CHECK(esp_capture_service_get_sink_handle(service, ESP_MEDIA_DEFAULT_S
 - 同一 stream 上不允许重复的 track 类型。
 - 每次 `acquire_frame()` 成功后都必须调用 `release_frame()`；释放后不可再使用 `frame.data`。
 - 停止前确保所有已获取帧都已释放。
-- `start_record` / `stop_record` / `set_storage_url` 与 `enable_stream` / `enable_track` 可在运行时调用。
+- `start_record` / `stop_record` 与 `enable_stream` 可在运行时调用。`set_storage_url` 仅对启动时已添加 muxer 的 stream 可在运行时调用（新 URL 作用于下一次录制），否则返回 `ESP_ERR_INVALID_STATE`。
+- `enable_track(..., false)` 只能在服务停止时调用，运行中返回 `ESP_ERR_INVALID_STATE`。
+- 未成功 apply setup 就启动会返回 `ESP_ERR_INVALID_STATE`。启动失败后服务进入错误状态。此时重新 apply setup 可以重置 stream，但再次 `esp_service_start()` 前仍要先 `esp_service_stop()`，使服务回到已初始化状态。不重新 setup 而直接重试启动时，已绑定的 muxer 会保留。
 - 重新启用已被禁用的 track 可能需要 sink 重建，并可能返回 `ESP_ERR_NOT_SUPPORTED`。
 - 使用 `get_capture_handle()` / `get_sink_handle()` 时，需自行遵守引擎的顺序与所有权约束。
 - `share_overlay` 与 `full_speed_decode` 需要对应的 `esp_capture` Kconfig 支持。

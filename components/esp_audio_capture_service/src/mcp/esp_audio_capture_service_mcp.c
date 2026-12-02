@@ -22,6 +22,30 @@
 
 static const char *TAG = "AUD_CAP_MCP";
 
+/* Reject a ".." segment so an MCP path cannot leave its directory. */
+static bool storage_path_ok(const char *path)
+{
+    if (path == NULL) {
+        return true;
+    }
+    const char *p = path;
+    while (*p != '\0') {
+        while (*p == '/' || *p == '\\') {
+            p++;
+        }
+        if (*p == '\0') {
+            break;
+        }
+        if (p[0] == '.' && p[1] == '.' && (p[2] == '/' || p[2] == '\\' || p[2] == '\0')) {
+            return false;
+        }
+        while (*p != '\0' && *p != '/' && *p != '\\') {
+            p++;
+        }
+    }
+    return true;
+}
+
 extern const uint8_t esp_audio_capture_service_mcp_json_start[] asm("_binary_esp_audio_capture_service_mcp_json_start");
 
 esp_err_t esp_audio_capture_service_mcp_schema_get(const char **out_schema)
@@ -291,6 +315,10 @@ static esp_err_t tool_apply_setup(esp_capture_service_t *capture, const char *ar
             cJSON_Delete(root);
             return ESP_ERR_INVALID_ARG;
         }
+        if (channel < 1 || channel > 8 || (bits != 8 && bits != 16 && bits != 24 && bits != 32)) {
+            cJSON_Delete(root);
+            return ESP_ERR_INVALID_ARG;
+        }
         cfg->audio_info.sample_rate = sample_rate;
         cfg->audio_info.bits_per_sample = (uint8_t)bits;
         cfg->audio_info.channel = (uint8_t)channel;
@@ -307,7 +335,8 @@ static esp_err_t tool_apply_setup(esp_capture_service_t *capture, const char *ar
         }
         if (!json_get_optional_bool(stream, "auto_record", false, &cfg->muxer.auto_record) ||
             !json_get_optional_bool(stream, "streaming", false, &cfg->muxer.streaming) ||
-            !json_get_optional_string(stream, "storage_dir", &cfg->muxer.storage_dir)) {
+            !json_get_optional_string(stream, "storage_dir", &cfg->muxer.storage_dir) ||
+            !storage_path_ok(cfg->muxer.storage_dir)) {
             cJSON_Delete(root);
             return ESP_ERR_INVALID_ARG;
         }
@@ -375,6 +404,10 @@ static esp_err_t tool_set_storage_url(esp_capture_service_t *capture, const char
     if (url && url[0] == '\0') {
         url = NULL;
     }
+    if (!storage_path_ok(url)) {
+        cJSON_Delete(root);
+        return ESP_ERR_INVALID_ARG;
+    }
     esp_err_t op_ret = esp_capture_service_set_storage_url(capture, stream, url);
     ret = finish_op(result, result_size, "esp_audio_capture_service_set_storage_url", op_ret);
     cJSON_Delete(root);
@@ -394,8 +427,8 @@ static esp_err_t tool_get_last_storage_url(esp_capture_service_t *capture, const
         cJSON_Delete(root);
         return ESP_ERR_INVALID_ARG;
     }
-    const char *url = NULL;
-    esp_err_t op_ret = esp_capture_service_get_last_storage_url(capture, stream, &url);
+    char url[512];
+    esp_err_t op_ret = esp_capture_service_copy_last_storage_url(capture, stream, url, sizeof(url));
     if (op_ret != ESP_OK) {
         ret = finish_op(result, result_size, "esp_audio_capture_service_get_last_storage_url", op_ret);
         cJSON_Delete(root);
@@ -407,7 +440,7 @@ static esp_err_t tool_get_last_storage_url(esp_capture_service_t *capture, const
         !cJSON_AddStringToObject(out, "operation", "esp_audio_capture_service_get_last_storage_url") ||
         !cJSON_AddBoolToObject(out, "ok", true) ||
         !cJSON_AddNumberToObject(out, "stream", stream) ||
-        !cJSON_AddStringToObject(out, "url", url ? url : "")) {
+        !cJSON_AddStringToObject(out, "url", url)) {
         json_ret = ESP_ERR_NO_MEM;
     } else {
         json_ret = write_json_result(out, result, result_size);
@@ -435,19 +468,23 @@ static esp_err_t tool_get_storage_file_info(esp_capture_service_t *capture, cons
     if (url && url[0] == '\0') {
         url = NULL;
     }
-
-    const char *resolved = url;
-    if (resolved == NULL) {
-        esp_err_t url_ret = esp_capture_service_get_last_storage_url(capture, stream, &resolved);
-        if (url_ret != ESP_OK) {
-            ret = finish_op(result, result_size, "esp_audio_capture_service_get_storage_file_info", url_ret);
-            cJSON_Delete(root);
-            return ret;
-        }
+    if (!storage_path_ok(url)) {
+        ret = finish_op(result, result_size, "esp_audio_capture_service_get_storage_file_info", ESP_ERR_INVALID_ARG);
+        cJSON_Delete(root);
+        return ret;
+    }
+    char last_url[512];
+    esp_err_t last_ret = esp_capture_service_copy_last_storage_url(capture, stream, last_url, sizeof(last_url));
+    if (last_ret != ESP_OK || (url != NULL && strcmp(last_url, url) != 0)) {
+        ret = finish_op(result, result_size, "esp_audio_capture_service_get_storage_file_info",
+                        last_ret == ESP_OK ? ESP_ERR_INVALID_ARG : last_ret);
+        cJSON_Delete(root);
+        return ret;
     }
 
+    const char *resolved = (url != NULL) ? url : last_url;
     esp_capture_service_storage_file_info_t info = {0};
-    esp_err_t op_ret = esp_capture_service_get_storage_file_info(capture, stream, url, &info);
+    esp_err_t op_ret = esp_capture_service_get_storage_file_info(capture, stream, resolved, &info);
     if (op_ret != ESP_OK) {
         ret = finish_op(result, result_size, "esp_audio_capture_service_get_storage_file_info", op_ret);
         cJSON_Delete(root);

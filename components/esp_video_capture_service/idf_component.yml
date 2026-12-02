@@ -12,7 +12,7 @@ tags:
 
 dependencies:
   espressif/esp_capture_service:
-    version: "~0.5"
+    version: "~1.0.0-beta1"
     override_path: "../esp_capture_service"
     require: public
   espressif/esp_audio_capture_service:

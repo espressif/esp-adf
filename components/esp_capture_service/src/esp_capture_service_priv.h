@@ -8,7 +8,9 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stdatomic.h>
 
+#include "freertos/FreeRTOS.h"
 #include "esp_capture_service_ops.h"
 #include "esp_capture_service_setup.h"
 #include "esp_media_service.h"
@@ -31,12 +33,18 @@ extern "C" {
  *
  *         Tracks sink configuration, optional muxer/storage settings, and the
  *         provider event callback used to export frames from this stream.
+ *
+ *         The slot array is allocated once per service and lives until the service
+ *         is destroyed, because the slot address is handed out as provider ctx.
+ *         Re-applying setup resets the configuration fields but keeps the
+ *         link-scoped fields (event_cb, event_ctx, use_global_cache).
  */
 typedef struct {
     esp_capture_service_t         *service;                                            /*!< Parent capture service */
     bool                           configured;                                         /*!< Stream has been set up with at least one track */
     bool                           enabled;                                            /*!< Stream run-state after setup/enable */
-    bool                           provider_aborted;                                   /*!< Provider reads were aborted */
+    atomic_bool                    provider_aborted;                                   /*!< Provider reads were aborted (shared by stop/abort and reader tasks) */
+    bool                           use_global_cache;                                   /*!< Linked sink asked for one arrival-order cache across tracks */
     esp_media_provider_event_cb_t  event_cb;                                           /*!< Optional provider event callback */
     void                          *event_ctx;                                          /*!< Context for event_cb */
     esp_media_track_info_t         tracks[ESP_CAPTURE_SERVICE_MAX_TRACKS_PER_STREAM];  /*!< Configured tracks */
@@ -46,9 +54,9 @@ typedef struct {
     esp_capture_service_muxer_cfg_t  muxer;               /*!< Muxer intent copied from setup */
     bool                             storage_pending;     /*!< Muxer config recorded; sink muxer added lazily at start */
     bool                             storage_configured;  /*!< Sink muxer has been added and bound to a container type */
-    char                            *storage_dir;         /*!< Copied storage directory, or NULL */
-    char                            *storage_url;         /*!< Manual storage URL override, or NULL */
-    char                            *last_storage_url;    /*!< Most recent URL generated for a recording */
+    char                            *storage_dir;         /*!< Set at setup. Stable until destroy after capture stops */
+    char                            *storage_url;         /*!< Manual URL override, or NULL. Guarded by url_lock */
+    char                            *last_storage_url;    /*!< Latest recording URL, or NULL. Guarded by url_lock */
 } capture_stream_t;
 
 /**
@@ -62,9 +70,10 @@ struct esp_capture_service {
     uint16_t                         max_stream_num;    /*!< Maximum supported output streams */
     bool                             configured;        /*!< True after a successful setup apply */
     esp_capture_handle_t             capture;           /*!< Native esp_capture handle */
-    bool                             use_global_cache;  /*!< Share one arrival-order cache across tracks */
-    capture_stream_t                *streams;           /*!< Stream state array */
+    capture_stream_t                *streams;           /*!< Stream slot array, allocated at create for max_stream_num */
     uint16_t                         stream_num;        /*!< Allocated stream count */
+    portMUX_TYPE                     provider_lock;     /*!< Guards this instance's provider event callback pair */
+    portMUX_TYPE                     url_lock;          /*!< Guards storage_url and last_storage_url */
     esp_capture_audio_src_if_t      *audio_src;         /*!< Audio source used by the open capture */
     esp_capture_video_src_if_t      *video_src;         /*!< Video source used by the open capture */
     esp_capture_service_deinit_cb_t  deinit_cb;         /*!< Optional deinit callback */
@@ -74,15 +83,17 @@ struct esp_capture_service {
 /**
  * @brief  Tear down capture resources created by setup_apply
  *
- *         Closes the native capture handle and frees stream storage state.
- *         Must not be called while the service is running.
+ *         Closes the native capture handle and resets every stream slot. The
+ *         slot array itself stays allocated so linked providers keep a valid ctx.
+ *         Safe to call on a partially configured service (used to roll back a
+ *         failed apply). Must not be called while the service is running.
  *
  * @param[in]  service  Capture service handle
  *
  * @return
- *       - ESP_OK                 On success, or service is not configured
+ *       - ESP_OK                 On success
  *       - ESP_ERR_INVALID_ARG    service is NULL
- *       - ESP_ERR_INVALID_STATE  Service is running or state query failed
+ *       - ESP_ERR_INVALID_STATE  Service is running, uninitialized, or state query failed
  */
 esp_err_t capture_service_teardown(esp_capture_service_t *service);
 

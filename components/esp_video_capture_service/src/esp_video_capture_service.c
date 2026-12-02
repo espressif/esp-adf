@@ -159,12 +159,12 @@ esp_err_t esp_video_capture_service_create(const esp_video_capture_service_cfg_t
                                            esp_capture_service_t **out_capture)
 {
     if (out_capture == NULL) {
-        RET_FOR(ESP_ERR_INVALID_ARG, "Invalid output capture");
+        CAPTURE_SERVICE_RET_FOR(ESP_ERR_INVALID_ARG, "Invalid output capture");
     }
     esp_video_capture_service_ctx_t *rec = NULL;
     esp_err_t ret = create_ctx(cfg, &rec);
     if (ret != ESP_OK) {
-        RET_FOR(ret, "Failed to create context");
+        CAPTURE_SERVICE_RET_FOR(ret, "Failed to create context");
     }
 
     const char *service_name = (cfg != NULL && cfg->service_name != NULL) ?
@@ -176,7 +176,7 @@ esp_err_t esp_video_capture_service_create(const esp_video_capture_service_cfg_t
     ret = esp_capture_service_create(&capture_cfg, &rec->capture);
     if (ret != ESP_OK) {
         free(rec);
-        RET_FOR(ret, "Failed to create capture service");
+        CAPTURE_SERVICE_RET_FOR(ret, "Failed to create capture service");
     }
 
     esp_audio_capture_service_cfg_t audio_cfg = {
@@ -192,7 +192,7 @@ esp_err_t esp_video_capture_service_create(const esp_video_capture_service_cfg_t
     } else if (ret != ESP_OK) {
         esp_capture_service_destroy(rec->capture);
         free(rec);
-        RET_FOR(ret, "Failed to attach audio");
+        CAPTURE_SERVICE_RET_FOR(ret, "Failed to attach audio");
     } else {
         rec->audio_attached = true;
     }
@@ -203,7 +203,7 @@ esp_err_t esp_video_capture_service_create(const esp_video_capture_service_cfg_t
         }
         esp_capture_service_destroy(rec->capture);
         free(rec);
-        RET_FOR(ret, "Failed to set deinit callback");
+        CAPTURE_SERVICE_RET_FOR(ret, "Failed to set deinit callback");
     }
 
     ctx_list_add(rec);
@@ -225,12 +225,12 @@ esp_err_t esp_video_capture_service_get_default_format(esp_capture_service_t *ca
                                                        esp_capture_video_info_t *default_fmt)
 {
     if (capture == NULL || default_fmt == NULL) {
-        RET_FOR(ESP_ERR_INVALID_ARG, "Invalid capture or format");
+        CAPTURE_SERVICE_RET_FOR(ESP_ERR_INVALID_ARG, "Invalid capture or format");
     }
 
     esp_video_capture_service_ctx_t *ctx = ctx_list_find(capture);
     if (ctx == NULL) {
-        RET_FOR(ESP_ERR_NOT_FOUND, "Capture context not found");
+        CAPTURE_SERVICE_RET_FOR(ESP_ERR_NOT_FOUND, "Capture context not found");
     }
 
     /* Before apply_setup, query a throwaway source so setup still creates the
@@ -240,19 +240,19 @@ esp_err_t esp_video_capture_service_get_default_format(esp_capture_service_t *ca
     if (src == NULL) {
         esp_err_t ret = new_board_v4l2_src(ctx, 0, &tmp_src);
         if (ret != ESP_OK) {
-            RET_FOR(ret, "Failed to create video source");
+            CAPTURE_SERVICE_RET_FOR(ret, "Failed to create video source");
         }
         src = tmp_src;
     }
     if (src->get_default_format == NULL) {
         free(tmp_src);
-        RET_FOR(ESP_ERR_NOT_SUPPORTED, "get_default_format is not implemented");
+        CAPTURE_SERVICE_RET_FOR(ESP_ERR_NOT_SUPPORTED, "get_default_format is not implemented");
     }
 
     esp_err_t ret = capture_err_to_esp(src->get_default_format(src, default_fmt));
     free(tmp_src);
     if (ret != ESP_OK) {
-        RET_FOR(ret, "Get default format failed");
+        CAPTURE_SERVICE_RET_FOR(ret, "Get default format failed");
     }
     return ESP_OK;
 }

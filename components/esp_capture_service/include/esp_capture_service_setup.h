@@ -161,7 +161,14 @@ esp_err_t esp_capture_service_setup_set_muxer_cfg(esp_capture_service_setup_t *s
  * @brief  Apply the accumulated setup bundle to capture service.
  *
  *         May be called multiple times before the service is started. Existing
- *         capture state is torn down and recreated with the new setup.
+ *         capture state is torn down and recreated with the new setup. Providers
+ *         obtained earlier stay valid and serve the new stream configuration.
+ *
+ *         Argument and source checks run before the previous setup is released,
+ *         so ESP_ERR_INVALID_ARG / ESP_ERR_NOT_FOUND keep it intact. A failure
+ *         while opening the capture or setting up a sink leaves the service
+ *         unconfigured; esp_service_start() then returns ESP_ERR_INVALID_STATE
+ *         until a setup is applied successfully.
  *
  * @param[in]  service  Capture service handle
  * @param[in]  setup    Setup bundle to apply

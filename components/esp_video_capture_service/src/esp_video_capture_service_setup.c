@@ -107,7 +107,7 @@ esp_err_t esp_video_capture_service_apply_setup(esp_capture_service_t *capture,
 {
     if (capture == NULL || cfg == NULL ||
         cfg->stream_num == 0 || cfg->stream_num > ESP_VIDEO_CAPTURE_SERVICE_MAX_STREAM_NUM) {
-        RET_FOR(ESP_ERR_INVALID_ARG, "Invalid setup");
+        CAPTURE_SERVICE_RET_FOR(ESP_ERR_INVALID_ARG, "Invalid setup");
     }
 
     esp_capture_video_src_if_t *video_src = cfg->video_src;
@@ -116,16 +116,16 @@ esp_err_t esp_video_capture_service_apply_setup(esp_capture_service_t *capture,
 
     if (video_src == NULL) {
         if (rec == NULL) {
-            RET_FOR(ESP_ERR_NOT_FOUND, "Capture context not found");
+            CAPTURE_SERVICE_RET_FOR(ESP_ERR_NOT_FOUND, "Capture context not found");
         }
         esp_err_t ret = esp_video_capture_service_ensure_video_src(rec, cfg->fb_num);
         if (ret != ESP_OK) {
-            RET_FOR(ret, "Failed to create video source");
+            CAPTURE_SERVICE_RET_FOR(ret, "Failed to create video source");
         }
         video_src = rec->v4l2_src;
     }
     if (video_src == NULL) {
-        RET_FOR(ESP_ERR_NOT_FOUND, "Video source not found");
+        CAPTURE_SERVICE_RET_FOR(ESP_ERR_NOT_FOUND, "Video source not found");
     }
     if (rec != NULL) {
         rec->video_src = video_src;
@@ -134,7 +134,7 @@ esp_err_t esp_video_capture_service_apply_setup(esp_capture_service_t *capture,
     if (audio_src == NULL && setup_uses_audio(cfg)) {
         audio_src = esp_audio_capture_service_select_src(capture);
         if (audio_src == NULL) {
-            RET_FOR(ESP_ERR_NOT_FOUND, "Audio source not found");
+            CAPTURE_SERVICE_RET_FOR(ESP_ERR_NOT_FOUND, "Audio source not found");
         }
     }
 
@@ -144,12 +144,12 @@ esp_err_t esp_video_capture_service_apply_setup(esp_capture_service_t *capture,
     }
 
     esp_capture_service_cfg_t capture_cfg = {
-        .name = "video-capture",
+        .name = ESP_VIDEO_CAPTURE_SERVICE_NAME,
         .max_stream_num = cfg->stream_num,
     };
     esp_capture_service_setup_t *setup = esp_capture_service_setup_create(&capture_cfg);
     if (setup == NULL) {
-        RET_FOR(ESP_ERR_NO_MEM, "Failed to create setup");
+        CAPTURE_SERVICE_RET_FOR(ESP_ERR_NO_MEM, "Failed to create setup");
     }
 
     esp_capture_service_src_cfg_t src_cfg = {
@@ -161,7 +161,7 @@ esp_err_t esp_video_capture_service_apply_setup(esp_capture_service_t *capture,
     esp_err_t ret = esp_capture_service_setup_src(setup, &src_cfg);
     if (ret != ESP_OK) {
         esp_capture_service_setup_destroy(setup);
-        RET_FOR(ret, "Failed to set sources");
+        CAPTURE_SERVICE_RET_FOR(ret, "Failed to set sources");
     }
 
     uint16_t added_streams = 0;
@@ -227,7 +227,7 @@ esp_err_t esp_video_capture_service_apply_setup(esp_capture_service_t *capture,
     }
     esp_capture_service_setup_destroy(setup);
     if (ret != ESP_OK) {
-        RET_FOR(ret, "Failed to apply setup");
+        CAPTURE_SERVICE_RET_FOR(ret, "Failed to apply setup");
     }
     return ret;
 }
