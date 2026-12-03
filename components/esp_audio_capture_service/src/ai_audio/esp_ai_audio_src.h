@@ -38,7 +38,9 @@ typedef enum {
 typedef struct {
     void       *record_handle;  /*!< esp_codec_dev_handle_t used for ADC input */
     const char *mic_layout;     /*!< Mic channel layout, e.g. "MR" or "MRMN" */
-    void       *pool;           /*!< Optional GMF pool; NULL creates an internal pool on open */
+    void       *pool;           /*!< Optional GMF pool. NULL creates an internal pool on open
+                                     and this source registers elements into it. A caller-provided
+                                     pool is never modified. */
     const char *service_name;   /*!< Scheduler service name; NULL uses ESP_AUDIO_CAPTURE_SERVICE_NAME */
 } esp_ai_audio_src_cfg_t;
 
@@ -56,7 +58,22 @@ typedef struct {
 esp_capture_audio_src_if_t *esp_ai_audio_new_src(esp_ai_audio_src_cfg_t *cfg);
 
 /**
+ * @brief  Destroy an AI audio source created by esp_ai_audio_new_src
+ *
+ *         Releases cached settings (e.g. ALC gains), any dump file still open
+ *         and the source object. The model partition string is not copied and
+ *         is not freed.
+ *         The source should already be closed by esp_capture.
+ *
+ * @param[in]  src  AI audio source interface; NULL is ignored
+ */
+void esp_ai_audio_destroy_src(esp_capture_audio_src_if_t *src);
+
+/**
  * @brief  Configure enabled AI features before the source is started
+ *
+ *         Allowed while the source is closed or opened but not yet started;
+ *         rejected once it is started (AFE pipeline built).
  *
  * @param[in]  src       AI audio source interface
  * @param[in]  features  Feature bitmask to enable
@@ -65,7 +82,7 @@ esp_capture_audio_src_if_t *esp_ai_audio_new_src(esp_ai_audio_src_cfg_t *cfg);
  * @return
  *       - ESP_CAPTURE_ERR_OK             On success
  *       - ESP_CAPTURE_ERR_INVALID_ARG    src is NULL or invalid
- *       - ESP_CAPTURE_ERR_INVALID_STATE  Source is already open/running
+ *       - ESP_CAPTURE_ERR_INVALID_STATE  Source is started or its AFE pipeline is still built
  *       - ESP_CAPTURE_ERR_NOT_SUPPORTED  Requested feature is unavailable
  *       - Others                         Error returned while applying features
  */

@@ -29,7 +29,8 @@ typedef struct {
     const char *service_name;    /*!< Service name for scheduler / manager; NULL uses ESP_VIDEO_CAPTURE_SERVICE_NAME */
     const char *audio_dev_name;  /*!< Board manager audio ADC device name; NULL uses default audio ADC */
     const char *video_dev_name;  /*!< Board manager camera device name; NULL uses default camera */
-    void       *pool;            /*!< Optional GMF pool forwarded to AI audio; NULL creates an internal pool on open */
+    void       *pool;            /*!< Optional GMF pool forwarded to AI audio. NULL creates an
+                                      internal pool. A caller-provided pool is never modified. */
     uint16_t    max_stream_num;  /*!< Maximum output streams; 0 uses 1 */
 } esp_video_capture_service_cfg_t;
 

@@ -1,5 +1,18 @@
 # Changelog
 
+## v1.0.0-beta1
+
+### Bug Fixes
+
+- Copy the last storage URL before the example checks or plays the file
+- Apply ALC gain through the element that publishes the ALC capability, so a caller-owned pool can use its own tag
+- Report the ADC sample rate from negotiate when no AI feature is enabled, because that path does not resample
+
+### Changes
+
+- Select the codec or AI source in `apply_setup`. Call `apply_setup` again after changing the feature mask
+- Stamp PCM presentation time at the start of the delivered frame
+
 ## v0.5.1
 
 ### Features
@@ -14,7 +27,7 @@
 
 ### Changes
 
-- Updated depended components `gmf_ai_audio` to ~1.1, `esp-sr` to ~2.5, `esp_audio_codec` to ~2.6
+- Updated depended components `gmf_ai_audio` to ~1.1, `esp-sr` to ~2.5, and the test app dependency `esp_audio_codec` to ~2.6
 
 ## v0.5.0
 

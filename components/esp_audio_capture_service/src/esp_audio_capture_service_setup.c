@@ -122,6 +122,7 @@ esp_err_t esp_audio_capture_service_apply_setup(esp_capture_service_t *capture,
             }
         }
     }
+    /* No rollback on failure: callers must re-apply before start (see header) */
     if (ret == ESP_OK) {
         ret = esp_capture_service_setup_apply(capture, setup);
     }

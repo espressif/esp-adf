@@ -25,7 +25,7 @@ dependencies:
     override_path: "../esp_capture_service"
   espressif/esp_audio_capture_service:
     require: public
-    version: "^0.5"
+    version: "~1.0.0-beta1"
     override_path: "../esp_audio_capture_service"
   espressif/gmf_core:
     require: private

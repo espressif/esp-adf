@@ -8,6 +8,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "freertos/FreeRTOS.h"
+
 #include "dev_audio_codec.h"
 #include "esp_board_manager.h"
 #include "esp_board_manager_defs.h"
@@ -24,6 +26,8 @@
 #endif  /* CONFIG_ESP_AUDIO_CAPTURE_SERVICE_AI_SRC_ENABLED */
 
 static const char *TAG = "AUDIO_CAPTURE";
+/* Protects s_ctx_list; only held for short list operations, never across blocking calls */
+static portMUX_TYPE s_ctx_lock = portMUX_INITIALIZER_UNLOCKED;
 static esp_audio_capture_service_ctx_t *s_ctx_list;
 
 static char label_to_afe_channel(const char *label)
@@ -110,24 +114,30 @@ static void discover_mic_layout(esp_audio_capture_service_ctx_t *rec)
         }
     }
 
+    /* Both the codec label and the truncated fallback may lack a terminator. */
+    label[sizeof(label) - 1] = '\0';
+
     int total_channel = 0;
     const char *p = label;
-    while (*p != '\0' && total_channel < sizeof(rec->mic_layout)) {
-         while (*p != '\0' && total_channel + 1 < sizeof(rec->mic_layout)) {
-            while (*p == ' ' || *p == ',') {
-                p++;
-            }
-            if (*p == '\0') {
-                break;
-            }
-            char token[4] = {0};
-            size_t n = 0;
-            while (*p != '\0' && *p != ',' && *p != ' ' && n + 1 < sizeof(token)) {
-                token[n++] = *p++;
-            }
-            rec->mic_layout[total_channel++] = label_to_afe_channel(token);
+    while (*p != '\0' && total_channel + 1 < (int)sizeof(rec->mic_layout)) {
+        while (*p == ' ' || *p == ',') {
+            p++;
         }
+        if (*p == '\0') {
+            break;
+        }
+        char token[4] = {0};
+        size_t n = 0;
+        /* Consume the whole token; only its prefix is needed for mapping. */
+        while (*p != '\0' && *p != ',' && *p != ' ') {
+            if (n + 1 < sizeof(token)) {
+                token[n++] = *p;
+            }
+            p++;
+        }
+        rec->mic_layout[total_channel++] = label_to_afe_channel(token);
     }
+    rec->mic_layout[total_channel] = '\0';
     ESP_LOGI(TAG, "mic_layout: %s ch: %d", rec->mic_layout, total_channel);
 }
 
@@ -181,26 +191,7 @@ static esp_err_t create_sources(esp_audio_capture_service_ctx_t *rec)
     return ESP_OK;
 }
 
-static void register_ctx(esp_audio_capture_service_ctx_t *rec)
-{
-    rec->next = s_ctx_list;
-    s_ctx_list = rec;
-}
-
-static void unregister_ctx(esp_audio_capture_service_ctx_t *rec)
-{
-    esp_audio_capture_service_ctx_t **cur = &s_ctx_list;
-    while (*cur != NULL) {
-        if (*cur == rec) {
-            *cur = rec->next;
-            rec->next = NULL;
-            return;
-        }
-        cur = &(*cur)->next;
-    }
-}
-
-static esp_audio_capture_service_ctx_t *find_ctx(esp_capture_service_t *capture)
+static esp_audio_capture_service_ctx_t *find_ctx_locked(esp_capture_service_t *capture)
 {
     for (esp_audio_capture_service_ctx_t *cur = s_ctx_list; cur != NULL; cur = cur->next) {
         if (cur->capture == capture) {
@@ -208,6 +199,62 @@ static esp_audio_capture_service_ctx_t *find_ctx(esp_capture_service_t *capture)
         }
     }
     return NULL;
+}
+
+static esp_err_t register_ctx(esp_audio_capture_service_ctx_t *rec)
+{
+    esp_err_t ret = ESP_OK;
+    portENTER_CRITICAL(&s_ctx_lock);
+    if (find_ctx_locked(rec->capture) != NULL) {
+        ret = ESP_ERR_INVALID_STATE;
+    } else {
+        rec->next = s_ctx_list;
+        s_ctx_list = rec;
+    }
+    portEXIT_CRITICAL(&s_ctx_lock);
+    return ret;
+}
+
+static void unregister_ctx(esp_audio_capture_service_ctx_t *rec)
+{
+    portENTER_CRITICAL(&s_ctx_lock);
+    esp_audio_capture_service_ctx_t **cur = &s_ctx_list;
+    while (*cur != NULL) {
+        if (*cur == rec) {
+            *cur = rec->next;
+            rec->next = NULL;
+            break;
+        }
+        cur = &(*cur)->next;
+    }
+    portEXIT_CRITICAL(&s_ctx_lock);
+}
+
+/* Find the context of @capture and unlink it in one step, so only one caller can own its destruction */
+static esp_audio_capture_service_ctx_t *take_ctx(esp_capture_service_t *capture)
+{
+    esp_audio_capture_service_ctx_t *rec = NULL;
+    portENTER_CRITICAL(&s_ctx_lock);
+    esp_audio_capture_service_ctx_t **cur = &s_ctx_list;
+    while (*cur != NULL) {
+        if ((*cur)->capture == capture) {
+            rec = *cur;
+            *cur = rec->next;
+            rec->next = NULL;
+            break;
+        }
+        cur = &(*cur)->next;
+    }
+    portEXIT_CRITICAL(&s_ctx_lock);
+    return rec;
+}
+
+static esp_audio_capture_service_ctx_t *find_ctx(esp_capture_service_t *capture)
+{
+    portENTER_CRITICAL(&s_ctx_lock);
+    esp_audio_capture_service_ctx_t *rec = find_ctx_locked(capture);
+    portEXIT_CRITICAL(&s_ctx_lock);
+    return rec;
 }
 
 static esp_err_t create_ctx(esp_capture_service_t *capture,
@@ -229,7 +276,9 @@ static esp_err_t create_ctx(esp_capture_service_t *capture,
     esp_err_t ret = create_sources(rec);
     if (ret != ESP_OK) {
         free(rec->codec_src);
-        free(rec->ai_aud_src);
+#if CONFIG_ESP_AUDIO_CAPTURE_SERVICE_AI_SRC_ENABLED
+        esp_ai_audio_destroy_src(rec->ai_aud_src);
+#endif  /* CONFIG_ESP_AUDIO_CAPTURE_SERVICE_AI_SRC_ENABLED */
         free(rec);
         return ret;
     }
@@ -244,8 +293,10 @@ static void destroy_ctx(esp_audio_capture_service_ctx_t *rec)
     }
     unregister_ctx(rec);
     free(rec->codec_src);
-    /* Capture owns open/close; free the src object only. */
-    free(rec->ai_aud_src);
+    /* Capture owns open/close; destroy the src object and its cached settings. */
+#if CONFIG_ESP_AUDIO_CAPTURE_SERVICE_AI_SRC_ENABLED
+    esp_ai_audio_destroy_src(rec->ai_aud_src);
+#endif  /* CONFIG_ESP_AUDIO_CAPTURE_SERVICE_AI_SRC_ENABLED */
     free(rec);
 }
 
@@ -270,7 +321,11 @@ esp_err_t esp_audio_capture_service_attach(esp_capture_service_t *capture,
     if (ret != ESP_OK) {
         CAPTURE_SERVICE_RET_FOR(ret, "Create context failed");
     }
-    register_ctx(rec);
+    ret = register_ctx(rec);
+    if (ret != ESP_OK) {
+        destroy_ctx(rec);
+        CAPTURE_SERVICE_RET_FOR(ret, "Already attached");
+    }
     if (out_src != NULL) {
         *out_src = esp_audio_capture_service_select_src(capture);
     }
@@ -282,7 +337,7 @@ esp_err_t esp_audio_capture_service_detach(esp_capture_service_t *capture)
     if (capture == NULL) {
         CAPTURE_SERVICE_RET_FOR(ESP_ERR_INVALID_ARG, "Invalid capture");
     }
-    esp_audio_capture_service_ctx_t *rec = find_ctx(capture);
+    esp_audio_capture_service_ctx_t *rec = take_ctx(capture);
     if (rec == NULL) {
         CAPTURE_SERVICE_RET_FOR(ESP_ERR_NOT_FOUND, "Context not found");
     }

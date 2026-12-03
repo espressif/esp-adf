@@ -6,6 +6,7 @@
  */
 
 #include <inttypes.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "freertos/FreeRTOS.h"
@@ -434,11 +435,16 @@ esp_err_t audio_record_run_case(const char *name, uint32_t duration_ms, bool ver
 
     print_stats(test, stats);
 
-    const char *recorded_urls[ARRAY_SIZE(test->storage)] = {0};
+    char *recorded_urls[ARRAY_SIZE(test->storage)] = {0};
     if (ret == ESP_OK) {
         for (uint16_t i = 0; i < test->stream_num; i++) {
             if (test->storage[i]) {
-                ret = esp_capture_service_get_last_storage_url(capture, i, &recorded_urls[i]);
+                recorded_urls[i] = calloc(1, 512);
+                if (recorded_urls[i] == NULL) {
+                    ret = ESP_ERR_NO_MEM;
+                    break;
+                }
+                ret = esp_capture_service_copy_last_storage_url(capture, i, recorded_urls[i], 512);
                 if (ret != ESP_OK) {
                     ESP_LOGE(TAG, "No recorded URL for stream %u: %s", i, esp_err_to_name(ret));
                     break;
@@ -465,6 +471,9 @@ esp_err_t audio_record_run_case(const char *name, uint32_t duration_ms, bool ver
 #else
     (void)verify;
 #endif  /* CONFIG_AUDIO_RECORD_ENABLE_VERIFY */
+    for (uint16_t i = 0; i < ARRAY_SIZE(recorded_urls); i++) {
+        free(recorded_urls[i]);
+    }
     esp_capture_service_destroy(capture);
     return ret;
 }

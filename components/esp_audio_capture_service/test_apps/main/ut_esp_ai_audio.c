@@ -28,6 +28,7 @@
 #include "esp_audio_dec.h"
 #include "esp_aac_dec.h"
 #include "esp_audio_types.h"
+#include "esp_gmf_pool.h"
 #include "esp_ai_audio_src.h"
 
 #define TEST_AUDIO_RATE                16000
@@ -406,7 +407,7 @@ static void destroy_ai_src(esp_capture_audio_src_if_t *src)
 {
     if (src != NULL) {
         src->close(src);
-        free(src);
+        esp_ai_audio_destroy_src(src);
     }
 }
 
@@ -465,8 +466,8 @@ static void verify_fixed_caps(esp_capture_audio_src_if_t *src, uint8_t expect_ch
     esp_capture_audio_info_t out = {0};
     TEST_ASSERT_EQUAL(ESP_CAPTURE_ERR_OK, src->set_fixed_caps(src, &fixed));
     TEST_ASSERT_EQUAL(ESP_CAPTURE_ERR_OK, src->negotiate_caps(src, NULL, &out));
-    /* Fixed caps constrain the ADC/input rate; AI pipeline always outputs 16 kHz PCM. */
-    TEST_ASSERT_EQUAL(TEST_AUDIO_RATE, out.sample_rate);
+    /* No AI features: fixed caps pin the ADC rate and that rate is passed through. */
+    TEST_ASSERT_EQUAL(fixed.sample_rate, out.sample_rate);
     TEST_ASSERT_EQUAL(TEST_AUDIO_BITS, out.bits_per_sample);
     TEST_ASSERT_EQUAL(expect_channels, out.channel);
 }
@@ -907,6 +908,43 @@ TEST_CASE("ai_audio_src compact AFE runs AEC and VAD together", "[ai_audio][aec]
     TEST_ASSERT_LESS_THAN_FLOAT(in_ratio * 0.7f, out_ratio);
     TEST_ASSERT_GREATER_THAN(0, recorder.start_count);
     TEST_ASSERT_GREATER_THAN(0, recorder.stop_count);
+}
+
+static uint32_t pool_element_count(esp_gmf_pool_handle_t pool)
+{
+    uint32_t count = 0;
+    const void *it = NULL;
+    esp_gmf_element_handle_t el = NULL;
+    while (esp_gmf_pool_iterate_element(pool, &it, &el) == ESP_GMF_ERR_OK) {
+        count++;
+    }
+    return count;
+}
+
+TEST_CASE("ai_audio_src does not register into a caller pool", "[ai_audio][aec][vad]")
+{
+    esp_gmf_pool_handle_t pool = NULL;
+    TEST_ASSERT_EQUAL(ESP_GMF_ERR_OK, esp_gmf_pool_init(&pool));
+    esp_ai_audio_src_cfg_t cfg = make_default_cfg();
+    cfg.mic_layout = "MR";
+    cfg.pool = pool;
+    esp_capture_audio_src_if_t *src = esp_ai_audio_new_src(&cfg);
+    TEST_ASSERT_NOT_NULL(src);
+    TEST_ASSERT_EQUAL(ESP_CAPTURE_ERR_OK,
+                      esp_ai_audio_set_feature(src, ESP_AI_AUDIO_FEATURE_AEC | ESP_AI_AUDIO_FEATURE_VAD, NULL));
+
+    /* A caller pool is never filled. Start fails while the required elements are absent,
+       and repeating open/start/close does not add elements. */
+    for (int round = 0; round < 3; round++) {
+        TEST_ASSERT_EQUAL(ESP_CAPTURE_ERR_OK, src->open(src));
+        TEST_ASSERT_EQUAL(ESP_CAPTURE_ERR_INTERNAL, src->start(src));
+        TEST_ASSERT_EQUAL(ESP_CAPTURE_ERR_OK, src->stop(src));
+        TEST_ASSERT_EQUAL(ESP_CAPTURE_ERR_OK, src->close(src));
+        TEST_ASSERT_EQUAL_UINT32(0, pool_element_count(pool));
+    }
+
+    destroy_ai_src(src);
+    esp_gmf_pool_deinit(pool);
 }
 
 TEST_CASE("ai_audio_src compact AFE runs DOA and VAD together", "[ai_audio][doa][vad]")

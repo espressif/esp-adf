@@ -7,7 +7,9 @@
       "properties": {
         "fixed_src_sample_rate": {
           "type": "integer",
-          "description": "Optional source sample-rate pin in Hz; 0 leaves unset"
+          "minimum": 0,
+          "maximum": 192000,
+          "description": "Optional source sample-rate pin in Hz (8000-192000); 0 leaves unset"
         },
         "streams": {
           "type": "array",
@@ -21,26 +23,36 @@
               },
               "codec": {
                 "type": "string",
+                "minLength": 1,
+                "maxLength": 4,
                 "description": "Audio codec FourCC string such as 'AAC ', 'PCM ', 'ALAW', 'OPUS'"
               },
               "sample_rate": {
                 "type": "integer",
-                "description": "Stream sample rate in Hz"
+                "minimum": 8000,
+                "maximum": 192000,
+                "description": "Stream sample rate in Hz; defaults to 16000"
               },
               "bits_per_sample": {
                 "type": "integer",
-                "description": "Bits per sample"
+                "enum": [8, 16, 24, 32],
+                "description": "Bits per sample; defaults to 16"
               },
               "channel": {
                 "type": "integer",
-                "description": "Channel count"
+                "minimum": 1,
+                "maximum": 8,
+                "description": "Channel count; defaults to 1"
               },
               "bitrate": {
                 "type": "integer",
+                "minimum": 0,
                 "description": "Encoded bitrate in bit/s; 0 if unused"
               },
               "muxer_type": {
                 "type": "string",
+                "minLength": 1,
+                "maxLength": 4,
                 "description": "Optional muxer FourCC such as 'MP4 ', 'WAV '; omit for none"
               },
               "auto_record": {
