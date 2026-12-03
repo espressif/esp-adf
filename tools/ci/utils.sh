@@ -177,7 +177,7 @@ function setup_tools_and_idf_python_venv() {
   elif [[ ( "${CI_JOB_STAGE}" == "target_test" || "${CI_JOB_STAGE}" == "build" ) && ( -z "${_idf_major}" || "${_idf_major}" -lt 6 ) ]]; then
     run_cmd bash install.sh --enable-ci --enable-pytest
   else
-    run_cmd bash install.sh --enable-ci
+    run_cmd bash install.sh
   fi
 
   source ./export.sh

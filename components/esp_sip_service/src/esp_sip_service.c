@@ -21,6 +21,8 @@
 
 static const char *TAG = "SIP_SVC";
 
+#define SIP_HANDLE_RELEASE_POLL_MS  (10)
+
 typedef union {
     esp_sip_service_call_payload_t     call;
     esp_sip_service_hangup_payload_t   hangup;
@@ -55,6 +57,13 @@ static void sip_fill_rtc_thread_cfg(const esp_sip_service_t *service, const char
         .thread_name = thread_name,
     };
     (void)esp_service_scheduler_get_thread_cfg(&request, &default_cfg, &cfg);
+    /* The stack takes a 16-bit stack size: a larger value would wrap to a tiny
+     * stack (or to 0, the protocol default), so clamp it instead. */
+    if (cfg.stack_size > UINT16_MAX) {
+        ESP_LOGW(TAG, "Thread %s stack %u exceeds %u, clamped", thread_name, (unsigned)cfg.stack_size,
+                 (unsigned)UINT16_MAX);
+        cfg.stack_size = UINT16_MAX;
+    }
     out->stack_size = (uint16_t)cfg.stack_size;
     out->priority = cfg.priority;
     out->core_id = (cfg.core_id < 0) ? def_core : cfg.core_id;
@@ -186,7 +195,8 @@ static int snapshot_event(esp_sip_service_t *service, esp_rtc_event_t event, sip
             }
             service->call_state = SIP_CALL_IDLE;
             service->srtp_active = false;
-            service->msg_pending = false;
+            /* msg_pending is left alone: MESSAGE is out of dialog, and the
+             * stack forbids a new send until MESSAGE_SENT for the last one. */
             return (int)sizeof(out->hangup);
         }
         case ESP_RTC_EVENT_ERROR: {
@@ -200,7 +210,6 @@ static int snapshot_event(esp_sip_service_t *service, esp_rtc_event_t event, sip
             }
             service->call_state = SIP_CALL_IDLE;
             service->srtp_active = false;
-            service->msg_pending = false;
             return (int)sizeof(out->error);
         }
         case ESP_RTC_EVENT_MESSAGE: {
@@ -252,7 +261,9 @@ static int sip_service_event_handler(esp_rtc_event_t event, void *ctx)
     sip_service_unlock(service);
 
 #ifdef CONFIG_ESP_SIP_SERVICE_DOWNLINK_SUPPORT
-    /* Track work happens outside the lock: the track manager may block.
+    /* Track work happens outside the service lock: the track manager may
+     * block. The downlink takes its own lock, which also serializes this
+     * against the RTP receive threads that create tracks lazily.
      * prepare_call is once per call, here, not inside each session_begin. */
     if (event == ESP_RTC_EVENT_CALL_ANSWERED) {
         /* 200 OK without a preceding SESSION_BEGIN still needs a drained,
@@ -341,6 +352,29 @@ static esp_err_t sip_resolve_codecs(esp_sip_service_t *service)
     return ESP_OK;
 }
 
+/* Called after the handle was unpublished, so no new borrower can appear. */
+static void sip_service_wait_handle_released(esp_sip_service_t *service)
+{
+    if (service == NULL || service->lock == NULL) {
+        return;
+    }
+    bool warned = false;
+    for (;;) {
+        if (sip_service_lock(service) == ESP_OK) {
+            uint32_t refs = service->handle_refs;
+            sip_service_unlock(service);
+            if (refs == 0) {
+                return;
+            }
+            if (!warned) {
+                ESP_LOGW(TAG, "Stop waits for %u in-flight call(s)", (unsigned)refs);
+                warned = true;
+            }
+        }
+        media_lib_thread_sleep(SIP_HANDLE_RELEASE_POLL_MS);
+    }
+}
+
 static esp_err_t sip_on_start(esp_service_t *base)
 {
     esp_sip_service_t *service = (esp_sip_service_t *)base;
@@ -349,8 +383,7 @@ static esp_err_t sip_on_start(esp_service_t *base)
     ESP_RETURN_ON_ERROR(sip_resolve_codecs(service), TAG, "resolve codecs");
 
 #ifdef CONFIG_ESP_SIP_SERVICE_DOWNLINK_SUPPORT
-    ESP_RETURN_ON_ERROR(sip_downlink_ensure_mngr(service), TAG, "downlink manager failed");
-    sip_downlink_reset(service);
+    ESP_RETURN_ON_ERROR(sip_downlink_start(service), TAG, "downlink start failed");
 #endif  /* CONFIG_ESP_SIP_SERVICE_DOWNLINK_SUPPORT */
 
     service->call_state = SIP_CALL_IDLE;
@@ -410,15 +443,17 @@ static esp_err_t sip_on_stop(esp_service_t *base)
         (void)esp_rtc_bye(handle);
     }
 
-#ifdef CONFIG_ESP_SIP_SERVICE_UPLINK_SUPPORT
-    sip_uplink_abort(service);
-#endif  /* CONFIG_ESP_SIP_SERVICE_UPLINK_SUPPORT */
+    /* The uplink provider is deliberately not aborted: the send callbacks only
+     * read with timeout 0, so there is no blocked reader to wake, and an abort
+     * would stay latched in the upstream source (e.g. capture) and leave the
+     * next start of this service muted until that source is restarted. */
 #ifdef CONFIG_ESP_SIP_SERVICE_DOWNLINK_SUPPORT
     sip_downlink_abort(service);
 #endif  /* CONFIG_ESP_SIP_SERVICE_DOWNLINK_SUPPORT */
 
     /* Drop the published handle before deinit so call/answer/bye see NULL
-     * instead of a pointer the stack is about to free. */
+     * instead of a pointer the stack is about to free, then let the calls
+     * that borrowed it before that point return from the stack. */
     if (sip_service_lock(service) == ESP_OK) {
         if (service->handle == handle) {
             service->handle = NULL;
@@ -430,6 +465,7 @@ static esp_err_t sip_on_stop(esp_service_t *base)
     } else {
         service->handle = NULL;
     }
+    sip_service_wait_handle_released(service);
     (void)esp_rtc_service_deinit(handle);
     return ESP_OK;
 }
@@ -727,16 +763,38 @@ esp_err_t sip_service_check_running(esp_sip_service_t *service)
     return ESP_OK;
 }
 
-esp_err_t sip_service_get_handle(esp_sip_service_t *service, esp_rtc_handle_t *out_handle)
+/**
+ * @brief  Borrow the protocol handle for a call made outside the lock
+ *
+ *         Every successful acquire must be paired with
+ *         sip_service_release_handle() once the stack call returns. Stop waits
+ *         for all borrowers before it frees the stack, so the handle stays
+ *         valid in between without holding the lock across the stack call
+ *         (which could deadlock if the stack dispatched an event inline).
+ */
+esp_err_t sip_service_acquire_handle(esp_sip_service_t *service, esp_rtc_handle_t *out_handle)
 {
     ESP_RETURN_ON_FALSE(service != NULL && out_handle != NULL, ESP_ERR_INVALID_ARG, TAG, "invalid arg");
     ESP_RETURN_ON_ERROR(sip_service_check_running(service), TAG, "service not running");
     ESP_RETURN_ON_ERROR(sip_service_lock(service), TAG, "lock failed");
     esp_rtc_handle_t handle = service->handle;
+    if (handle != NULL) {
+        service->handle_refs++;
+    }
     sip_service_unlock(service);
     ESP_RETURN_ON_FALSE(handle != NULL, ESP_ERR_INVALID_STATE, TAG, "service not running");
     *out_handle = handle;
     return ESP_OK;
+}
+
+void sip_service_release_handle(esp_sip_service_t *service)
+{
+    if (service != NULL && sip_service_lock(service) == ESP_OK) {
+        if (service->handle_refs > 0) {
+            service->handle_refs--;
+        }
+        sip_service_unlock(service);
+    }
 }
 
 esp_err_t sip_service_publish_event(esp_sip_service_t *service, uint16_t event,
@@ -782,7 +840,8 @@ esp_err_t esp_sip_service_create(const esp_sip_service_cfg_t *cfg, esp_sip_servi
     media_cfg.service_ops = &s_sip_service_ops;
     media_cfg.media_ops = &s_sip_media_ops;
 #ifdef CONFIG_ESP_SIP_SERVICE_DOWNLINK_SUPPORT
-    /* A link may query the downlink provider before start. */
+    /* A link may query the downlink provider before start. The global cache
+     * size is applied again at start, so set_cache_size after link works. */
     esp_err_t downlink_ret = sip_downlink_ensure_mngr(service);
     if (downlink_ret != ESP_OK) {
         sip_downlink_destroy(service);
@@ -886,6 +945,8 @@ esp_err_t esp_sip_service_set_frame_size(esp_sip_service_t *service, uint32_t au
                                          uint32_t video_max_bytes)
 {
     ESP_RETURN_ON_FALSE(service != NULL, ESP_ERR_INVALID_ARG, TAG, "invalid arg");
+    ESP_RETURN_ON_FALSE(audio_max_bytes <= SIP_MAX_FRAME_SIZE && video_max_bytes <= SIP_MAX_FRAME_SIZE,
+                        ESP_ERR_INVALID_ARG, TAG, "frame size above %u", (unsigned)SIP_MAX_FRAME_SIZE);
     ESP_RETURN_ON_ERROR(sip_service_ensure_stopped(service), TAG, "service not stopped");
 
     service->opt.audio_max_frame_size = audio_max_bytes;
@@ -896,6 +957,8 @@ esp_err_t esp_sip_service_set_frame_size(esp_sip_service_t *service, uint32_t au
 esp_err_t esp_sip_service_set_cache_size(esp_sip_service_t *service, uint32_t audio_bytes, uint32_t video_bytes)
 {
     ESP_RETURN_ON_FALSE(service != NULL, ESP_ERR_INVALID_ARG, TAG, "invalid arg");
+    ESP_RETURN_ON_FALSE(audio_bytes <= SIP_MAX_CACHE_SIZE && video_bytes <= SIP_MAX_CACHE_SIZE,
+                        ESP_ERR_INVALID_ARG, TAG, "cache size above %u", (unsigned)SIP_MAX_CACHE_SIZE);
     ESP_RETURN_ON_ERROR(sip_service_ensure_stopped(service), TAG, "service not stopped");
 
     service->downlink.audio_cache_size = audio_bytes != 0 ? audio_bytes : SIP_DEFAULT_AUDIO_CACHE_SIZE;

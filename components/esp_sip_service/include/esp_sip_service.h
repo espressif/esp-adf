@@ -24,10 +24,11 @@ extern "C" {
 /**
  * @brief  Media stream IDs served by one SIP service instance
  *
- *         SIP is full duplex, so a single instance reports
- *         ESP_MEDIA_ROLE_SRC_SINK and serves two streams: the uplink consumes
- *         a linked provider (capture -> peer) and the downlink exports a
- *         provider (peer -> player).
+ *         SIP is full duplex, so a single instance serves two streams: the
+ *         uplink consumes a linked provider (capture -> peer) and the downlink
+ *         exports a provider (peer -> player). The reported role is the union
+ *         of the directions built in by Kconfig: ESP_MEDIA_ROLE_SRC_SINK with
+ *         both, ESP_MEDIA_ROLE_SINK or ESP_MEDIA_ROLE_SRC with only one.
  */
 #define ESP_SIP_SERVICE_STREAM_UPLINK    ((esp_media_stream_id_t)0)
 #define ESP_SIP_SERVICE_STREAM_DOWNLINK  ((esp_media_stream_id_t)1)
@@ -130,7 +131,8 @@ typedef struct {
  *         start -> call / answer / bye / send_message -> stop -> unlink
  *         -> esp_media_service_deinit() -> free() only after ESP_OK.
  *
- *         The service always reports ESP_MEDIA_ROLE_SRC_SINK. A linked
+ *         The service reports the role of the directions enabled in Kconfig
+ *         (ESP_MEDIA_ROLE_SRC_SINK when both are built in). A linked
  *         uplink track supplies the negotiated codec; a receive-only device
  *         names it in setup.audio_codec / video_codec instead. Neither is
  *         required: start then only does signaling.

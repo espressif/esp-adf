@@ -179,7 +179,10 @@ esp_err_t simple_sip_p2p_call(uint32_t run_ms)
                  SIP_PEER_IP, SIP_PEER_PORT);
     }
 
-    esp_sip_service_bye(call.sip);
+    esp_err_t bye_ret = esp_sip_service_bye(call.sip);
+    if (bye_ret != ESP_OK) {
+        ESP_LOGE(TAG, "Hang up failed: %s", esp_err_to_name(bye_ret));
+    }
     vTaskDelay(pdMS_TO_TICKS(500));
 
     /* The INVITE leaving the device is what this demo can prove on its own. */

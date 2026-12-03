@@ -23,6 +23,7 @@ idf_component_register(
     INCLUDE_DIRS "include"
     PRIV_INCLUDE_DIRS "private_inc"
     EMBED_TXTFILES ${embed_txtfiles}
+    PRIV_REQUIRES esp_timer
 )
 
 idf_component_optional_requires(PRIVATE json)

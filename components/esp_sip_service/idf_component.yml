@@ -1,8 +1,12 @@
-version: "0.5.0"
+version: "1.0.0-beta1"
 description: ESP SIP service for VoIP registration, calls and full-duplex audio/video
 url: https://github.com/espressif/esp-adf/tree/master/components/esp_sip_service
 documentation: "https://github.com/espressif/esp-adf/blob/master/components/esp_sip_service/README.md"
 issues: "https://github.com/espressif/esp-adf/issues"
+
+files:
+  exclude:
+    - "test_apps/**/*"
 
 tags:
   - "SIP"
@@ -35,7 +39,7 @@ dependencies:
     version: "~1.1"
   espressif/cjson:
     require: private
-    version: "*"
+    version: "^1.7.19"
 
 examples:
   - path: "./examples/sip_service"

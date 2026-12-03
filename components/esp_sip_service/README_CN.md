@@ -5,7 +5,7 @@
 
 SIP service 是 `esp_rtc` 的高层封装：把它与采集、dummy 或播放服务建链即可，无需直接处理 SIP 信令与 RTP 帧的搬运。
 
-SIP 通话是全双工的，因此与 RTSP、RTMP 服务不同，本服务没有 role 参数。单个实例上报 `ESP_MEDIA_ROLE_SRC_SINK`，并服务两条媒体流：
+SIP 通话是全双工的，因此与 RTSP、RTMP 服务不同，本服务没有 role 参数。两个方向都使能时（默认配置，见下文 Kconfig），单个实例上报 `ESP_MEDIA_ROLE_SRC_SINK`，并服务两条媒体流：
 
 - **上行**（`ESP_SIP_SERVICE_STREAM_UPLINK`，stream 0）—— sink，消费已建链的 provider 并发送给对端
 - **下行**（`ESP_SIP_SERVICE_STREAM_DOWNLINK`，stream 1）—— source，提供对端发来的媒体
@@ -207,7 +207,7 @@ start 时的编码决策：SIP 对每种媒体类型只协商一份编码，只�
 
 当 `CONFIG_ESP_SIP_SERVICE_MCP_ENABLE=y`（依赖 `CONFIG_ESP_MCP_ENABLE`）时：
 
-- 配置与控制类工具与 C 接口一一对应：`setup`、九个 `set_*` 调优接口、`set_uri`、`set_account`、`set_local_addr`、`start`、`stop`、`call`、`answer`、`bye`、`send_dtmf`、`send_message`，以及 SRTP 与对端信息查询
+- 配置与控制类工具与 C 接口一一对应：`setup`、九个 `set_*` 调优接口、`set_uri`、`set_account`、`set_local_addr`、`start`、`stop`、`call`、`answer`、`bye`、`send_dtmf`、`send_message`
 - 通过 `esp_sip_service_mcp_schema_get()` 与 `esp_sip_service_tool_invoke()` 注册
 - 媒体的 link/unlink 仍在 `esp_media_service` MCP 中；媒体帧不会经由 MCP 传输
 

@@ -144,10 +144,32 @@ TEST_CASE("sip mcp validates configuration arguments", "[esp_sip_service][mcp]")
                                                   "\"server\":\"127.0.0.1\"}",
                                                   result, sizeof(result)));
 
+    esp_service_tool_t frame_sz = {.name = "esp_sip_service_set_frame_size"};
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG,
+                      esp_sip_service_tool_invoke(ESP_SERVICE_BASE(sip), &frame_sz,
+                                                  "{\"audio_max_bytes\":1048577}", result, sizeof(result)));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG,
+                      esp_sip_service_tool_invoke(ESP_SERVICE_BASE(sip), &frame_sz,
+                                                  "{\"video_max_bytes\":1048577}", result, sizeof(result)));
+
+    esp_service_tool_t cache_sz = {.name = "esp_sip_service_set_cache_size"};
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG,
+                      esp_sip_service_tool_invoke(ESP_SERVICE_BASE(sip), &cache_sz,
+                                                  "{\"audio_bytes\":4194305}", result, sizeof(result)));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG,
+                      esp_sip_service_tool_invoke(ESP_SERVICE_BASE(sip), &cache_sz,
+                                                  "{\"video_bytes\":4194305}", result, sizeof(result)));
+
     esp_service_tool_t dtmf = {.name = "esp_sip_service_send_dtmf"};
     TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG,
                       esp_sip_service_tool_invoke(ESP_SERVICE_BASE(sip), &dtmf,
                                                   "{\"dtmf_event\":16}", result, sizeof(result)));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG,
+                      esp_sip_service_tool_invoke(ESP_SERVICE_BASE(sip), &dtmf,
+                                                  "{\"dtmf_event\":1,\"volume\":64}", result, sizeof(result)));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG,
+                      esp_sip_service_tool_invoke(ESP_SERVICE_BASE(sip), &dtmf,
+                                                  "{\"dtmf_event\":1,\"duration_ms\":8001}", result, sizeof(result)));
 
     TEST_ESP_OK(esp_media_service_deinit(ESP_SERVICE_BASE(sip)));
     free(sip);

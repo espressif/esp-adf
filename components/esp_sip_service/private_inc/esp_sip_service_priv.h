@@ -32,6 +32,10 @@ extern "C" {
 #define SIP_DEFAULT_VIDEO_CACHE_SIZE  (100 * 1024)
 #define SIP_DEFAULT_AUDIO_SIZE        (4 * 1024)
 #define SIP_DEFAULT_VIDEO_SIZE        (64 * 1024)
+/* Upper bounds of the set_frame_size / set_cache_size inputs. They keep the
+ * int handed to the stack positive and audio + video cache free of overflow. */
+#define SIP_MAX_FRAME_SIZE            (1024 * 1024)
+#define SIP_MAX_CACHE_SIZE            (4 * 1024 * 1024)
 #define SIP_DEFAULT_ALIGNMENT         (64)
 #define SIP_DEFAULT_VID_FPS           (15)
 #define SIP_DEFAULT_VID_WIDTH         (320)
@@ -105,8 +109,14 @@ typedef struct {
  *         Received payloads are written into a track manager. The protocol
  *         receive callbacks carry no timestamp, so PTS is estimated from the
  *         audio frame duration / video fps, falling back to the wall clock.
+ *
+ *         The event thread and both RTP receive threads build, reset and write
+ *         the tracks, so every field below and every track manager call is
+ *         made with `lock` held. Lock order: `lock` first, then the service
+ *         lock; never the other way round.
  */
 typedef struct {
+    media_lib_mutex_handle_t  lock;                     /*!< Serializes the downlink state and track manager */
     esp_media_track_mngr_t *mngr;                     /*!< Track manager that caches received frames */
     esp_media_provider_t    provider;                 /*!< Provider exposed to the linked media sink */
     bool                    need_global_cache;        /*!< Interleaved A/V cache requested by the sink */
@@ -142,12 +152,14 @@ struct esp_sip_service {
     sip_call_state_t          call_state;   /*!< Call progress, updated from protocol events */
     bool                      msg_pending;  /*!< true while a SIP MESSAGE awaits MESSAGE_SENT */
     bool                      srtp_active;  /*!< SRTP state sampled when a call is answered */
-    media_lib_mutex_handle_t  lock;         /*!< Guards handle, call_state, msg_pending and srtp_active */
+    uint32_t                  handle_refs;  /*!< API calls still using `handle` outside the lock; stop waits for 0 */
+    media_lib_mutex_handle_t  lock;         /*!< Guards handle, handle_refs, call_state, msg_pending and srtp_active */
 
     sip_uplink_state_t    uplink;    /*!< Uplink sink state */
     sip_downlink_state_t  downlink;  /*!< Downlink source state */
 };
 
+/* Values are bounded by SIP_MAX_FRAME_SIZE in esp_sip_service_set_frame_size(). */
 static inline int sip_opt_audio_max_frame_size(const sip_options_t *opt)
 {
     return (opt != NULL && opt->audio_max_frame_size != 0) ? (int)opt->audio_max_frame_size : SIP_DEFAULT_AUDIO_SIZE;
@@ -170,7 +182,8 @@ esp_err_t sip_service_lock(esp_sip_service_t *service);
 void sip_service_unlock(esp_sip_service_t *service);
 esp_err_t sip_service_ensure_stopped(esp_sip_service_t *service);
 esp_err_t sip_service_check_running(esp_sip_service_t *service);
-esp_err_t sip_service_get_handle(esp_sip_service_t *service, esp_rtc_handle_t *out_handle);
+esp_err_t sip_service_acquire_handle(esp_sip_service_t *service, esp_rtc_handle_t *out_handle);
+void sip_service_release_handle(esp_sip_service_t *service);
 esp_err_t sip_service_publish_event(esp_sip_service_t *service, uint16_t event,
                                     const void *src, size_t size);
 
@@ -179,7 +192,6 @@ esp_err_t sip_uplink_get_request(esp_sip_service_t *service, esp_media_stream_id
                                  esp_media_service_request_t *request);
 esp_err_t sip_uplink_set_provider(esp_sip_service_t *service, esp_media_stream_id_t stream,
                                   const esp_media_provider_t *provider);
-void sip_uplink_abort(esp_sip_service_t *service);
 int sip_uplink_send_audio(unsigned char *data, int len, void *ctx);
 int sip_uplink_send_video(unsigned char *data, unsigned int *len, void *ctx);
 
@@ -189,7 +201,7 @@ esp_err_t sip_downlink_get_provider(esp_sip_service_t *service, esp_media_stream
 esp_err_t sip_downlink_set_request(esp_sip_service_t *service, esp_media_stream_id_t stream,
                                    const esp_media_service_request_t *request);
 esp_err_t sip_downlink_session_begin(esp_sip_service_t *service, esp_media_track_type_t type);
-void sip_downlink_reset(esp_sip_service_t *service);
+esp_err_t sip_downlink_start(esp_sip_service_t *service);
 void sip_downlink_end_call(esp_sip_service_t *service);
 void sip_downlink_prepare_call(esp_sip_service_t *service);
 void sip_downlink_abort(esp_sip_service_t *service);
