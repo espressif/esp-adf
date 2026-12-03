@@ -2,4 +2,7 @@
 # are selected via Kconfig when you pick a board profile; sdkconfig.defaults and
 # menuconfig must enable the devices your board uses (e.g. CONFIG_ESP_BOARD_DEV_BUTTON_SUPPORT).
 dependencies:
-  espressif/esp_board_manager: "*"
+  espressif/esp_button_service:
+    version: "~0.5"
+    override_path: "../../../"
+  espressif/esp_board_manager: ">=0.6.1"

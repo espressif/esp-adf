@@ -4,11 +4,6 @@ CONFIG_IDF_TARGET="esp32s3"
 # This example only needs esp_service core + event hub (no MCP / HTTP transports).
 CONFIG_ESP_MCP_ENABLE=n
 
-# Default pin / channel assignments (can be overridden via menuconfig)
-CONFIG_BTN_EXAMPLE_GPIO0_PIN=0
-CONFIG_BTN_EXAMPLE_GPIO1_PIN=2
-CONFIG_BTN_EXAMPLE_ADC_CHANNEL=4
-
 # Increase main task stack — board manager init uses the app-main stack
 CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
 

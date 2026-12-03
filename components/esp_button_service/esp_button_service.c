@@ -6,25 +6,23 @@
  */
 
 #include <stdlib.h>
+#include "adf_mem.h"
+#include <stdbool.h>
 #include <stdint.h>
+#include <inttypes.h>
 #include <string.h>
 #include <stdatomic.h>
 #include "sys/queue.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "esp_log.h"
 #include "esp_err.h"
+#include "adf_vec.h"
+#include "esp_button_service.h"
 #include "esp_board_device.h"
 #include "esp_board_manager_defs.h"
 #include "dev_button.h"
 #include "iot_button.h"
-#include "adf_mem.h"
-#include "adf_vec.h"
-#include "esp_button_service.h"
-
-/* Linked list head from board-generated code (esp_board_manager). */
-extern const esp_board_device_desc_t g_esp_board_devices[];
-
-/* Cursor sentinel: iteration finished (must not restart from head when the last match is the list tail). */
-#define BMGR_DEVICE_ITER_DONE  ((void *)(uintptr_t)1)
 
 static const char *TAG = "BUTTON_SERVICE";
 
@@ -34,35 +32,21 @@ struct esp_button_service {
 
 struct btn_ctx_node;
 
-/**
- * All internal state.  Allocated in esp_button_service_create and stored in
- * base.user_data so it is accessible from every ops callback without exposing
- * any fields in the public header.
- *
- * Must be declared before btn_ctx_t because each ctx node holds a btn_priv_t *.
- */
+/* Declared before btn_ctx_t: each context holds a btn_priv_t *. */
 typedef struct btn_priv {
     esp_service_t *service;     /* back-pointer for esp_service_publish_event */
-    _Atomic bool   forwarding;  /* true when events should be forwarded */
+    _Atomic bool   running;     /* set by start/resume, cleared by stop/pause */
+    _Atomic bool   lowpower;    /* set by lowpower_enter, cleared by lowpower_exit */
+    _Atomic int    cb_ref;      /* 0: callback may enter. Non-zero: a hook holds it */
     uint32_t       event_mask;
-
-    /**
-     * Device names that were successfully initialized.
-     * Used in on_deinit to call esp_board_device_deinit in reverse order.
-     */
-    adf_vec_t  init_devs;
+    adf_vec_t      init_devs;   /* device names to deinit, in reverse order */
 
     STAILQ_HEAD(ctx_list, btn_ctx_node)  ctx_list;
 } btn_priv_t;
 
-/**
- * Per-button-handle context passed as user_data to iot_button_register_cb.
- * One instance per physical button handle.  Multiple handles can share the
- * same device (e.g. an ADC button group with N voltage levels).
- */
 typedef struct btn_ctx_node {
     const char                 *label;   /* static board-manager device name — not owned */
-    button_handle_t             handle;  /* iot_button handle for unregister */
+    button_handle_t             handle;  /* iot_button handle, for unregister on destroy */
     btn_priv_t                 *priv;    /* back-pointer to private state */
     STAILQ_ENTRY(btn_ctx_node)  entries;
 } btn_ctx_t;
@@ -140,23 +124,46 @@ static uint16_t iot_event_to_btn_evt(button_event_t evt)
     }
 }
 
+/* Take cb_ref and wait until this caller is the only holder, so no btn_iot_cb
+ * is inside. Stop, pause, and low-power use this and leave the callback
+ * registered. Do not call this from btn_iot_cb; the wait cannot finish while
+ * that callback still holds the count. */
+static void btn_cb_quiesce(btn_priv_t *priv)
+{
+    atomic_fetch_add(&priv->cb_ref, 1);
+    while (atomic_load(&priv->cb_ref) != 1) {
+        vTaskDelay(1);
+    }
+}
+
 static void btn_iot_cb(void *button_handle, void *user_data)
 {
     btn_ctx_t *ctx = (btn_ctx_t *)user_data;
     btn_priv_t *priv = ctx->priv;
 
-    if (!atomic_load_explicit(&priv->forwarding, memory_order_relaxed)) {
+    /* A non-zero count means stop, pause, low-power enter, or deinit already
+     * holds cb_ref. Return without publishing. Otherwise hold the count until
+     * leave so that hook can wait for this call to finish. */
+    if (atomic_fetch_add(&priv->cb_ref, 1) != 0) {
+        atomic_fetch_sub(&priv->cb_ref, 1);
+        return;
+    }
+    if (!atomic_load_explicit(&priv->running, memory_order_relaxed)
+        || atomic_load_explicit(&priv->lowpower, memory_order_relaxed)) {
+        atomic_fetch_sub(&priv->cb_ref, 1);
         return;
     }
     button_event_t iot_evt = iot_button_get_event((button_handle_t)button_handle);
     uint16_t event_id = iot_event_to_btn_evt(iot_evt);
     if (event_id == 0) {
+        atomic_fetch_sub(&priv->cb_ref, 1);
         return;
     }
     esp_button_service_payload_t *pl = adf_malloc(sizeof(*pl));
     if (pl == NULL) {
         ESP_LOGW(TAG, "Publish '%s'/%u: no memory for payload, event dropped",
                  ctx->label, (unsigned)event_id);
+        atomic_fetch_sub(&priv->cb_ref, 1);
         return;
     }
     pl->label = ctx->label;
@@ -168,6 +175,7 @@ static void btn_iot_cb(void *button_handle, void *user_data)
         ESP_LOGW(TAG, "Publish '%s'/%u: esp_service_publish_event failed, %s",
                  ctx->label, (unsigned)event_id, esp_err_to_name(ret));
     }
+    atomic_fetch_sub(&priv->cb_ref, 1);
 }
 
 static esp_err_t register_button_handle(btn_priv_t *priv,
@@ -183,28 +191,24 @@ static esp_err_t register_button_handle(btn_priv_t *priv,
     ctx->handle = handle;
     ctx->priv = priv;
 
-    int registered_cnt = 0;
+    int registered = 0;
+    esp_err_t ret = ESP_FAIL;
     for (int i = 0; i < (int)(sizeof(s_evt_map) / sizeof(s_evt_map[0])); i++) {
         if (!(priv->event_mask & s_evt_map[i].mask)) {
             continue;
         }
-        esp_err_t ret = iot_button_register_cb(handle, s_evt_map[i].iot_evt,
-                                               NULL, btn_iot_cb, ctx);
+        ret = iot_button_register_cb(handle, s_evt_map[i].iot_evt, NULL, btn_iot_cb, ctx);
         if (ret != ESP_OK) {
-            ESP_LOGE(TAG, "Register callbacks failed: iot_button_register_cb event %d on '%s', %s",
+            ESP_LOGW(TAG, "Skip event %d on '%s': %s",
                      (int)s_evt_map[i].iot_evt, label, esp_err_to_name(ret));
-            for (int j = i - 1; j >= 0 && registered_cnt > 0; j--) {
-                if (priv->event_mask & s_evt_map[j].mask) {
-                    iot_button_unregister_cb(handle, s_evt_map[j].iot_evt, NULL);
-                    registered_cnt--;
-                }
-            }
-            adf_free(ctx);
-            return ret;
+            continue;
         }
-        registered_cnt++;
+        registered++;
     }
-
+    if (registered == 0) {
+        adf_free(ctx);
+        return ret;
+    }
     STAILQ_INSERT_TAIL(&priv->ctx_list, ctx, entries);
     return ESP_OK;
 }
@@ -235,6 +239,7 @@ static esp_err_t init_device(btn_priv_t *priv, const char *dev_name)
         return adf_vec_err_to_esp_err(vec_ret);
     }
 
+    int registered = 0;
     for (int i = 0; i < handles->num_buttons; i++) {
         const char *button_label = dev_name;
         if (cfg
@@ -246,93 +251,97 @@ static esp_err_t init_device(btn_priv_t *priv, const char *dev_name)
         }
         ret = register_button_handle(priv, handles->button_handles[i], button_label);
         if (ret != ESP_OK) {
-            return ret;
+            ESP_LOGW(TAG, "Skip button '%s': %s", button_label, esp_err_to_name(ret));
+            continue;
         }
+        registered++;
     }
-
+    if (registered == 0) {
+        adf_vec_pop(&priv->init_devs);
+        esp_board_device_deinit(dev_name);
+        return ESP_ERR_NOT_FOUND;
+    }
     return ESP_OK;
-}
-
-static esp_err_t button_board_iterate_device_name_by_type(const char *type, void **cursor, const char **out_name)
-{
-    if (!type || !cursor || !out_name) {
-        return ESP_ERR_INVALID_ARG;
-    }
-    if (*cursor == BMGR_DEVICE_ITER_DONE) {
-        return ESP_BOARD_ERR_DEVICE_NOT_FOUND;
-    }
-
-    const esp_board_device_desc_t *desc;
-    if (*cursor == NULL) {
-        desc = g_esp_board_devices;
-    } else {
-        desc = (const esp_board_device_desc_t *)(*cursor);
-    }
-
-    while (desc != NULL) {
-        if (desc->name && desc->type && strcmp(desc->type, type) == 0) {
-            *out_name = desc->name;
-            *cursor = (void *)desc->next;
-            if (*cursor == NULL) {
-                *cursor = BMGR_DEVICE_ITER_DONE;
-            }
-            return ESP_OK;
-        }
-        desc = desc->next;
-    }
-    *cursor = BMGR_DEVICE_ITER_DONE;
-    return ESP_BOARD_ERR_DEVICE_NOT_FOUND;
 }
 
 static esp_err_t button_on_init(esp_service_t *service, const esp_service_config_t *config)
 {
     (void)config;
     btn_priv_t *priv = button_priv_get(service);
+    if (priv == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
     void *cursor = NULL;
     const char *dev_name = NULL;
     int vec_ret = adf_vec_init(&priv->init_devs, sizeof(const char *), 0);
     if (vec_ret != ADF_VEC_OK) {
         return adf_vec_err_to_esp_err(vec_ret);
     }
+    bool saw_device = false;
     while (1) {
-        esp_err_t ret = button_board_iterate_device_name_by_type(ESP_BOARD_DEVICE_TYPE_BUTTON, &cursor, &dev_name);
+        esp_err_t ret = esp_board_device_iterate_name_by_type(ESP_BOARD_DEVICE_TYPE_BUTTON, &cursor, &dev_name);
         if (ret == ESP_BOARD_ERR_DEVICE_NOT_FOUND) {
             break;
         }
         if (ret != ESP_OK) {
             return ret;
         }
+        saw_device = true;
         ret = init_device(priv, dev_name);
-        if (ret != ESP_OK) {
+        if (ret == ESP_ERR_NO_MEM) {
             return ret;
+        }
+        if (ret != ESP_OK) {
+            ESP_LOGW(TAG, "Skip button device '%s': %s", dev_name, esp_err_to_name(ret));
         }
     }
     if (adf_vec_size(&priv->init_devs) == 0) {
-        ESP_LOGE(TAG, "Init failed: no board-manager device of type '%s'", ESP_BOARD_DEVICE_TYPE_BUTTON);
+        if (saw_device) {
+            ESP_LOGE(TAG, "Init failed: every button device failed");
+        } else {
+            ESP_LOGE(TAG, "Init failed: no board-manager device of type '%s'", ESP_BOARD_DEVICE_TYPE_BUTTON);
+        }
         return ESP_ERR_NOT_FOUND;
     }
     return ESP_OK;
 }
 
+/* iot_button_unregister_cb() clears every callback of the event. Called only
+ * from destroy, after cb_ref is held, so a press after this does not enter
+ * btn_iot_cb. Stop leaves the registration in place. */
+static void btn_unregister_ctx(btn_priv_t *priv, btn_ctx_t *ctx)
+{
+    for (int i = 0; i < (int)(sizeof(s_evt_map) / sizeof(s_evt_map[0])); i++) {
+        esp_err_t ret;
+        if (!(priv->event_mask & s_evt_map[i].mask)) {
+            continue;
+        }
+        ret = iot_button_unregister_cb(ctx->handle, s_evt_map[i].iot_evt, NULL);
+        if (ret != ESP_OK && ret != ESP_ERR_INVALID_STATE) {
+            ESP_LOGW(TAG, "Unregister '%s' event %d: %s",
+                     ctx->label, (int)s_evt_map[i].iot_evt, esp_err_to_name(ret));
+        }
+    }
+}
+
 static esp_err_t button_on_deinit(esp_service_t *service)
 {
     btn_priv_t *priv = button_priv_get(service);
+    btn_ctx_t *ctx = NULL;
     if (priv == NULL) {
         return ESP_OK;
     }
-    atomic_store_explicit(&priv->forwarding, false, memory_order_relaxed);
-    /* Explicitly unregister callbacks because board devices may stay alive
-     * (ref-count not reaching zero) after service deinit. */
-    btn_ctx_t *ctx = NULL;
-    STAILQ_FOREACH (ctx, &priv->ctx_list, entries) {
-        for (int i = 0; i < (int)(sizeof(s_evt_map) / sizeof(s_evt_map[0])); i++) {
-            if (priv->event_mask & s_evt_map[i].mask) {
-                iot_button_unregister_cb(ctx->handle, s_evt_map[i].iot_evt, NULL);
-            }
-        }
+    atomic_store_explicit(&priv->running, false, memory_order_relaxed);
+    /* Hold the count, drop our callbacks, then wait until the call already
+     * inside btn_iot_cb has left. Freeing ctx before that wait is a
+     * use-after-free. The count stays held until priv is freed. */
+    atomic_fetch_add(&priv->cb_ref, 1);
+    STAILQ_FOREACH(ctx, &priv->ctx_list, entries) {
+        btn_unregister_ctx(priv, ctx);
     }
-    /* Deinit devices first: deletes iot_button handles so btn_iot_cb cannot
-     * fire again before we adf_free the ctx memory below. */
+    while (atomic_load(&priv->cb_ref) != 1) {
+        vTaskDelay(1);
+    }
     for (size_t i = adf_vec_size(&priv->init_devs); i > 0; i--) {
         const char *const *dev_name = ADF_VEC_AT(const char *, &priv->init_devs, i - 1);
         if (dev_name == NULL) {
@@ -358,7 +367,10 @@ static esp_err_t button_on_deinit(esp_service_t *service)
 static esp_err_t button_on_start(esp_service_t *service)
 {
     btn_priv_t *priv = button_priv_get(service);
-    atomic_store_explicit(&priv->forwarding, true, memory_order_relaxed);
+    if (priv == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    atomic_store_explicit(&priv->running, true, memory_order_relaxed);
     ESP_LOGI(TAG, "Start 'esp_button_service': forwarding events");
     return ESP_OK;
 }
@@ -366,7 +378,12 @@ static esp_err_t button_on_start(esp_service_t *service)
 static esp_err_t button_on_stop(esp_service_t *service)
 {
     btn_priv_t *priv = button_priv_get(service);
-    atomic_store_explicit(&priv->forwarding, false, memory_order_relaxed);
+    if (priv == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    atomic_store_explicit(&priv->running, false, memory_order_relaxed);
+    btn_cb_quiesce(priv);
+    atomic_fetch_sub(&priv->cb_ref, 1);
     ESP_LOGI(TAG, "Stop 'esp_button_service': forwarding disabled");
     return ESP_OK;
 }
@@ -374,7 +391,12 @@ static esp_err_t button_on_stop(esp_service_t *service)
 static esp_err_t button_on_pause(esp_service_t *service)
 {
     btn_priv_t *priv = button_priv_get(service);
-    atomic_store_explicit(&priv->forwarding, false, memory_order_relaxed);
+    if (priv == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    atomic_store_explicit(&priv->running, false, memory_order_relaxed);
+    btn_cb_quiesce(priv);
+    atomic_fetch_sub(&priv->cb_ref, 1);
     ESP_LOGI(TAG, "Pause 'esp_button_service': forwarding suspended");
     return ESP_OK;
 }
@@ -382,7 +404,10 @@ static esp_err_t button_on_pause(esp_service_t *service)
 static esp_err_t button_on_resume(esp_service_t *service)
 {
     btn_priv_t *priv = button_priv_get(service);
-    atomic_store_explicit(&priv->forwarding, true, memory_order_relaxed);
+    if (priv == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    atomic_store_explicit(&priv->running, true, memory_order_relaxed);
     ESP_LOGI(TAG, "Resume 'esp_button_service': forwarding events");
     return ESP_OK;
 }
@@ -390,7 +415,12 @@ static esp_err_t button_on_resume(esp_service_t *service)
 static esp_err_t button_on_lowpower_enter(esp_service_t *service)
 {
     btn_priv_t *priv = button_priv_get(service);
-    atomic_store_explicit(&priv->forwarding, false, memory_order_relaxed);
+    if (priv == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    atomic_store_explicit(&priv->lowpower, true, memory_order_relaxed);
+    btn_cb_quiesce(priv);
+    atomic_fetch_sub(&priv->cb_ref, 1);
     ESP_LOGI(TAG, "Low-power enter 'esp_button_service': events suppressed");
     return ESP_OK;
 }
@@ -398,7 +428,10 @@ static esp_err_t button_on_lowpower_enter(esp_service_t *service)
 static esp_err_t button_on_lowpower_exit(esp_service_t *service)
 {
     btn_priv_t *priv = button_priv_get(service);
-    atomic_store_explicit(&priv->forwarding, true, memory_order_relaxed);
+    if (priv == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    atomic_store_explicit(&priv->lowpower, false, memory_order_relaxed);
     ESP_LOGI(TAG, "Low-power exit 'esp_button_service': events resumed");
     return ESP_OK;
 }
@@ -446,9 +479,25 @@ static const esp_service_ops_t s_btn_ops = {
 esp_err_t esp_button_service_create(const esp_button_service_cfg_t *cfg,
                                     esp_button_service_t **out_svc)
 {
+    if (out_svc != NULL) {
+        *out_svc = NULL;
+    }
     if (cfg == NULL || out_svc == NULL) {
         ESP_LOGE(TAG, "Create failed: cfg or out_svc is NULL");
         return ESP_ERR_INVALID_ARG;
+    }
+    uint32_t event_mask = (cfg->event_mask != 0) ? cfg->event_mask : ESP_BUTTON_SERVICE_EVT_MASK_DEFAULT;
+    uint32_t supported_mask = 0;
+    for (int i = 0; i < (int)(sizeof(s_evt_map) / sizeof(s_evt_map[0])); i++) {
+        supported_mask |= s_evt_map[i].mask;
+    }
+    if ((event_mask & supported_mask) == 0) {
+        ESP_LOGE(TAG, "Create failed: event_mask 0x%" PRIx32 " selects no supported event", event_mask);
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (event_mask & ~supported_mask) {
+        ESP_LOGW(TAG, "Create: ignoring unsupported event_mask bits 0x%" PRIx32, event_mask & ~supported_mask);
+        event_mask &= supported_mask;
     }
     esp_button_service_t *btn = adf_calloc(1, sizeof(*btn));
     if (btn == NULL) {
@@ -463,20 +512,30 @@ esp_err_t esp_button_service_create(const esp_button_service_cfg_t *cfg,
         return ESP_ERR_NO_MEM;
     }
     STAILQ_INIT(&priv->ctx_list);
-    priv->event_mask = (cfg->event_mask != 0) ? cfg->event_mask : ESP_BUTTON_SERVICE_EVT_MASK_DEFAULT;
+    priv->event_mask = event_mask;
     priv->service = &btn->base;
-    atomic_init(&priv->forwarding, false);
+    atomic_init(&priv->running, false);
+    atomic_init(&priv->lowpower, false);
+    atomic_init(&priv->cb_ref, 0);
 
     esp_service_config_t base_cfg = ESP_SERVICE_CONFIG_DEFAULT();
     base_cfg.name = cfg->name ? cfg->name : "esp_button_service";
     base_cfg.user_data = priv;
 
-    /* esp_service_init does not invoke on_deinit when on_init fails; release
-     * priv and any partially initialized button devices here. */
+    /* esp_service_init calls on_init synchronously but does NOT call on_deinit
+     * when on_init (or its own setup) fails.  Once user_data is installed,
+     * on_deinit deinits devices and frees priv.  If init
+     * fails before that, priv is still only the local pointer. */
     esp_err_t ret = esp_service_init(&btn->base, &base_cfg, &s_btn_ops);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Create failed: esp_service_init, %s", esp_err_to_name(ret));
-        (void)button_on_deinit(&btn->base);
+        /* esp_service_init can fail before it stores user_data (for example
+         * the lifecycle mutex). on_deinit only frees priv once it is installed. */
+        if (button_priv_get(&btn->base) == NULL) {
+            adf_free(priv);
+        } else {
+            (void)button_on_deinit(&btn->base);
+        }
         adf_free(btn);
         return ret;
     }
@@ -494,6 +553,7 @@ esp_err_t esp_button_service_destroy(esp_button_service_t *svc)
     }
     esp_err_t ret = esp_service_deinit(&svc->base);
     if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Destroy failed: esp_service_deinit, %s", esp_err_to_name(ret));
         return ret;
     }
     adf_free(svc);
