@@ -434,7 +434,7 @@ esp_err_t esp_video_capture_service_apply_overlay(esp_capture_service_t *capture
 esp_err_t esp_video_capture_service_overlay_enable_redraw(esp_capture_service_t *capture, bool enable)
 {
     if (capture == NULL) {
-        RET_FOR(ESP_ERR_INVALID_ARG, "Invalid capture");
+        CAPTURE_SERVICE_RET_FOR(ESP_ERR_INVALID_ARG, "Invalid capture");
     }
     bool found = false;
     esp_err_t ret = ESP_OK;
@@ -449,10 +449,10 @@ esp_err_t esp_video_capture_service_overlay_enable_redraw(esp_capture_service_t 
         }
     }
     if (!found && enable) {
-        RET_FOR(ESP_ERR_NOT_FOUND, "Overlay not found");
+        CAPTURE_SERVICE_RET_FOR(ESP_ERR_NOT_FOUND, "Overlay not found");
     }
     if (ret != ESP_OK) {
-        RET_FOR(ret, "Failed to %s redraw", enable ? "enable" : "disable");
+        CAPTURE_SERVICE_RET_FOR(ret, "Failed to %s redraw", enable ? "enable" : "disable");
     }
     return ESP_OK;
 }
@@ -467,10 +467,10 @@ esp_err_t esp_video_capture_service_apply_overlay(esp_capture_service_t *capture
 esp_err_t esp_video_capture_service_overlay_enable_redraw(esp_capture_service_t *capture, bool enable)
 {
     if (capture == NULL) {
-        RET_FOR(ESP_ERR_INVALID_ARG, "Invalid capture");
+        CAPTURE_SERVICE_RET_FOR(ESP_ERR_INVALID_ARG, "Invalid capture");
     }
     if (enable) {
-        RET_FOR(ESP_ERR_NOT_SUPPORTED, "Overlay support disabled");
+        CAPTURE_SERVICE_RET_FOR(ESP_ERR_NOT_SUPPORTED, "Overlay support disabled");
     }
     return ESP_OK;
 }

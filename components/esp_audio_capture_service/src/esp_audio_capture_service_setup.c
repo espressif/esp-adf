@@ -73,22 +73,22 @@ esp_err_t esp_audio_capture_service_apply_setup(esp_capture_service_t *capture,
 {
     if (capture == NULL || cfg == NULL ||
         cfg->stream_num == 0 || cfg->stream_num > ESP_AUDIO_CAPTURE_SERVICE_MAX_STREAM_NUM) {
-        RET_FOR(ESP_ERR_INVALID_ARG, "Invalid setup");
+        CAPTURE_SERVICE_RET_FOR(ESP_ERR_INVALID_ARG, "Invalid setup");
     }
     esp_capture_audio_src_if_t *audio_src = cfg->audio_src;
     if (audio_src == NULL) {
         audio_src = esp_audio_capture_service_select_src(capture);
     }
     if (audio_src == NULL) {
-        RET_FOR(ESP_ERR_NOT_FOUND, "Audio source not found");
+        CAPTURE_SERVICE_RET_FOR(ESP_ERR_NOT_FOUND, "Audio source not found");
     }
     esp_capture_service_cfg_t capture_cfg = {
-        .name = "audio-capture",
+        .name = ESP_AUDIO_CAPTURE_SERVICE_NAME,
         .max_stream_num = cfg->stream_num,
     };
     esp_capture_service_setup_t *setup = esp_capture_service_setup_create(&capture_cfg);
     if (setup == NULL) {
-        RET_FOR(ESP_ERR_NO_MEM, "Allocate setup failed");
+        CAPTURE_SERVICE_RET_FOR(ESP_ERR_NO_MEM, "Allocate setup failed");
     }
 
     esp_capture_service_src_cfg_t src_cfg = {
@@ -97,7 +97,7 @@ esp_err_t esp_audio_capture_service_apply_setup(esp_capture_service_t *capture,
     esp_err_t ret = esp_capture_service_setup_src(setup, &src_cfg);
     if (ret != ESP_OK) {
         esp_capture_service_setup_destroy(setup);
-        RET_FOR(ret, "Set audio source failed");
+        CAPTURE_SERVICE_RET_FOR(ret, "Set audio source failed");
     }
     for (uint16_t i = 0; i < cfg->stream_num; i++) {
         const esp_audio_capture_service_stream_cfg_t *stream_cfg = &cfg->streams[i];
@@ -141,7 +141,7 @@ esp_err_t esp_audio_capture_service_apply_setup(esp_capture_service_t *capture,
         }
     }
     if (ret != ESP_OK) {
-        RET_FOR(ret, "Apply setup failed");
+        CAPTURE_SERVICE_RET_FOR(ret, "Apply setup failed");
     }
     return ESP_OK;
 }

@@ -12,7 +12,7 @@ The board-aware recorders [`esp_audio_capture_service`](../esp_audio_capture_ser
 ## Features
 
 - Unified capture lifecycle through `esp_service` (`ESP_SERVICE_BASE(capture)` for start / stop)
-- Declarative **setup bundle**: describe sources, streams, tracks, and muxers, then apply atomically
+- Declarative **setup bundle**: describe sources, streams, tracks, and muxers, then apply them in one call (invalid bundles are rejected before the current setup is released)
 - Multi-stream capture with independent codecs and run-state per stream
 - Up to three tracks per stream: audio, video, and muxer
 - Pull-based frame access (`acquire_frame` / `release_frame` / `read_frame`) and provider-based linking
@@ -191,10 +191,10 @@ After the muxer is bound, the URL can still be updated for the next recording (`
 | `timeout_ms` | Behavior |
 | --- | --- |
 | `0` | Non-blocking |
-| `UINT32_MAX` | Block until a frame is available or the provider aborts |
+| `UINT32_MAX` | Block until a frame is available or the provider aborts; returns the sink error at once if the stream is disabled or capture is not started |
 | other | Wait up to `timeout_ms` |
 
-> **Global cache (best-effort).** When a linked sink requests `need_global_cache`, a reader that asks for `ESP_MEDIA_TRACK_TYPE_UNKNOWN` is served by polling all tracks in arrival order. The underlying capture engine has no native global cache.
+> **Global cache (best-effort).** When a linked sink requests `need_global_cache`, a reader that asks for `ESP_MEDIA_TRACK_TYPE_UNKNOWN` is served by polling all tracks in track order on every attempt: frames are returned roughly as they arrive, but frames that are ready on several tracks at the same time come back in track order rather than by pts. The underlying capture engine has no native global cache.
 
 ## API Overview
 
@@ -215,9 +215,9 @@ Use `ESP_SERVICE_BASE(service)` to obtain the `esp_service_t *` for start / stop
 | `esp_capture_service_set_audio_src_fixed_caps()` | Pin raw audio source caps (before start) |
 | `esp_capture_service_get_provider()` | Get an `esp_media_provider_t` for a stream |
 | `esp_capture_service_acquire_frame()` / `_release_frame()` / `_read_frame()` | Frame access |
-| `esp_capture_service_enable_stream()` / `_enable_track()` | Toggle a stream or a single track at runtime |
+| `esp_capture_service_enable_stream()` / `_enable_track()` | Toggle a stream at runtime; disable a single track before start |
 | `esp_capture_service_one_shot()` | Trigger a one-shot capture |
-| `esp_capture_service_set_storage_url()` / `_get_last_storage_url()` | Manual recording URL |
+| `esp_capture_service_set_storage_url()` / `_get_last_storage_url()` / `_copy_last_storage_url()` | Manual recording URL (use the copy variant while recording runs in another task) |
 | `esp_capture_service_start_record()` / `_stop_record()` | Toggle the storage muxer at runtime |
 | `esp_capture_service_get_capture_handle()` / `_get_sink_handle()` | Native `esp_capture` / sink escape hatches |
 
@@ -255,7 +255,9 @@ Capture pipeline threads (for example `venc_0`, `aenc_0`, `AUD_SRC`, `VID_SRC`) 
 - Duplicate track types on the same stream are rejected.
 - Always `release_frame()` every frame returned by `acquire_frame()`. Do not use `frame.data` after release.
 - Stop only after all acquired frames have been released.
-- `start_record` / `stop_record` / `set_storage_url` and `enable_stream` / `enable_track` are valid while running.
+- `start_record` / `stop_record` and `enable_stream` are valid while running. `set_storage_url` is valid while running only for a stream whose muxer was already added at start (the new URL applies to the next recording); otherwise it returns `ESP_ERR_INVALID_STATE`.
+- `enable_track(..., false)` only works while the service is stopped and returns `ESP_ERR_INVALID_STATE` while running.
+- Starting without a successfully applied setup returns `ESP_ERR_INVALID_STATE`. If start fails, the service enters the error state. Re-applying setup resets the streams from that state. `esp_service_start()` still requires `esp_service_stop()` first, which returns the service to the initialized state. Muxers already bound are kept when start is retried without a new setup.
 - Enabling a previously disabled track may require sink re-setup and can return `ESP_ERR_NOT_SUPPORTED`.
 - When using native handles from `get_capture_handle()` / `get_sink_handle()`, the application must honor the engine's ordering and ownership rules.
 - Overlay (`share_overlay`) and full-speed decode (`full_speed_decode`) require the matching `esp_capture` Kconfig options.

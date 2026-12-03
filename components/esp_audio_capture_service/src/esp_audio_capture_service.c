@@ -259,16 +259,16 @@ esp_err_t esp_audio_capture_service_attach(esp_capture_service_t *capture,
                                            esp_capture_audio_src_if_t **out_src)
 {
     if (capture == NULL) {
-        RET_FOR(ESP_ERR_INVALID_ARG, "Invalid capture");
+        CAPTURE_SERVICE_RET_FOR(ESP_ERR_INVALID_ARG, "Invalid capture");
     }
     if (find_ctx(capture) != NULL) {
-        RET_FOR(ESP_ERR_INVALID_STATE, "Already attached");
+        CAPTURE_SERVICE_RET_FOR(ESP_ERR_INVALID_STATE, "Already attached");
     }
 
     esp_audio_capture_service_ctx_t *rec = NULL;
     esp_err_t ret = create_ctx(capture, cfg, &rec);
     if (ret != ESP_OK) {
-        RET_FOR(ret, "Create context failed");
+        CAPTURE_SERVICE_RET_FOR(ret, "Create context failed");
     }
     register_ctx(rec);
     if (out_src != NULL) {
@@ -280,11 +280,11 @@ esp_err_t esp_audio_capture_service_attach(esp_capture_service_t *capture,
 esp_err_t esp_audio_capture_service_detach(esp_capture_service_t *capture)
 {
     if (capture == NULL) {
-        RET_FOR(ESP_ERR_INVALID_ARG, "Invalid capture");
+        CAPTURE_SERVICE_RET_FOR(ESP_ERR_INVALID_ARG, "Invalid capture");
     }
     esp_audio_capture_service_ctx_t *rec = find_ctx(capture);
     if (rec == NULL) {
-        RET_FOR(ESP_ERR_NOT_FOUND, "Context not found");
+        CAPTURE_SERVICE_RET_FOR(ESP_ERR_NOT_FOUND, "Context not found");
     }
     destroy_ctx(rec);
     return ESP_OK;
@@ -312,7 +312,7 @@ esp_err_t esp_audio_capture_service_create(const esp_audio_capture_service_cfg_t
                                            esp_capture_service_t **out_capture)
 {
     if (out_capture == NULL) {
-        RET_FOR(ESP_ERR_INVALID_ARG, "Invalid output handle");
+        CAPTURE_SERVICE_RET_FOR(ESP_ERR_INVALID_ARG, "Invalid output handle");
     }
     esp_capture_service_cfg_t capture_cfg = {
         .name = (cfg != NULL && cfg->service_name != NULL) ? cfg->service_name : ESP_AUDIO_CAPTURE_SERVICE_NAME,
@@ -321,18 +321,18 @@ esp_err_t esp_audio_capture_service_create(const esp_audio_capture_service_cfg_t
     esp_capture_service_t *capture = NULL;
     esp_err_t ret = esp_capture_service_create(&capture_cfg, &capture);
     if (ret != ESP_OK) {
-        RET_FOR(ret, "Create capture failed");
+        CAPTURE_SERVICE_RET_FOR(ret, "Create capture failed");
     }
     ret = esp_audio_capture_service_attach(capture, cfg, NULL);
     if (ret != ESP_OK) {
         esp_capture_service_destroy(capture);
-        RET_FOR(ret, "Attach capture failed");
+        CAPTURE_SERVICE_RET_FOR(ret, "Attach capture failed");
     }
     ret = esp_capture_service_set_deinit_cb(capture, audio_capture_service_deinit_cb, NULL);
     if (ret != ESP_OK) {
         esp_audio_capture_service_detach(capture);
         esp_capture_service_destroy(capture);
-        RET_FOR(ret, "Set deinit callback failed");
+        CAPTURE_SERVICE_RET_FOR(ret, "Set deinit callback failed");
     }
     *out_capture = capture;
     return ESP_OK;

@@ -15,18 +15,20 @@
 extern "C" {
 #endif  /* __cplusplus */
 
-#define RET_FOR(_err, _fmt, ...)  do {                                \
-    ESP_LOGE(TAG, "%s:%d " _fmt, __func__, __LINE__, ##__VA_ARGS__);  \
-    return (_err);                                                    \
-} while (0)
+#define CAPTURE_SERVICE_RET_FOR(_err, _fmt, ...)                             \
+    do {                                                                     \
+        ESP_LOGE(TAG, "%s:%d " _fmt, __func__, __LINE__, ##__VA_ARGS__);     \
+        return (_err);                                                       \
+    } while (0)
 
-#define RET_CHK(_expr, _fmt, ...)  do {                                   \
-    esp_err_t _capture_err = (_expr);                                     \
-    if (_capture_err != ESP_OK) {                                         \
-        ESP_LOGE(TAG, "%s:%d " _fmt, __func__, __LINE__, ##__VA_ARGS__);  \
-        return _capture_err;                                              \
-    }                                                                     \
-} while (0)
+#define CAPTURE_SERVICE_RET_CHK(_expr, _fmt, ...)                            \
+    do {                                                                     \
+        esp_err_t _capture_err = (_expr);                                    \
+        if (_capture_err != ESP_OK) {                                        \
+            ESP_LOGE(TAG, "%s:%d " _fmt, __func__, __LINE__, ##__VA_ARGS__); \
+            return _capture_err;                                             \
+        }                                                                    \
+    } while (0)
 
 static inline esp_err_t capture_err_to_esp(esp_capture_err_t err)
 {

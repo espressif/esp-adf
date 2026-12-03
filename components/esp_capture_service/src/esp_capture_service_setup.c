@@ -188,6 +188,31 @@ static esp_capture_sync_mode_t infer_sync_mode(const esp_capture_service_setup_t
     return (has_audio && has_video) ? ESP_CAPTURE_SYNC_MODE_AUDIO : ESP_CAPTURE_SYNC_MODE_NONE;
 }
 
+/* esp_capture_sink_cfg_t has no bitrate field: forward a non-zero track bitrate
+   through esp_capture_sink_set_bitrate() once the sink path exists. The path
+   manager keeps it and applies it when the encoder is created at start. */
+static esp_err_t apply_track_bitrate(esp_capture_sink_handle_t sink, const esp_media_track_info_t *track)
+{
+    uint32_t bitrate = 0;
+    esp_capture_stream_type_t stream_type = ESP_CAPTURE_STREAM_TYPE_NONE;
+    if (track->type == ESP_MEDIA_TRACK_TYPE_AUDIO) {
+        bitrate = track->info.audio.bitrate;
+        stream_type = ESP_CAPTURE_STREAM_TYPE_AUDIO;
+    } else if (track->type == ESP_MEDIA_TRACK_TYPE_VIDEO) {
+        bitrate = track->info.video.bitrate;
+        stream_type = ESP_CAPTURE_STREAM_TYPE_VIDEO;
+    }
+    if (bitrate == 0) {
+        return ESP_OK;
+    }
+    esp_err_t ret = capture_err_to_esp(esp_capture_sink_set_bitrate(sink, stream_type, bitrate));
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Set %s bitrate %u failed", stream_type == ESP_CAPTURE_STREAM_TYPE_AUDIO ? "audio" : "video",
+                 (unsigned)bitrate);
+    }
+    return ret;
+}
+
 static esp_err_t fill_sink_track_info(const esp_media_track_info_t *track, esp_capture_sink_cfg_t *sink_cfg)
 {
     if (track->type == ESP_MEDIA_TRACK_TYPE_AUDIO) {
@@ -245,6 +270,12 @@ static esp_err_t setup_sink_for_stream(esp_capture_service_t *service, uint16_t 
     stream->enabled = true;
     stream->muxer = stream_setup->muxer;
     stream->track_num = stream_setup->track_num;
+    for (uint8_t i = 0; i < stream_setup->track_num; i++) {
+        ret = apply_track_bitrate(stream->sink, &stream_setup->tracks[i]);
+        if (ret != ESP_OK) {
+            return ret;
+        }
+    }
     if (stream_setup->storage_dir != NULL) {
         stream->storage_dir = setup_strdup(stream_setup->storage_dir);
         if (stream->storage_dir == NULL) {
@@ -280,7 +311,7 @@ esp_capture_service_setup_t *esp_capture_service_setup_create(const esp_capture_
 esp_err_t esp_capture_service_setup_destroy(esp_capture_service_setup_t *setup)
 {
     if (setup == NULL) {
-        RET_FOR(ESP_ERR_INVALID_ARG, "Invalid setup");
+        CAPTURE_SERVICE_RET_FOR(ESP_ERR_INVALID_ARG, "Invalid setup");
     }
     for (uint16_t i = 0; i < setup->service_cfg.max_stream_num; i++) {
         free(setup->streams[i].storage_dir);
@@ -294,7 +325,7 @@ esp_err_t esp_capture_service_setup_src(esp_capture_service_setup_t *setup,
                                         const esp_capture_service_src_cfg_t *src_cfg)
 {
     if (setup == NULL || src_cfg == NULL) {
-        RET_FOR(ESP_ERR_INVALID_ARG, "Invalid source configuration");
+        CAPTURE_SERVICE_RET_FOR(ESP_ERR_INVALID_ARG, "Invalid source configuration");
     }
     setup->src_cfg = *src_cfg;
     setup->has_src_cfg = true;
@@ -307,35 +338,40 @@ esp_err_t esp_capture_service_setup_add_track(esp_capture_service_setup_t *setup
 {
     esp_err_t ret = validate_stream(setup, stream);
     if (ret != ESP_OK) {
-        RET_FOR(ret, "Invalid stream");
+        CAPTURE_SERVICE_RET_FOR(ret, "Invalid stream");
     }
     if (track == NULL) {
-        RET_FOR(ESP_ERR_INVALID_ARG, "Invalid track");
+        CAPTURE_SERVICE_RET_FOR(ESP_ERR_INVALID_ARG, "Invalid track");
     }
     if (track->type != ESP_MEDIA_TRACK_TYPE_AUDIO && track->type != ESP_MEDIA_TRACK_TYPE_VIDEO &&
         track->type != ESP_MEDIA_TRACK_TYPE_MUXER) {
-        RET_FOR(ESP_ERR_NOT_SUPPORTED, "Unsupported track type");
+        CAPTURE_SERVICE_RET_FOR(ESP_ERR_NOT_SUPPORTED, "Unsupported track type");
     }
     capture_stream_setup_t *stream_setup = &setup->streams[stream];
     /* A stream maps each stream type to a single track and the provider resolves by
        type, so duplicate track types are ambiguous and rejected. */
     for (uint8_t i = 0; i < stream_setup->track_num; i++) {
         if (stream_setup->tracks[i].type == track->type) {
-            RET_FOR(ESP_ERR_INVALID_ARG, "Duplicate track type");
+            CAPTURE_SERVICE_RET_FOR(ESP_ERR_INVALID_ARG, "Duplicate track type");
         }
     }
     if (stream_setup->track_num >= ESP_CAPTURE_SERVICE_MAX_TRACKS_PER_STREAM) {
-        RET_FOR(ESP_ERR_NO_MEM, "Too many tracks");
+        CAPTURE_SERVICE_RET_FOR(ESP_ERR_NO_MEM, "Too many tracks");
     }
     stream_setup->tracks[stream_setup->track_num++] = *track;
     stream_setup->configured = true;
     return ESP_OK;
 }
 
-/* Muxer types are FourCC values, so ESP_MUXER_TYPE_MAX is not an upper bound. */
+/* Accept the documented ESP_CAPTURE_SERVICE_MUXER_NONE default (container is
+   guessed from the storage URL at start) and every container the service can
+   build a muxer config for. Rejecting the rest here keeps an unsupported type
+   from surfacing only as a start-time failure. */
 static bool is_muxer_type_valid(esp_muxer_type_t type)
 {
-    return (type > 0 && type != ESP_MUXER_TYPE_MAX);
+    return type == ESP_CAPTURE_SERVICE_MUXER_NONE || type == ESP_MUXER_TYPE_MP4 || type == ESP_MUXER_TYPE_TS ||
+           type == ESP_MUXER_TYPE_FLV || type == ESP_MUXER_TYPE_WAV || type == ESP_MUXER_TYPE_CAF ||
+           type == ESP_MUXER_TYPE_OGG;
 }
 
 esp_err_t esp_capture_service_setup_set_muxer_cfg(esp_capture_service_setup_t *setup,
@@ -344,21 +380,21 @@ esp_err_t esp_capture_service_setup_set_muxer_cfg(esp_capture_service_setup_t *s
 {
     esp_err_t ret = validate_stream(setup, stream);
     if (ret != ESP_OK) {
-        RET_FOR(ret, "Invalid stream");
+        CAPTURE_SERVICE_RET_FOR(ret, "Invalid stream");
     }
     if (cfg == NULL) {
-        RET_FOR(ESP_ERR_INVALID_ARG, "Invalid muxer configuration");
+        CAPTURE_SERVICE_RET_FOR(ESP_ERR_INVALID_ARG, "Invalid muxer configuration");
     }
     if (!is_muxer_type_valid(cfg->muxer_type)) {
-        RET_FOR(ESP_ERR_INVALID_ARG, "Invalid muxer type");
+        CAPTURE_SERVICE_RET_FOR(ESP_ERR_INVALID_ARG, "Invalid muxer type");
     }
     ret = capture_service_ensure_storage_dir(cfg->storage_dir);
     if (ret != ESP_OK) {
-        RET_FOR(ret, "Prepare storage directory failed");
+        CAPTURE_SERVICE_RET_FOR(ret, "Prepare storage directory failed");
     }
     char *copy = setup_strdup(cfg->storage_dir);
     if (cfg->storage_dir != NULL && copy == NULL) {
-        RET_FOR(ESP_ERR_NO_MEM, "Copy storage directory failed");
+        CAPTURE_SERVICE_RET_FOR(ESP_ERR_NO_MEM, "Copy storage directory failed");
     }
     capture_stream_setup_t *stream_setup = &setup->streams[stream];
     free(stream_setup->storage_dir);
@@ -373,37 +409,36 @@ esp_err_t esp_capture_service_setup_apply(esp_capture_service_t *service,
                                           const esp_capture_service_setup_t *setup)
 {
     if (service == NULL || setup == NULL || setup->service_cfg.max_stream_num > service->max_stream_num) {
-        RET_FOR(ESP_ERR_INVALID_ARG, "Invalid setup arguments");
+        CAPTURE_SERVICE_RET_FOR(ESP_ERR_INVALID_ARG, "Invalid setup arguments");
     }
-    /* Setup is not allowed while the service is running. Re-applying tears down
-       and recreates the capture, which would free capture_stream_t memory that a
-       linked provider's ctx still points at. Linking before start stays valid as
-       long as the provider has not requested data yet. */
+    /* Setup is not allowed while the service is running. Re-applying while
+       stopped is fine for linked providers: their ctx is a stream slot that the
+       service allocates once at create, so it stays valid and simply serves the
+       new configuration. */
     esp_service_state_t state = ESP_SERVICE_STATE_UNINITIALIZED;
     if (esp_service_get_state(ESP_SERVICE_BASE(service), &state) == ESP_OK &&
         state == ESP_SERVICE_STATE_RUNNING) {
-        RET_FOR(ESP_ERR_INVALID_STATE, "Service is running");
+        CAPTURE_SERVICE_RET_FOR(ESP_ERR_INVALID_STATE, "Service is running");
     }
-    if (service->configured) {
-        esp_err_t ret = capture_service_teardown(service);
-        if (ret != ESP_OK) {
-            RET_FOR(ret, "Tear down service failed");
-        }
+    if (service->streams == NULL) {
+        CAPTURE_SERVICE_RET_FOR(ESP_ERR_INVALID_STATE, "Service streams unavailable");
     }
 
+    /* Validate the bundle before the current configuration is released, so an
+       obviously invalid bundle leaves the previous setup usable. */
     bool has_audio = setup_has_track_type(setup, ESP_MEDIA_TRACK_TYPE_AUDIO);
     bool has_video = setup_has_track_type(setup, ESP_MEDIA_TRACK_TYPE_VIDEO);
     esp_capture_audio_src_if_t *audio_src = has_audio && setup->has_src_cfg ? setup->src_cfg.audio_src : NULL;
     esp_capture_video_src_if_t *video_src = has_video && setup->has_src_cfg ? setup->src_cfg.video_src : NULL;
     if ((has_audio && audio_src == NULL) || (has_video && video_src == NULL)) {
-        RET_FOR(ESP_ERR_NOT_FOUND, "Required source unavailable");
+        CAPTURE_SERVICE_RET_FOR(ESP_ERR_NOT_FOUND, "Required source unavailable");
     }
-
-    service->streams = calloc(service->max_stream_num, sizeof(capture_stream_t));
-    if (service->streams == NULL) {
-        RET_FOR(ESP_ERR_NO_MEM, "Allocate streams failed");
+    if (service->configured) {
+        esp_err_t ret = capture_service_teardown(service);
+        if (ret != ESP_OK) {
+            CAPTURE_SERVICE_RET_FOR(ret, "Tear down service failed");
+        }
     }
-    service->stream_num = service->max_stream_num;
 
     esp_capture_cfg_t capture_cfg = {
         .sync_mode = infer_sync_mode(setup),
@@ -412,12 +447,13 @@ esp_err_t esp_capture_service_setup_apply(esp_capture_service_t *service,
         .share_overlay = setup->has_src_cfg ? setup->src_cfg.share_overlay : false,
         .full_speed_decode = setup->has_src_cfg ? setup->src_cfg.full_speed_decode : false,
     };
+    /* From here on the previous configuration is gone: a failure leaves the
+       service unconfigured and esp_service_start() returns ESP_ERR_INVALID_STATE
+       until a setup is applied successfully. */
     esp_err_t ret = capture_err_to_esp(esp_capture_open(&capture_cfg, &service->capture));
     if (ret != ESP_OK) {
-        free(service->streams);
-        service->streams = NULL;
-        service->stream_num = 0;
-        RET_FOR(ret, "Open capture failed");
+        service->capture = NULL;
+        CAPTURE_SERVICE_RET_FOR(ret, "Open capture failed");
     }
 
     for (uint16_t i = 0; i < setup->service_cfg.max_stream_num; i++) {
@@ -426,19 +462,12 @@ esp_err_t esp_capture_service_setup_apply(esp_capture_service_t *service,
         }
         ret = setup_sink_for_stream(service, i, &setup->streams[i]);
         if (ret != ESP_OK) {
-            if (service->capture != NULL) {
-                esp_capture_close(service->capture);
+            /* Closes the capture and resets every slot, including partially set up ones */
+            esp_err_t tear_ret = capture_service_teardown(service);
+            if (tear_ret != ESP_OK) {
+                ESP_LOGE(TAG, "%s:%d Roll back capture failed", __func__, __LINE__);
             }
-            for (uint16_t j = 0; j < service->max_stream_num; j++) {
-                free(service->streams[j].storage_url);
-                free(service->streams[j].storage_dir);
-                free(service->streams[j].last_storage_url);
-            }
-            free(service->streams);
-            service->capture = NULL;
-            service->streams = NULL;
-            service->stream_num = 0;
-            RET_FOR(ret, "Configure stream failed");
+            CAPTURE_SERVICE_RET_FOR(ret, "Configure stream failed");
         }
     }
     service->configured = true;
