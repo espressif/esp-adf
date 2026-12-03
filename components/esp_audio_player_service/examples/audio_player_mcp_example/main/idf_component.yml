@@ -2,7 +2,7 @@ dependencies:
   idf:
     version: ">=5.4.0"
   espressif/esp_audio_player_service:
-    version: "~0.5"
+    version: "~1.0.0-beta1"
     override_path: "../../../"
   espressif/esp_audio_codec: "~2.6"
   espressif/esp_board_manager: "~0.7"

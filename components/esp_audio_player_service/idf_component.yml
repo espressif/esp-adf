@@ -1,9 +1,13 @@
-version: "0.5.0~2"
+version: "1.0.0-beta1"
 description: >-
   Board-aware audio player subclass: attaches DAC lookup to esp_player_service
 url: https://github.com/espressif/esp-adf/tree/master/components/esp_audio_player_service
 documentation: "https://github.com/espressif/esp-adf/blob/master/components/esp_audio_player_service/README.md"
 issues: "https://github.com/espressif/esp-adf/issues"
+
+files:
+  exclude:
+    - "test_apps/**/*"
 
 tags:
   - "audio_player_service"
@@ -16,6 +20,10 @@ dependencies:
     require: public
     version: "~1.0.0-beta1"
     override_path: "../esp_player_service"
+  espressif/esp_service:
+    require: public
+    version: "~1.0.0-beta1"
+    override_path: "../esp_service"
   espressif/esp_codec_dev:
     require: public
     version: "~2.0.0-beta1"
@@ -24,7 +32,7 @@ dependencies:
     version: "~0.7"
   espressif/cjson:
     require: private
-    version: "*"
+    version: "^1.7.19"
 
 examples:
   - path: "./examples/audio_player_mix_cli_example"

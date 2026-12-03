@@ -81,6 +81,7 @@ esp_player_service_destroy(p);
 - Initialize board devices with `esp_board_manager` before calling these APIs.
 - Register the global extractor and audio decoder tables before play. This service does not call `register_default`.
 - `esp_audio_player_service_apply_setup()` discards any player built before it, so the URL or the feed track declarations must be issued again.
+- With `dev_name == NULL`, `esp_audio_player_service_apply_setup()` keeps only an outlet applied through it (or the video subclass setup). If the outlet was set by a direct `esp_player_service_apply_setup()` (custom writer or codec handle), it returns `ESP_ERR_INVALID_STATE` instead of replacing that outlet; change the format through the parent API then.
 - Mix / preemption (`set_mix_cfg` after `apply_setup`), transport, and the per-path start / stop contract belong to the parent: `esp_player_service_stop()` does not end an input, and a linked stream must be unlinked before it can switch to a URL or a feed. See [`esp_player_service`](../esp_player_service/README.md#mix-and-preemption).
 
 ## Example

@@ -22,7 +22,7 @@ extern "C" {
  *         `esp_video_player_service_create()`. Caller owns the parent lifecycle.
  *
  * @param[in]  player  Parent player handle
- * @param[in]  cfg     Optional audio configuration; NULL uses defaults
+ * @param[in]  cfg     Optional audio configuration; may be NULL
  *
  * @return
  *       - ESP_OK                 On success
@@ -44,6 +44,17 @@ esp_err_t esp_audio_player_service_attach(esp_player_service_t *player,
  *       - ESP_ERR_NOT_FOUND    If audio was not attached
  */
 esp_err_t esp_audio_player_service_detach(esp_player_service_t *player);
+
+/**
+ * @brief  Check whether an audio context is attached to a parent player
+ *
+ * @param[in]  player  Parent player handle
+ *
+ * @return
+ *       - true   Audio (or video) create / attach was done on this handle
+ *       - false  player is NULL or has no audio context
+ */
+bool esp_audio_player_service_is_attached(esp_player_service_t *player);
 
 /**
  * @brief  Look up a board DAC codec handle

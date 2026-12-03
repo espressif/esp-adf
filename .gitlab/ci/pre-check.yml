@@ -51,6 +51,7 @@ check_commit_format:
 .check_pre_commit_template:
   stage: pre_check
   image: "$ADF_CI_DOC_ENV_V5_4"
+  interruptible: true
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
   script:
@@ -96,6 +97,7 @@ check_pre_commit:
 check_pytest:
   stage: pre_check
   image: "$CI_DOCKER_REGISTRY/esp-env-v5.5:3"
+  interruptible: true
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
   before_script:

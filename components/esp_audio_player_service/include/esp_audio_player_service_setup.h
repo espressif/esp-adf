@@ -52,9 +52,10 @@ typedef struct {
  *         Always updates the sample format.
  *         When `dev_name` is set, replaces the audio outlet with that board DAC
  *         (clears a cached custom writer so DAC wins). When `dev_name` is NULL,
- *         keeps the cached writer / codec_dev. First apply with no cache still
- *         defers. To drop the whole audio path, call the parent apply_setup
- *         with SETUP_DEFAULT.
+ *         keeps the outlet last applied through this API or the video subclass;
+ *         if the parent outlet was set directly via `esp_player_service_apply_setup()`,
+ *         returns ESP_ERR_INVALID_STATE. First apply with no cache still defers.
+ *         To drop the whole audio path, call the parent apply_setup with SETUP_DEFAULT.
  *
  * @param[in]  service  Parent handle from audio or video create
  * @param[in]  cfg      Board DAC configuration
@@ -62,8 +63,10 @@ typedef struct {
  * @return
  *       - ESP_OK                 On success
  *       - ESP_ERR_INVALID_ARG    If any argument is NULL
- *       - ESP_ERR_INVALID_STATE  If the service is already started
- *       - ESP_ERR_NOT_FOUND      If dev_name was set but the board DAC is missing
+ *       - ESP_ERR_INVALID_STATE  If the service is already started, or dev_name is NULL
+ *                                and the parent outlet was set outside this API
+ *       - ESP_ERR_NOT_FOUND      If dev_name was set but the board DAC is missing, or
+ *                                no audio context is attached to service
  */
 esp_err_t esp_audio_player_service_apply_setup(esp_player_service_t *service,
                                                const esp_audio_player_service_setup_t *cfg);

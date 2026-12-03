@@ -1,10 +1,19 @@
 # Changelog
 
+## v1.0.0-beta1
+
+### Bug Fixes
+
+- Guarded the global subclass attach list with a spinlock across `attach`, `detach`, and setup cache helpers, and removed the unused borrowed `cfg` copy
+- Rejected `esp_audio_player_service_apply_setup()` on unattached handles before touching the parent, and returned `ESP_ERR_INVALID_STATE` when `dev_name == NULL` would overwrite a parent-installed outlet
+- Bounded MCP `set_speed` to `[0.5, 2.0]`, emitted `null` for failed status getters in `get_status`, documented full-replacement semantics on `set_mix_cfg`, and added range/enum constraints to the MCP tool schema
+- Declared `esp_service` as a direct public dependency, made optional `json` linkage private, and excluded `test_apps/` from the component archive in `idf_component.yml`
+
 ## v0.5.0~2
 
 ### Changes
 
-- Updated depended components `esp_audio_codec` to ~2.6
+- Updated the `test_apps` dependency `esp_audio_codec` to ~2.6 (the component itself does not depend on it)
 
 ## v0.5.0~1
 

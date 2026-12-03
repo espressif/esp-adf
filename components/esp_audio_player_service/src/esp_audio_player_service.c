@@ -8,12 +8,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "freertos/FreeRTOS.h"
 #include "esp_log.h"
 
 #include "dev_audio_codec.h"
 #include "esp_board_manager.h"
 #include "esp_player_service.h"
-#include "internal/esp_player_service_subclass.h"
 
 #include "esp_audio_player_service.h"
 #include "internal/esp_audio_player_service_priv.h"
@@ -22,7 +22,6 @@
  * @brief  Audio subclass context attached to a parent player
  */
 typedef struct esp_audio_player_service_ctx {
-    esp_audio_player_service_cfg_t       cfg;           /*!< Copy of create-time configuration */
     esp_player_service_t                *player;        /*!< Parent player handle */
     bool                                 setup_cached;  /*!< True after a successful audio apply_setup */
     esp_player_service_setup_t           parent_setup;  /*!< Last audio-side parent setup */
@@ -31,6 +30,7 @@ typedef struct esp_audio_player_service_ctx {
 
 static const char *TAG = "AUDIO_PLAYER_SERVICE";
 
+static portMUX_TYPE s_ctx_lock = portMUX_INITIALIZER_UNLOCKED;
 static esp_audio_player_service_ctx_t *s_ctx_list;
 
 static void ctx_list_add(esp_audio_player_service_ctx_t *ctx)
@@ -84,6 +84,17 @@ void *esp_audio_player_service_select_codec(const char *dev_name)
     return codec_handle->codec_dev;
 }
 
+bool esp_audio_player_service_is_attached(esp_player_service_t *player)
+{
+    if (player == NULL) {
+        return false;
+    }
+    taskENTER_CRITICAL(&s_ctx_lock);
+    bool attached = (ctx_list_find(player) != NULL);
+    taskEXIT_CRITICAL(&s_ctx_lock);
+    return attached;
+}
+
 esp_err_t esp_audio_player_service_fill_parent_setup(esp_player_service_t *player,
                                                      esp_player_service_setup_t *out_setup)
 {
@@ -91,13 +102,15 @@ esp_err_t esp_audio_player_service_fill_parent_setup(esp_player_service_t *playe
         ESP_LOGE(TAG, "Fill parent setup failed: invalid argument");
         return ESP_ERR_INVALID_ARG;
     }
+    esp_err_t ret = ESP_ERR_NOT_FOUND;
+    taskENTER_CRITICAL(&s_ctx_lock);
     esp_audio_player_service_ctx_t *ctx = ctx_list_find(player);
-    if (ctx == NULL || !ctx->setup_cached) {
-        /* Caller treats this as a cache miss */
-        return ESP_ERR_NOT_FOUND;
+    if (ctx != NULL && ctx->setup_cached) {
+        *out_setup = ctx->parent_setup;
+        ret = ESP_OK;
     }
-    *out_setup = ctx->parent_setup;
-    return ESP_OK;
+    taskEXIT_CRITICAL(&s_ctx_lock);
+    return ret;
 }
 
 esp_err_t esp_audio_player_service_cache_parent_setup(esp_player_service_t *player,
@@ -107,13 +120,17 @@ esp_err_t esp_audio_player_service_cache_parent_setup(esp_player_service_t *play
         ESP_LOGE(TAG, "Cache parent setup failed: invalid argument");
         return ESP_ERR_INVALID_ARG;
     }
+    taskENTER_CRITICAL(&s_ctx_lock);
     esp_audio_player_service_ctx_t *ctx = ctx_list_find(player);
+    if (ctx != NULL) {
+        ctx->parent_setup = *setup;
+        ctx->setup_cached = true;
+    }
+    taskEXIT_CRITICAL(&s_ctx_lock);
     if (ctx == NULL) {
         ESP_LOGE(TAG, "Cache parent setup failed: audio player not attached");
         return ESP_ERR_NOT_FOUND;
     }
-    ctx->parent_setup = *setup;
-    ctx->setup_cached = true;
     return ESP_OK;
 }
 
@@ -124,23 +141,27 @@ esp_err_t esp_audio_player_service_attach(esp_player_service_t *player,
         ESP_LOGE(TAG, "Attach failed: player is NULL");
         return ESP_ERR_INVALID_ARG;
     }
-    if (ctx_list_find(player) != NULL) {
-        ESP_LOGW(TAG, "Audio player already attached");
-        return ESP_ERR_INVALID_STATE;
-    }
+    (void)cfg;
     esp_audio_player_service_ctx_t *ctx = calloc(1, sizeof(*ctx));
     if (ctx == NULL) {
         ESP_LOGE(TAG, "Failed to allocate audio player context");
         return ESP_ERR_NO_MEM;
     }
-    if (cfg != NULL) {
-        ctx->cfg = *cfg;
-    } else {
-        ctx->cfg = (esp_audio_player_service_cfg_t)ESP_AUDIO_PLAYER_SERVICE_CFG_DEFAULT();
-    }
     ctx->player = player;
     ctx->parent_setup = (esp_player_service_setup_t)ESP_PLAYER_SERVICE_SETUP_DEFAULT();
-    ctx_list_add(ctx);
+    bool duplicate = false;
+    taskENTER_CRITICAL(&s_ctx_lock);
+    if (ctx_list_find(player) != NULL) {
+        duplicate = true;
+    } else {
+        ctx_list_add(ctx);
+    }
+    taskEXIT_CRITICAL(&s_ctx_lock);
+    if (duplicate) {
+        free(ctx);
+        ESP_LOGW(TAG, "Audio player already attached");
+        return ESP_ERR_INVALID_STATE;
+    }
     return ESP_OK;
 }
 
@@ -150,7 +171,9 @@ esp_err_t esp_audio_player_service_detach(esp_player_service_t *player)
         ESP_LOGE(TAG, "Detach failed: player is NULL");
         return ESP_ERR_INVALID_ARG;
     }
+    taskENTER_CRITICAL(&s_ctx_lock);
     esp_audio_player_service_ctx_t *ctx = ctx_list_take(player);
+    taskEXIT_CRITICAL(&s_ctx_lock);
     if (ctx == NULL) {
         /* Already detached; deinit path treats this as success-equivalent */
         return ESP_ERR_NOT_FOUND;

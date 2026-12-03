@@ -56,6 +56,7 @@ check_docs_lang_sync:
   image: $ESP_DOCS_ENV_IMAGE
   tags:
     - build_docs
+  interruptible: true
   extends:
     - .rules:build:docs
   dependencies: []
@@ -127,6 +128,7 @@ deploy_docs_preview:
     - .deploy_docs_template
     - .rules:deploy:docs_preview
   stage: test_deploy
+  interruptible: true
   needs:
     - job: build_docs_html
       artifacts: true
@@ -151,6 +153,7 @@ post_doc_preview_links:
   tags:
     - deploy
     - shiny
+  interruptible: true
   extends:
     - .rules:deploy:docs_preview
   needs:

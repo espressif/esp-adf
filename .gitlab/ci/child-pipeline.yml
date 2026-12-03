@@ -21,6 +21,7 @@ include:
 
 puppet_job:
   stage: build
+  interruptible: true
   extends:
     - .rules:puppet_env
   before_script:

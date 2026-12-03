@@ -124,6 +124,7 @@ variables:
 .target_test_template:
   image: "${TEST_IMAGE}"
   stage: target_test
+  interruptible: true
   timeout: 1 hour
   retry: 2
   variables:
