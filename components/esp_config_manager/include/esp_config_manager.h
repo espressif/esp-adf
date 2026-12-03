@@ -24,9 +24,17 @@ typedef struct esp_config_manager *esp_config_manager_handle_t;
 /**
  * @brief  Merge persisted payload with current defaults (e.g. new fields)
  *
+ * @note  Also called on the defaults path (both slots invalid) with @p loaded == NULL and @p loaded_len == 0;
+ *        it must then produce the initial configuration from @p defaults.
+ *
  * @param[in]   user_ctx      User context from esp_config_manager_cfg_t::merge_ctx
- * @param[in]   loaded        Payload from storage (may be shorter than @p default_size)
+ * @param[in]   loaded        Payload from storage, or NULL on the defaults path. May be shorter or longer
+ *                            than @p default_size (e.g. after the struct grew or shrank)
  * @param[in]   loaded_len    Length of @p loaded in bytes
+ * @param[in]   loaded_schema_version  Schema version stored with @p loaded (written from
+ *                                     esp_config_manager_cfg_t::schema_version at save time); compare it with
+ *                                     the current version to migrate layout or semantic changes. When @p loaded
+ *                                     is NULL this is the current schema version
  * @param[in]   defaults      Default struct/image to merge against
  * @param[in]   default_size  Size of @p defaults and @p out in bytes
  * @param[out]  out           Merged output buffer, capacity @p default_size
@@ -36,7 +44,8 @@ typedef struct esp_config_manager *esp_config_manager_handle_t;
  *       - Others  Application-defined merge failure
  */
 typedef esp_err_t (*esp_config_merge_fn)(void *user_ctx, const void *loaded, size_t loaded_len,
-                                         const void *defaults, size_t default_size, void *out);
+                                         uint32_t loaded_schema_version, const void *defaults,
+                                         size_t default_size, void *out);
 
 /**
  * @brief  Encrypt plaintext before storing
@@ -67,9 +76,12 @@ typedef esp_err_t (*esp_config_crypto_encrypt_fn)(void *ctx, const uint8_t *in, 
  * @param[out]  out_len   Actual plaintext length written
  *
  * @return
- *       - ESP_OK          On success
- *       - ESP_ERR_NO_MEM  If @p out_size is too small
- *       - Others          Application-defined error
+ *       - ESP_OK               On success
+ *       - ESP_ERR_NO_MEM       If @p out_size is too small
+ *       - ESP_ERR_INVALID_CRC  If authentication / integrity of @p in fails (e.g. AEAD tag mismatch); the slot is
+ *                              then treated as corrupt, like a CRC failure
+ *       - Others               Application-defined error; the slot is treated as unreadable (the other slot
+ *                              is still tried, but defaults are not persisted over it)
  */
 typedef esp_err_t (*esp_config_crypto_decrypt_fn)(void *ctx, const uint8_t *in, size_t in_len, uint8_t *out,
                                                   size_t out_size, size_t *out_len);
@@ -87,22 +99,31 @@ typedef struct esp_config_crypto_ops {
  * @brief  Parameters to create a configuration manager
  *
  * @note  When @p merge_fn is NULL: output starts as @p default_config, then the first min(loaded_len,
- *         default_size) bytes are overwritten from storage. New trailing fields keep defaults only if the stored
+ *         default_size) bytes are overwritten from storage. The built-in merge does not look at the stored
+ *         schema version, so a layout or semantic change of the same size must use a custom @p merge_fn that
+ *         checks its @c loaded_schema_version argument. New trailing fields keep defaults only if the stored
  *         payload is shorter than the current struct. If old and new @c sizeof match, trailing padding in the old
  *         blob can overwrite new fields — use a packed layout or a custom @p merge_fn.
  *         Internal plaintext capacity is the record header plus @p default_size; the store buffer adds
- *         @p crypto_extra_size for ciphertext expansion. When @p crypto is NULL,
+ *         @p crypto_extra_size for ciphertext expansion. A stored record larger than that (written with a larger
+ *         @p default_size or @p crypto_extra_size) is still loaded: the buffers grow to the size reported by the
+ *         storage backend and @p merge_fn receives the full old payload (the built-in merge truncates it).
+ *         When @p crypto is NULL,
  *         @p crypto_extra_size must be @c 0. Maximum @c esp_config_manager_save() length is @p default_size.
  */
 typedef struct esp_config_manager_config {
     esp_config_storage_t           storage;            /*!< Storage backend; must outlive handle */
     const void                    *default_config;     /*!< Default image; must outlive handle */
     size_t                         default_size;       /*!< Bytes: @p default_config and runtime config */
-    uint32_t                       schema_version;     /*!< Stored in record; for @p merge_fn migration */
+    uint32_t                       schema_version;     /*!< Stored in record; given back to @p merge_fn on load */
     esp_config_merge_fn            merge_fn;           /*!< NULL: built-in POD merge (prefix overlay) */
     void                          *merge_ctx;          /*!< User context for @p merge_fn */
     const esp_config_crypto_ops_t *crypto;             /*!< NULL: plaintext record except private metadata */
     size_t                         crypto_extra_size;  /*!< Extra bytes crypto may add to the profile store */
+    bool                           defaults_no_persist;  /*!< true: when both slots are invalid, load returns
+                                                              defaults without writing them, keeping the old
+                                                              blobs (e.g. after a crypto change) until the next
+                                                              esp_config_manager_save(); false: persist them */
 } esp_config_manager_cfg_t;
 
 /**
@@ -131,13 +152,17 @@ typedef struct esp_config_load_info {
  *
  * @return
  *       - ESP_OK               On success
- *       - ESP_ERR_INVALID_ARG  If @p cfg or @p out_handle is NULL, or fields invalid
+ *       - ESP_ERR_INVALID_ARG  If @p cfg or @p out_handle is NULL, or fields invalid (including a @p crypto with
+ *                              only one of @c encrypt / @c decrypt set)
  *       - ESP_ERR_NO_MEM       On allocation failure
  */
 esp_err_t esp_config_manager_init(const esp_config_manager_cfg_t *cfg, esp_config_manager_handle_t *out_handle);
 
 /**
  * @brief  Destroy manager and free buffers
+ *
+ * @note  Not synchronized: the caller must ensure no esp_config_manager_load() / esp_config_manager_save() on
+ *        @p handle is running or can start, otherwise they may use freed memory.
  *
  * @param[in]  handle  Handle from esp_config_manager_init(), or NULL (no-op)
  */
@@ -146,8 +171,13 @@ void esp_config_manager_deinit(esp_config_manager_handle_t handle);
 /**
  * @brief  Load configuration: try primary, then backup, then defaults (with CRC)
  *
- *         If both slots fail CRC, defaults are merged and written to primary and backup.
- *         If primary fails but backup succeeds, backup is used and copied back to primary before returning.
+ *         Any primary failure (missing, CRC/magic, storage read or decrypt error) makes load try the backup.
+ *         If backup succeeds, it is used and copied back to primary before returning. If primary succeeds, the
+ *         backup is checked as well and rewritten from primary when it is invalid or holds a different record.
+ *         Only if both slots are missing (@c ESP_ERR_NOT_FOUND) or corrupt (@c ESP_ERR_INVALID_CRC) are defaults
+ *         merged and written to primary and backup (not written if
+ *         esp_config_manager_cfg_t::defaults_no_persist is set). If a slot failed with any other error, defaults
+ *         are not persisted (that slot may still hold valid data) and the first such error is returned.
  *
  * @param[in]   handle        Valid manager handle
  * @param[out]  config_out    Output buffer, size must be default_size from init
@@ -156,13 +186,24 @@ void esp_config_manager_deinit(esp_config_manager_handle_t handle);
  * @return
  *       - ESP_OK               On success
  *       - ESP_ERR_INVALID_ARG  If @p handle or @p config_out is NULL
- *       - ESP_FAIL             If persisting defaults after dual failure fails
+ *       - ESP_FAIL             If persisting defaults after dual failure fails at a slot write
  *       - Others               From @p merge_fn or storage/crypto callbacks. If a slot holds a readable record
  *                              but @p merge_fn fails, that error is returned (not masked by the defaults path).
- *                              Only missing blobs (@c ESP_ERR_NOT_FOUND) and CRC/magic failures
- *                              (@c ESP_ERR_INVALID_CRC) trigger backup / defaults fallback.
+ *                              Storage/decrypt errors are returned only when neither slot could be loaded.
+ *                              Persisting defaults can also fail with an encrypt error (e.g. ESP_ERR_NO_MEM if
+ *                              @c crypto_extra_size is too small, ESP_ERR_INVALID_SIZE for a bad out_len).
  *
- * @note  Thread-safe with respect to other API on the same handle.
+ *         When persisting defaults fails (ESP_FAIL or an encrypt error), @p config_out already holds the merged
+ *         defaults and @p info_out_opt->source is ESP_CONFIG_LOAD_SOURCE_DEFAULTS: the configuration is usable,
+ *         it just was not stored. For every other error, @p config_out content is unspecified and
+ *         @p info_out_opt->source is ESP_CONFIG_LOAD_SOURCE_NONE (@p info_out_opt is not written on
+ *         ESP_ERR_INVALID_ARG).
+ *
+ * @note  Thread-safe with respect to load/save on the same handle (but not esp_config_manager_deinit()).
+ *        @p merge_fn, the crypto hooks and the storage ops are called with the handle's non-recursive lock held,
+ *        so they must not call esp_config_manager_load() / esp_config_manager_save() on the same handle (that
+ *        deadlocks). Different handles that share one NVS key, file path or flash partition are not serialized
+ *        against each other; the application must do that.
  */
 esp_err_t esp_config_manager_load(esp_config_manager_handle_t handle, void *config_out,
                                   esp_config_load_info_t *info_out_opt);
@@ -177,10 +218,14 @@ esp_err_t esp_config_manager_load(esp_config_manager_handle_t handle, void *conf
  * @return
  *       - ESP_OK               On success
  *       - ESP_ERR_INVALID_ARG  If @p handle or @p img is NULL, or @p len is invalid
- *       - ESP_FAIL             If either slot write fails
+ *       - ESP_FAIL             If either slot write fails. If the primary write fails, the backup is not
+ *                              written, so it keeps the previous valid record
  *       - Others               From pack, crypto, or storage
+ *
+ * @note  Same locking rules as esp_config_manager_load(): the crypto hooks and storage ops must not re-enter
+ *        the same handle, and esp_config_manager_deinit() must not run concurrently.
  */
-esp_err_t esp_config_manager_save(esp_config_manager_handle_t handle, const void *img, int len);
+esp_err_t esp_config_manager_save(esp_config_manager_handle_t handle, const void *img, size_t len);
 
 #ifdef __cplusplus
 }

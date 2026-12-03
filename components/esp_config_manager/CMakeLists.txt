@@ -6,5 +6,5 @@ idf_component_register(
         "src/esp_config_storage_fs.c"
         "src/esp_config_storage_flash.c"
     INCLUDE_DIRS "include"
-    REQUIRES freertos esp_timer nvs_flash esp_partition heap esp_rom
+    PRIV_REQUIRES freertos nvs_flash esp_partition heap esp_rom
 )

@@ -1,0 +1,2 @@
+# Unity and the manager run on the main task. The default 3584-byte stack overflows.
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192

@@ -19,12 +19,14 @@ struct esp_config_storage {
     void                           *ctx;  /*!< User context */
 };
 
-esp_err_t esp_config_storage_init(const esp_config_storage_ops_t *storage_ops, void *storage_ctx, esp_config_storage_t *out_handle)
+esp_err_t esp_config_storage_init(const esp_config_storage_ops_t *storage_ops, void *storage_ctx,
+                                  esp_config_storage_t *out_handle)
 {
     ESP_RETURN_ON_FALSE(storage_ops && storage_ctx && out_handle, ESP_ERR_INVALID_ARG, TAG, "arg");
     ESP_RETURN_ON_FALSE(storage_ops->read && storage_ops->write, ESP_ERR_INVALID_ARG, TAG, "read/write required");
 
-    struct esp_config_storage *s = heap_caps_calloc_prefer(1, sizeof(*s), 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_DEFAULT);
+    struct esp_config_storage *s = heap_caps_calloc_prefer(1, sizeof(*s), 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT,
+                                                           MALLOC_CAP_DEFAULT);
     ESP_RETURN_ON_FALSE(s, ESP_ERR_NO_MEM, TAG, "Allocation failed");
 
     s->ops = storage_ops;
@@ -41,15 +43,18 @@ void esp_config_storage_deinit(esp_config_storage_t handle)
     heap_caps_free(handle);
 }
 
-esp_err_t esp_config_storage_read(esp_config_storage_t handle, esp_config_slot_t slot, uint8_t *buf, size_t *inout_len)
+esp_err_t esp_config_storage_read(esp_config_storage_t handle, esp_config_slot_t slot, uint8_t *buf,
+                                  size_t *inout_len)
 {
     ESP_RETURN_ON_FALSE(handle && handle->ops && handle->ops->read, ESP_ERR_INVALID_ARG, TAG, "Invalid storage handle");
     return handle->ops->read(handle->ctx, slot, buf, inout_len);
 }
 
-esp_err_t esp_config_storage_write(esp_config_storage_t handle, esp_config_slot_t slot, const uint8_t *buf, size_t len)
+esp_err_t esp_config_storage_write(esp_config_storage_t handle, esp_config_slot_t slot, const uint8_t *buf,
+                                   size_t len)
 {
-    ESP_RETURN_ON_FALSE(handle && handle->ops && handle->ops->write, ESP_ERR_INVALID_ARG, TAG, "Invalid storage handle");
+    ESP_RETURN_ON_FALSE(handle && handle->ops && handle->ops->write, ESP_ERR_INVALID_ARG, TAG,
+                        "Invalid storage handle");
     return handle->ops->write(handle->ctx, slot, buf, len);
 }
 

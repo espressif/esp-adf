@@ -30,7 +30,7 @@ This example is suitable for products that need reliable local configuration sto
 
 ### Default IDF Branch
 
-This example supports ESP-IDF release/v5.5 and later. The ADF repository uses ESP-IDF release/v5.5 by default.
+This example supports ESP-IDF release/v5.4 and later. The ADF repository uses ESP-IDF release/v5.5 by default.
 
 ## Build and Flash
 
@@ -46,7 +46,7 @@ Before building this example, ensure the ESP-IDF environment is set up. If it is
 Go to this example's project directory:
 
 ```
-cd $ADF_PATH/components/esp_config_manager/examples/simple
+cd $ADF_PATH/components/esp_config_manager/examples/config_manager_example
 ```
 
 ### Project Configuration
@@ -65,10 +65,10 @@ To test other backends, edit `main/config_manager_example.c` and change `EXAMPLE
 
 `sdkconfig.defaults` already enables the custom partition table needed by the SPIFFS and raw-flash backend demos.
 
-To run the longer self-test instead of the short demo, set the following macro in `main/config_manager_example.c`:
+By default the example runs the self-test (this is what the CI pytest checks). The self-test wipes the configuration storage at every boot. To run the short persistence demo instead, set the following macro in `main/config_manager_example.c`:
 
 ```c
-#define CFG_EX_RUN_SELFTEST  1
+#define CFG_EX_RUN_SELFTEST  0
 ```
 
 ### Build and Flash Commands
@@ -91,13 +91,15 @@ idf.py -p PORT flash monitor
 
 ### Functionality and Usage
 
-After flashing, the example runs automatically. On the first boot, configuration groups are loaded from defaults and written to storage. On later boots, values are loaded from the primary storage slot and continue from the previous saved values.
+After flashing, the example runs automatically. With the default `CFG_EX_RUN_SELFTEST 1`, every boot wipes the storage and runs the self-test, so values do not persist across boots.
+
+In short demo mode (`CFG_EX_RUN_SELFTEST 0`), configuration groups are loaded from defaults and written to storage on the first boot. On later boots, values are loaded from the primary storage slot and continue from the previous saved values.
 
 For the default NVS backend, run `idf.py erase-flash` before flashing if you want to observe the first-boot default recovery again.
 
 ### Log Output
 
-The following log excerpt shows the normal short demo with the default NVS backend:
+The following log excerpt shows the short demo (`CFG_EX_RUN_SELFTEST 0`) with the default NVS backend:
 
 ```c
 I (325) CFG_MANAGER_EXAMPLE: Storage backend: NVS (3 config groups)
@@ -116,7 +118,7 @@ I (425) CFG_MANAGER_EXAMPLE: --- group net done ---
 I (425) CFG_MANAGER_EXAMPLE: Done
 ```
 
-When self-test mode is enabled, key lines look like this:
+In the default self-test mode, key lines look like this:
 
 ```c
 I (325) CFG_MANAGER_EXAMPLE: ======== selftest start (backend=NVS, 3 groups) ========
