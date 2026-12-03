@@ -40,7 +40,7 @@ esp_err_t esp_video_player_service_mcp_schema_get(const char **out_schema);
  *
  * @return
  *       - ESP_OK                 On success
- *       - ESP_ERR_INVALID_ARG    If any argument is invalid
+ *       - ESP_ERR_INVALID_ARG    If any argument is invalid, or service is not a video player service
  *       - ESP_ERR_NOT_SUPPORTED  If the tool name is unknown
  *       - Others                 If the underlying player operation fails
  */

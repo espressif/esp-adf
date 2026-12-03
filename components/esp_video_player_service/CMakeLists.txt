@@ -15,7 +15,7 @@ idf_component_register(
         "private_inc"
 )
 
-idf_component_optional_requires(PUBLIC json)
+idf_component_optional_requires(PRIVATE json)
 
 if(CONFIG_VIDEO_PLAYER_SERVICE_MCP_ENABLE)
     # TEXT so schema_get() can treat the blob as a C string (NUL-terminated).

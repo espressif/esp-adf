@@ -75,7 +75,7 @@ ESP_ERROR_CHECK(esp_player_service_play(p, 0));
 
 ## Video Output
 
-A service has exactly one video render. Two ways to install it, both immediate, and **the later call replaces the earlier one**:
+A service has exactly one video render. Two ways to install it, both immediate (`apply_setup()` drops existing stream players and replaces any earlier render, while `set_render()` replaces the render when no stream has a player yet):
 
 1. `apply_setup(.display_dev_name)` — built from an already initialized board LCD; the service owns it and destroys it
 2. `esp_video_player_service_set_render(handle)` — built by the caller, who keeps ownership; the service never destroys it

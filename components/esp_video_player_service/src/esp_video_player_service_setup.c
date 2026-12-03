@@ -70,8 +70,15 @@ static void apply_render_scheduler_task(esp_player_service_t *player, esp_video_
         .service_inst_idx = 0,
         .thread_name = ESP_PLAYER_SERVICE_VIDEO_RENDER_TASK_NAME,
     };
-    if (esp_service_scheduler_get_thread_cfg(&request, &default_thread_cfg, &thread_cfg) != ESP_OK) {
-        return;
+    esp_err_t ret = esp_service_scheduler_get_thread_cfg(&request, &default_thread_cfg, &thread_cfg);
+    if (ret != ESP_OK) {
+        ESP_LOGW(TAG, "Render task scheduler lookup failed (%s); using defaults", esp_err_to_name(ret));
+        thread_cfg = default_thread_cfg;
+    }
+    /* esp_video_render_task_cfg_t.core_id is uint8_t and cannot carry tskNO_AFFINITY,
+       so a no-affinity request keeps the default core (unicore builds unpin anyway). */
+    if (thread_cfg.core_id < 0) {
+        ESP_LOGW(TAG, "Render task cannot run unpinned; pinning to core %d", VPS_DEFAULT_RENDER_TASK_CORE);
     }
     esp_video_render_task_cfg_t task_cfg = {
         .stack_size = thread_cfg.stack_size,
@@ -205,6 +212,18 @@ static esp_err_t vps_create_render_from_board(esp_player_service_t *player, cons
 }
 #endif  /* CONFIG_ESP_BOARD_DEV_DISPLAY_LCD_SUPPORT */
 
+static bool vps_any_stream_has_player(esp_player_service_t *service, uint8_t max_stream_num)
+{
+    for (uint8_t i = 0; i < max_stream_num; i++) {
+        esp_player_service_stream_info_t stream_info = {0};
+        if (esp_player_service_get_stream_info(service, (esp_media_stream_id_t)i, &stream_info) == ESP_OK &&
+            stream_info.player != NULL) {
+            return true;
+        }
+    }
+    return false;
+}
+
 esp_err_t esp_video_player_service_set_render(esp_player_service_t *service,
                                               esp_video_render_handle_t render)
 {
@@ -217,8 +236,21 @@ esp_err_t esp_video_player_service_set_render(esp_player_service_t *service,
         ESP_LOGE(TAG, "Video player not attached");
         return ESP_ERR_INVALID_STATE;
     }
+    /* A player keeps the render it was built with, so swapping under it would
+       leave it on a render that is freed here or released by the caller. */
+    esp_player_service_info_t info = {0};
+    esp_err_t ret = esp_player_service_get_info(service, &info);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Set render failed: get info: %s", esp_err_to_name(ret));
+        return ret;
+    }
+    if (info.video_render != (void *)render && vps_any_stream_has_player(service, info.max_stream_num)) {
+        ESP_LOGE(TAG, "Set render failed: a stream already has a player; "
+                      "set the render before set_url or after esp_service_stop()");
+        return ESP_ERR_INVALID_STATE;
+    }
     /* Install first: the old render must lose its last reference before it is freed. */
-    esp_err_t ret = esp_player_service_set_video_render(service, render);
+    ret = esp_player_service_set_video_render(service, render);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Set render failed: install: %s", esp_err_to_name(ret));
         return ret;
@@ -243,15 +275,15 @@ esp_err_t esp_video_player_service_apply_setup(esp_player_service_t *service,
         return ESP_ERR_INVALID_STATE;
     }
 
-    /* Drop the parent reference before freeing the old render, so an early return
-       below cannot leave the parent pointing at freed memory. */
-    esp_err_t clr = esp_player_service_set_video_render(service, NULL);
-    if (clr != ESP_OK) {
-        ESP_LOGE(TAG, "Apply setup failed: clear video render: %s", esp_err_to_name(clr));
-        return clr;
+    esp_service_state_t state = ESP_SERVICE_STATE_UNINITIALIZED;
+    if (esp_service_get_state(ESP_SERVICE_BASE(service), &state) != ESP_OK ||
+        state != ESP_SERVICE_STATE_INITIALIZED) {
+        ESP_LOGE(TAG, "Apply setup failed: service is not INITIALIZED");
+        return ESP_ERR_INVALID_STATE;
     }
-    vps_destroy_owned_render(ctx);
 
+    /* Build the new render before touching the old one: any failure below
+       leaves the previously installed render in place and alive. */
     esp_video_render_handle_t render = NULL;
     bool owned = false;
     if (cfg->display_dev_name != NULL) {
@@ -277,22 +309,27 @@ esp_err_t esp_video_player_service_apply_setup(esp_player_service_t *service,
             }
         }
     }
+    /* The parent setup also stops every player built on the old render. */
     esp_err_t ret = esp_player_service_apply_setup(service, &parent);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Failed to apply parent setup: %s", esp_err_to_name(ret));
-        if (owned && render != NULL) {
+        if (owned) {
             (void)esp_video_render_destroy(render);
         }
         return ret;
     }
-    if (owned) {
-        ctx->owned_render = render;
-    }
     ret = esp_player_service_set_video_render(service, render);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Failed to install video render: %s", esp_err_to_name(ret));
-        vps_destroy_owned_render(ctx);
+        if (owned) {
+            (void)esp_video_render_destroy(render);
+        }
         return ret;
+    }
+    /* No player and not the parent refer to the old board render any more. */
+    vps_destroy_owned_render(ctx);
+    if (owned) {
+        ctx->owned_render = render;
     }
     if (esp_audio_player_service_cache_parent_setup(service, &parent) != ESP_OK) {
         ESP_LOGW(TAG, "Failed to cache parent setup");

@@ -16,6 +16,7 @@
 #include "esp_audio_player_service.h"
 #include "esp_audio_player_service_setup.h"
 #include "esp_fourcc.h"
+#include "esp_heap_caps.h"
 #include "esp_media_service.h"
 #include "esp_player_service.h"
 #include "esp_player_service_playback.h"
@@ -300,6 +301,8 @@ TEST_CASE("video player service reports SINK role after setup", "[esp_video_play
 TEST_CASE("video player service attaches to an existing audio parent", "[esp_video_player_service]")
 {
     int write_count = 0;
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, esp_video_player_service_attach(NULL, NULL));
+
     esp_audio_player_service_cfg_t acfg = ESP_AUDIO_PLAYER_SERVICE_CFG_DEFAULT();
     acfg.name = "ut_audio_then_video";
     acfg.max_stream_num = 2;
@@ -307,9 +310,31 @@ TEST_CASE("video player service attaches to an existing audio parent", "[esp_vid
     TEST_ASSERT_EQUAL(ESP_OK, esp_audio_player_service_create(&acfg, &service));
     ut_apply_dummy_audio(service, &write_count);
 
+    esp_video_player_service_setup_t unattached_setup = ESP_VIDEO_PLAYER_SERVICE_SETUP_DEFAULT();
+    unattached_setup.display_dev_name = NULL;
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, esp_video_player_service_set_render(service, NULL));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, esp_video_player_service_apply_setup(service, &unattached_setup));
+
     TEST_ASSERT_EQUAL(ESP_OK, esp_video_player_service_attach(service, NULL));
     TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, esp_video_player_service_attach(service, NULL));
     ut_apply_video_deferred(service);
+
+    /* A caller-provided pool is not modified across multiple creates/destroys. */
+    esp_video_player_service_cfg_t shared_cfg = ESP_VIDEO_PLAYER_SERVICE_CFG_DEFAULT();
+    shared_cfg.name = "ut_video_shared_pool";
+    shared_cfg.pool = esp_player_service_get_pool(service);
+    TEST_ASSERT_NOT_NULL(shared_cfg.pool);
+    esp_player_service_t *peer = NULL;
+    TEST_ASSERT_EQUAL(ESP_OK, esp_video_player_service_create(&shared_cfg, &peer));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_destroy(peer));
+    size_t free_before = heap_caps_get_free_size(MALLOC_CAP_8BIT);
+    for (int i = 0; i < 5; i++) {
+        peer = NULL;
+        TEST_ASSERT_EQUAL(ESP_OK, esp_video_player_service_create(&shared_cfg, &peer));
+        TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_destroy(peer));
+    }
+    size_t free_after = heap_caps_get_free_size(MALLOC_CAP_8BIT);
+    TEST_ASSERT_TRUE(free_before <= free_after + 256);
 
     TEST_ASSERT_EQUAL(ESP_OK, esp_service_start(ESP_SERVICE_BASE(service)));
     TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, esp_player_service_play(service, ESP_MEDIA_DEFAULT_STREAM));
@@ -354,6 +379,50 @@ TEST_CASE("video render survives an audio-only apply_setup", "[esp_video_player_
     TEST_ASSERT_EQUAL(ESP_OK, esp_video_player_service_set_render(service, NULL));
     TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_get_info(service, &info));
     TEST_ASSERT_NULL(info.video_render);
+
+    ut_destroy_service(service);
+    TEST_ASSERT_EQUAL(ESP_VIDEO_RENDER_ERR_OK, esp_video_render_destroy(render));
+}
+
+TEST_CASE("video render swap keeps players and failed setup consistent", "[esp_video_player_service]")
+{
+    int write_count = 0;
+    esp_player_service_t *service = ut_create_video("ut_video_render_swap", 2);
+    const esp_media_stream_id_t stream = ESP_MEDIA_DEFAULT_STREAM;
+    ut_apply_dummy_audio(service, &write_count);
+
+    esp_video_render_cfg_t render_cfg = {
+        .pool = esp_player_service_get_pool(service),
+        .fps = ESP_VIDEO_PLAYER_SERVICE_DEFAULT_RENDER_FPS,
+    };
+    esp_video_render_handle_t render = NULL;
+    TEST_ASSERT_EQUAL(ESP_VIDEO_RENDER_ERR_OK, esp_video_render_create(&render_cfg, &render));
+    TEST_ASSERT_NOT_NULL(render);
+
+    /* Preloading a URL before start builds a player on the current (audio-only) output. */
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_set_url(service, stream, UT_MISSING_URL));
+    esp_player_service_stream_info_t stream_info = {0};
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_get_stream_info(service, stream, &stream_info));
+    TEST_ASSERT_NOT_NULL(stream_info.player);
+
+    /* A different render must not be swapped in under an existing player. */
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, esp_video_player_service_set_render(service, render));
+    esp_player_service_info_t info = {0};
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_get_info(service, &info));
+    TEST_ASSERT_NULL(info.video_render);
+
+    /* apply_setup drops the players, after which the render can be installed. */
+    ut_apply_video_deferred(service);
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_get_stream_info(service, stream, &stream_info));
+    TEST_ASSERT_NULL(stream_info.player);
+    TEST_ASSERT_EQUAL(ESP_OK, esp_video_player_service_set_render(service, render));
+
+    /* A failed apply_setup keeps the render installed before it. */
+    esp_video_player_service_setup_t bad_cfg = ESP_VIDEO_PLAYER_SERVICE_SETUP_DEFAULT();
+    bad_cfg.display_dev_name = "ut_no_such_lcd";
+    TEST_ASSERT_NOT_EQUAL(ESP_OK, esp_video_player_service_apply_setup(service, &bad_cfg));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_get_info(service, &info));
+    TEST_ASSERT_EQUAL_PTR(render, info.video_render);
 
     ut_destroy_service(service);
     TEST_ASSERT_EQUAL(ESP_VIDEO_RENDER_ERR_OK, esp_video_render_destroy(render));
@@ -612,6 +681,11 @@ TEST_CASE("video player service mcp schema and tools", "[esp_video_player_servic
     cJSON *state = cJSON_GetObjectItemCaseSensitive(root, "state");
     TEST_ASSERT_TRUE(cJSON_IsString(state));
     TEST_ASSERT_EQUAL_STRING("IDLE", state->valuestring);
+    TEST_ASSERT_NULL(cJSON_GetObjectItemCaseSensitive(root, "position_ms"));
+    TEST_ASSERT_NULL(cJSON_GetObjectItemCaseSensitive(root, "duration_ms"));
+    TEST_ASSERT_TRUE(cJSON_IsNumber(cJSON_GetObjectItemCaseSensitive(root, "output_volume")));
+    TEST_ASSERT_TRUE(cJSON_IsNumber(cJSON_GetObjectItemCaseSensitive(root, "volume")));
+    TEST_ASSERT_TRUE(cJSON_IsBool(cJSON_GetObjectItemCaseSensitive(root, "preempted")));
     cJSON_Delete(root);
 
     TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG,
@@ -620,11 +694,55 @@ TEST_CASE("video player service mcp schema and tools", "[esp_video_player_servic
                       ut_mcp_invoke(service, "esp_video_player_service_set_speed",
                                     "{\"speed\":0}", result, sizeof(result)));
     TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG,
+                      ut_mcp_invoke(service, "esp_video_player_service_set_speed",
+                                    "{\"speed\":4.5}", result, sizeof(result)));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG,
+                      ut_mcp_invoke(service, "esp_video_player_service_set_speed",
+                                    "{\"speed\":1e309}", result, sizeof(result)));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG,
                       ut_mcp_invoke(service, "esp_video_player_service_set_repeat_mode",
                                     "{\"mode\":\"loop\"}", result, sizeof(result)));
     TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG,
                       ut_mcp_invoke(service, "esp_video_player_service_enable_track",
                                     "{\"type\":\"subtitle\",\"index\":0}", result, sizeof(result)));
+    /* Malformed optional track fields must be rejected, not replaced by defaults. */
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG,
+                      ut_mcp_invoke(service, "esp_video_player_service_get_track_info",
+                                    "{\"type\":\"video\",\"index\":1.5}", result, sizeof(result)));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG,
+                      ut_mcp_invoke(service, "esp_video_player_service_get_track_info",
+                                    "{\"type\":\"video\",\"index\":65536}", result, sizeof(result)));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG,
+                      ut_mcp_invoke(service, "esp_video_player_service_enable_track",
+                                    "{\"type\":\"audio\",\"index\":0,\"enable\":\"false\"}", result,
+                                    sizeof(result)));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG,
+                      ut_mcp_invoke(service, "esp_video_player_service_enable_track",
+                                    "{\"type\":\"audio\",\"index\":65536}", result, sizeof(result)));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG,
+                      ut_mcp_invoke(service, "esp_video_player_service_get_track_info",
+                                    "{\"index\":0}", result, sizeof(result)));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG,
+                      ut_mcp_invoke(service, "esp_video_player_service_seek",
+                                    "{\"time_ms\":-1}", result, sizeof(result)));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG,
+                      ut_mcp_invoke(service, "esp_video_player_service_playlist_play_index",
+                                    "{}", result, sizeof(result)));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG,
+                      ut_mcp_invoke(service, "esp_video_player_service_set_mix_cfg",
+                                    "{\"priority\":\"loudest\"}", result, sizeof(result)));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG,
+                      ut_mcp_invoke(service, "esp_video_player_service_set_mix_cfg",
+                                    "{\"preempt_mode\":1}", result, sizeof(result)));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG,
+                      ut_mcp_invoke(service, "esp_video_player_service_set_mix_cfg",
+                                    "{\"active_gain\":1e309}", result, sizeof(result)));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG,
+                      ut_mcp_invoke(service, "esp_video_player_service_set_mix_cfg",
+                                    "{\"duck_gain\":1e309}", result, sizeof(result)));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG,
+                      ut_mcp_invoke(service, "esp_video_player_service_get_volume",
+                                    "{\"stream\":1.5}", result, sizeof(result)));
 
     memset(result, 0, sizeof(result));
     TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE,
@@ -635,6 +753,15 @@ TEST_CASE("video player service mcp schema and tools", "[esp_video_player_servic
                       ut_mcp_invoke(service, "esp_video_player_service_unknown_tool", "{}", result,
                                     sizeof(result)));
     ut_destroy_service(service);
+
+    /* A service without the video subclass must not be driven through the video tools. */
+    esp_audio_player_service_cfg_t acfg = ESP_AUDIO_PLAYER_SERVICE_CFG_DEFAULT();
+    acfg.name = "ut_video_mcp_audio_only";
+    esp_player_service_t *audio_only = NULL;
+    TEST_ASSERT_EQUAL(ESP_OK, esp_audio_player_service_create(&acfg, &audio_only));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, ut_mcp_invoke(audio_only, "esp_video_player_service_get_status",
+                                                         "{}", result, sizeof(result)));
+    ut_destroy_service(audio_only);
 }
 #endif  /* CONFIG_VIDEO_PLAYER_SERVICE_MCP_ENABLE */
 

@@ -23,7 +23,7 @@ dependencies:
     version: "~0.5"
     override_path: "../../../../components/esp_video_capture_service"
   espressif/esp_video_player_service:
-    version: "~0.5"
+    version: "~1.0.0-beta1"
     override_path: "../../../../components/esp_video_player_service"
   espressif/cjson:
     require: private

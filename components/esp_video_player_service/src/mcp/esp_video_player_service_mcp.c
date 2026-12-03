@@ -5,6 +5,8 @@
  * See LICENSE file for details.
  */
 
+#include <float.h>
+#include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
@@ -19,6 +21,7 @@
 
 #include "esp_video_player_service.h"
 #include "esp_video_player_service_mcp.h"
+#include "esp_video_player_service_priv.h"
 
 static const char *TAG = "VPS_MCP";
 
@@ -237,11 +240,12 @@ static esp_err_t tool_get_status(esp_player_service_t *svc, const char *args, ch
     if (ret != ESP_OK) {
         return write_simple_result(result, result_size, "get_status", ret);
     }
-    (void)esp_player_service_get_position(svc, stream, &position);
-    (void)esp_player_service_get_duration(svc, stream, &duration);
-    (void)esp_player_service_get_volume(svc, stream, &stream_vol);
-    (void)esp_player_service_get_output_volume(svc, &out_vol);
-    (void)esp_player_service_get_preempt_state(svc, stream, &preempted);
+    /* A field whose query fails is left out instead of being reported as 0. */
+    bool has_position = esp_player_service_get_position(svc, stream, &position) == ESP_OK;
+    bool has_duration = esp_player_service_get_duration(svc, stream, &duration) == ESP_OK;
+    bool has_stream_vol = esp_player_service_get_volume(svc, stream, &stream_vol) == ESP_OK;
+    bool has_out_vol = esp_player_service_get_output_volume(svc, &out_vol) == ESP_OK;
+    bool has_preempted = esp_player_service_get_preempt_state(svc, stream, &preempted) == ESP_OK;
 
     cJSON *out = cJSON_CreateObject();
     if (out == NULL) {
@@ -252,11 +256,11 @@ static esp_err_t tool_get_status(esp_player_service_t *svc, const char *args, ch
         !cJSON_AddBoolToObject(out, "ok", true) ||
         !cJSON_AddNumberToObject(out, "stream", stream) ||
         !cJSON_AddStringToObject(out, "state", play_state_to_str(state)) ||
-        !cJSON_AddNumberToObject(out, "position_ms", (double)position) ||
-        !cJSON_AddNumberToObject(out, "duration_ms", (double)duration) ||
-        !cJSON_AddNumberToObject(out, "volume", stream_vol) ||
-        !cJSON_AddNumberToObject(out, "output_volume", out_vol) ||
-        !cJSON_AddBoolToObject(out, "preempted", preempted)) {
+        (has_position && !cJSON_AddNumberToObject(out, "position_ms", (double)position)) ||
+        (has_duration && !cJSON_AddNumberToObject(out, "duration_ms", (double)duration)) ||
+        (has_stream_vol && !cJSON_AddNumberToObject(out, "volume", stream_vol)) ||
+        (has_out_vol && !cJSON_AddNumberToObject(out, "output_volume", out_vol)) ||
+        (has_preempted && !cJSON_AddBoolToObject(out, "preempted", preempted))) {
         json_ret = ESP_ERR_NO_MEM;
     } else {
         json_ret = write_json_result(out, result, result_size);
@@ -430,7 +434,9 @@ static esp_err_t tool_set_speed(esp_player_service_t *svc, const char *args, cha
     }
     esp_media_stream_id_t stream = ESP_MEDIA_DEFAULT_STREAM;
     double speed = 0.0;
-    if (!json_get_stream(root, &stream) || !json_get_number(root, "speed", &speed) || speed <= 0.0) {
+    /* JSON like 1e309 parses to inf; the float handed on must stay finite. */
+    if (!json_get_stream(root, &stream) || !json_get_number(root, "speed", &speed) ||
+        !isfinite(speed) || speed <= 0.0 || speed > FLT_MAX) {
         cJSON_Delete(root);
         return ESP_ERR_INVALID_ARG;
     }
@@ -536,14 +542,16 @@ static esp_err_t tool_set_mix_cfg(esp_player_service_t *svc, const char *args, c
     double duck = 0.0;
     int transition = 0;
     if (cJSON_GetObjectItemCaseSensitive(root, "active_gain") != NULL) {
-        if (!json_get_number(root, "active_gain", &active)) {
+        if (!json_get_number(root, "active_gain", &active) || !isfinite(active) ||
+            active <= 0.0 || active > FLT_MAX) {
             cJSON_Delete(root);
             return ESP_ERR_INVALID_ARG;
         }
         cfg.active_gain = (float)active;
     }
     if (cJSON_GetObjectItemCaseSensitive(root, "duck_gain") != NULL) {
-        if (!json_get_number(root, "duck_gain", &duck)) {
+        if (!json_get_number(root, "duck_gain", &duck) || !isfinite(duck) ||
+            duck < 0.0 || duck > FLT_MAX) {
             cJSON_Delete(root);
             return ESP_ERR_INVALID_ARG;
         }
@@ -630,9 +638,13 @@ static esp_err_t tool_get_track_info(esp_player_service_t *svc, const char *args
         cJSON_Delete(root);
         return ESP_ERR_INVALID_ARG;
     }
-    (void)json_get_int(root, "index", &index);
+    /* "index" may be omitted (default 0), but a present value must be a valid integer. */
+    if (cJSON_GetObjectItemCaseSensitive(root, "index") != NULL && !json_get_int(root, "index", &index)) {
+        cJSON_Delete(root);
+        return ESP_ERR_INVALID_ARG;
+    }
     esp_player_track_type_t type = ESP_PLAYER_TRACK_TYPE_VIDEO;
-    if (!parse_track_type(type_str, &type) || index < 0) {
+    if (!parse_track_type(type_str, &type) || index < 0 || index > UINT16_MAX) {
         cJSON_Delete(root);
         return ESP_ERR_INVALID_ARG;
     }
@@ -697,9 +709,13 @@ static esp_err_t tool_enable_track(esp_player_service_t *svc, const char *args, 
         cJSON_Delete(root);
         return ESP_ERR_INVALID_ARG;
     }
-    (void)json_get_bool(root, "enable", &enable);
+    /* "enable" may be omitted (default true), but a present value must be a boolean. */
+    if (cJSON_GetObjectItemCaseSensitive(root, "enable") != NULL && !json_get_bool(root, "enable", &enable)) {
+        cJSON_Delete(root);
+        return ESP_ERR_INVALID_ARG;
+    }
     esp_player_track_type_t type = ESP_PLAYER_TRACK_TYPE_VIDEO;
-    if (!parse_track_type(type_str, &type) || index < 0) {
+    if (!parse_track_type(type_str, &type) || index < 0 || index > UINT16_MAX) {
         cJSON_Delete(root);
         return ESP_ERR_INVALID_ARG;
     }
@@ -724,6 +740,12 @@ esp_err_t esp_video_player_service_tool_invoke(esp_service_t *service, const esp
     esp_player_service_t *svc = (esp_player_service_t *)service;
     if (svc == NULL || tool == NULL || tool->name == NULL || result == NULL || result_size == 0) {
         ESP_LOGE(TAG, "Tool invoke failed: invalid argument");
+        return ESP_ERR_INVALID_ARG;
+    }
+    /* The handle must be a video player service; any other esp_service_t is rejected
+       before it is used as a player. The lookup only compares pointers. */
+    if (esp_video_player_service_ctx_find(svc) == NULL) {
+        ESP_LOGE(TAG, "Tool invoke failed: service is not a video player service");
         return ESP_ERR_INVALID_ARG;
     }
 

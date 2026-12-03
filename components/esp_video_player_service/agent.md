@@ -6,7 +6,7 @@ Use this when implementing or reviewing `esp_video_player_service`. Read `../esp
 
 Board LCD subclass of `esp_player_service`. `create()` does parent create → audio attach → video attach and returns `esp_player_service_t *`. Destroy with `esp_player_service_destroy()`.
 
-`esp_video_player_service_attach(p, cfg)` adds a display to an existing audio parent; only `render_fps` is read from `cfg`, the pool comes from the parent. Never `audio_create` + `video_create` on the same speaker.
+`esp_video_player_service_attach(p, cfg)` adds a display to an existing audio parent; `cfg->pool == NULL` registers default video elements into the parent pool, while a non-NULL `cfg->pool` leaves a caller-owned pool unmodified. Never `audio_create` + `video_create` on the same speaker.
 
 The application inits the panel with `esp_board_manager`. The service does not init/deinit LCD.
 
@@ -19,7 +19,7 @@ Core files:
 - `include/esp_video_player_service_mcp.h`: complete MCP schema (playback + track tools)
 - `src/esp_video_player_service.c` / `_setup.c` / `_ctrl.c` / `src/mcp/`
 
-One video render per service, two immediate install points, later call wins: `apply_setup(.display_dev_name)` builds one from the board LCD and owns it; `set_render()` installs a caller-owned one. NULL `display_dev_name` / NULL render means video off. `apply_setup` also fills parent audio from the audio-subclass cache, else the board DAC named by `audio_dev_name`. Board default names live in `ESP_VIDEO_PLAYER_SERVICE_SETUP_DEFAULT()`; NULL in either name field means "leave that device out", with no hidden fallback in the implementation. Playback is `esp_player_service_*`. Domain APIs return `ESP_ERR_NOT_SUPPORTED` without a video render.
+One video render per service, two immediate install points (`apply_setup` drops existing players and replaces the earlier render; `set_render` replaces it when no stream has a player yet): `apply_setup(.display_dev_name)` builds one from the board LCD and owns it; `set_render()` installs a caller-owned one. NULL `display_dev_name` / NULL render means video off. `apply_setup` also fills parent audio from the audio-subclass cache, else the board DAC named by `audio_dev_name`. Board default names live in `ESP_VIDEO_PLAYER_SERVICE_SETUP_DEFAULT()`; NULL in either name field means "leave that device out", with no hidden fallback in the implementation. Playback is `esp_player_service_*`. Domain APIs return `ESP_ERR_NOT_SUPPORTED` without a video render.
 
 One LCD per instance. Overlay/z-order uses `get_info()->video_render`.
 
