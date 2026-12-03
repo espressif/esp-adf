@@ -1,4 +1,4 @@
-version: "0.5.0~2"
+version: "1.0.0-beta1"
 description: >-
   Board-aware video player subclass: attaches LCD render and audio DAC to
   one esp_player_service handle, plus container track APIs
@@ -12,6 +12,10 @@ tags:
   - "gmf"
   - "adf"
 
+files:
+  exclude:
+    - "test_apps/**/*"
+
 dependencies:
   espressif/esp_player_service:
     require: public
@@ -21,6 +25,10 @@ dependencies:
     require: public
     version: "~1.0.0-beta1"
     override_path: "../esp_audio_player_service"
+  espressif/esp_service:
+    require: public
+    version: "~1.0.0-beta1"
+    override_path: "../esp_service"
   espressif/esp_video_render:
     require: public
     version: "~1.1"
@@ -35,7 +43,7 @@ dependencies:
     version: "~1.1"
   espressif/cjson:
     require: private
-    version: "*"
+    version: "^1.7.19"
 
 examples:
   - path: "./examples/video_player_mix_cli_example"

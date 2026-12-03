@@ -9,6 +9,8 @@
 #include <string.h>
 
 #include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 
 #include "esp_gmf_obj.h"
 #include "esp_gmf_pool.h"
@@ -28,27 +30,35 @@
 #include "esp_video_player_service_setup.h"
 
 static const char *TAG = "VIDEO_PLAYER_SERVICE";
+/* Services may be created, destroyed and looked up from different tasks; the
+   lock only guards the list links, so allocation and teardown stay outside it. */
+static portMUX_TYPE s_ctx_lock = portMUX_INITIALIZER_UNLOCKED;
 static esp_video_player_service_ctx_t *s_ctx_list;
 
 static void ctx_list_add(esp_video_player_service_ctx_t *ctx)
 {
+    taskENTER_CRITICAL(&s_ctx_lock);
     ctx->next = s_ctx_list;
     s_ctx_list = ctx;
+    taskEXIT_CRITICAL(&s_ctx_lock);
 }
 
 static esp_video_player_service_ctx_t *ctx_list_take(esp_player_service_t *player)
 {
+    esp_video_player_service_ctx_t *ctx = NULL;
+    taskENTER_CRITICAL(&s_ctx_lock);
     esp_video_player_service_ctx_t **cur = &s_ctx_list;
     while (*cur != NULL) {
         if ((*cur)->player == player) {
-            esp_video_player_service_ctx_t *ctx = *cur;
+            ctx = *cur;
             *cur = ctx->next;
             ctx->next = NULL;
-            return ctx;
+            break;
         }
         cur = &(*cur)->next;
     }
-    return NULL;
+    taskEXIT_CRITICAL(&s_ctx_lock);
+    return ctx;
 }
 
 static esp_err_t video_player_deinit_cb(esp_player_service_t *service, void *user_data)
@@ -67,6 +77,22 @@ static esp_err_t video_player_deinit_cb(esp_player_service_t *service, void *use
     return ESP_OK;
 }
 
+/* Takes ownership of el: registered into the internal pool on success, or deleted on error. */
+static esp_err_t vps_pool_add_element(esp_gmf_pool_handle_t pool, esp_gmf_err_t init_ret,
+                                      esp_gmf_element_handle_t el, const char *what)
+{
+    if (init_ret != ESP_GMF_ERR_OK || el == NULL) {
+        ESP_LOGE(TAG, "Failed to init video %s element", what);
+        return (init_ret == ESP_GMF_ERR_MEMORY_LACK) ? ESP_ERR_NO_MEM : ESP_FAIL;
+    }
+    if (esp_gmf_pool_register_element(pool, el, NULL) != ESP_GMF_ERR_OK) {
+        esp_gmf_obj_delete(el);
+        ESP_LOGE(TAG, "Failed to register video %s element", what);
+        return ESP_ERR_NO_MEM;
+    }
+    return ESP_OK;
+}
+
 static esp_err_t vps_register_video_elements(void *pool)
 {
     if (pool == NULL) {
@@ -75,61 +101,50 @@ static esp_err_t vps_register_video_elements(void *pool)
     }
     esp_gmf_pool_handle_t gmf_pool = (esp_gmf_pool_handle_t)pool;
     esp_gmf_element_handle_t el = NULL;
+    esp_err_t ret = ESP_OK;
 #if CONFIG_IDF_TARGET_ESP32P4 || CONFIG_IDF_TARGET_ESP32S31
-    if (esp_gmf_video_ppa_init(NULL, &el) == ESP_GMF_ERR_OK) {
-        if (esp_gmf_pool_register_element(gmf_pool, el, NULL) != ESP_GMF_ERR_OK) {
-            esp_gmf_obj_delete(el);
-            ESP_LOGW(TAG, "Failed to register video PPA element");
-        }
-    } else {
-        ESP_LOGW(TAG, "Failed to init video PPA element");
+    esp_gmf_err_t init_ret = esp_gmf_video_ppa_init(NULL, &el);
+    ret = vps_pool_add_element(gmf_pool, init_ret, el, "PPA");
+    if (ret != ESP_OK) {
+        return ret;
     }
 #else
     esp_imgfx_scale_cfg_t scale_cfg = {
         .filter_type = ESP_IMGFX_SCALE_FILTER_TYPE_BILINEAR,
     };
-    if (esp_gmf_video_scale_init(&scale_cfg, &el) == ESP_GMF_ERR_OK) {
-        if (esp_gmf_pool_register_element(gmf_pool, el, NULL) != ESP_GMF_ERR_OK) {
-            esp_gmf_obj_delete(el);
-            ESP_LOGW(TAG, "Failed to register video scale element");
-        }
-    } else {
-        ESP_LOGW(TAG, "Failed to init video scale element");
+    esp_gmf_err_t init_ret = esp_gmf_video_scale_init(&scale_cfg, &el);
+    ret = vps_pool_add_element(gmf_pool, init_ret, el, "scale");
+    if (ret != ESP_OK) {
+        return ret;
     }
     el = NULL;
     esp_imgfx_crop_cfg_t crop_cfg = {0};
-    if (esp_gmf_video_crop_init(&crop_cfg, &el) == ESP_GMF_ERR_OK) {
-        if (esp_gmf_pool_register_element(gmf_pool, el, NULL) != ESP_GMF_ERR_OK) {
-            esp_gmf_obj_delete(el);
-            ESP_LOGW(TAG, "Failed to register video crop element");
-        }
-    } else {
-        ESP_LOGW(TAG, "Failed to init video crop element");
+    esp_gmf_err_t crop_ret = esp_gmf_video_crop_init(&crop_cfg, &el);
+    ret = vps_pool_add_element(gmf_pool, crop_ret, el, "crop");
+    if (ret != ESP_OK) {
+        return ret;
     }
 #endif  /* CONFIG_IDF_TARGET_ESP32P4 || CONFIG_IDF_TARGET_ESP32S31 */
     el = NULL;
     esp_imgfx_color_convert_cfg_t color_cfg = {
         .color_space_std = ESP_IMGFX_COLOR_SPACE_STD_BT601,
     };
-    if (esp_gmf_video_color_convert_init(&color_cfg, &el) == ESP_GMF_ERR_OK) {
-        if (esp_gmf_pool_register_element(gmf_pool, el, NULL) != ESP_GMF_ERR_OK) {
-            esp_gmf_obj_delete(el);
-            ESP_LOGW(TAG, "Failed to register video color convert element");
-        }
-    } else {
-        ESP_LOGW(TAG, "Failed to init video color convert element");
-    }
-    return ESP_OK;
+    init_ret = esp_gmf_video_color_convert_init(&color_cfg, &el);
+    return vps_pool_add_element(gmf_pool, init_ret, el, "color convert");
 }
 
 esp_video_player_service_ctx_t *esp_video_player_service_ctx_find(esp_player_service_t *player)
 {
+    esp_video_player_service_ctx_t *found = NULL;
+    taskENTER_CRITICAL(&s_ctx_lock);
     for (esp_video_player_service_ctx_t *cur = s_ctx_list; cur != NULL; cur = cur->next) {
         if (cur->player == player) {
-            return cur;
+            found = cur;
+            break;
         }
     }
-    return NULL;
+    taskEXIT_CRITICAL(&s_ctx_lock);
+    return found;
 }
 
 void vps_destroy_owned_render(esp_video_player_service_ctx_t *ctx)
@@ -152,25 +167,34 @@ esp_err_t esp_video_player_service_attach(esp_player_service_t *player,
         ESP_LOGW(TAG, "Video player already attached");
         return ESP_ERR_INVALID_STATE;
     }
+    /* INVALID_STATE means audio was attached by the caller; only undo our own attach. */
     esp_err_t ret = esp_audio_player_service_attach(player, NULL);
     if (ret != ESP_OK && ret != ESP_ERR_INVALID_STATE) {
         ESP_LOGE(TAG, "Failed to attach audio player: %s", esp_err_to_name(ret));
         return ret;
     }
+    bool audio_attached_here = (ret == ESP_OK);
+    esp_video_player_service_ctx_t *ctx = NULL;
 
-    void *pool = esp_player_service_get_pool(player);
-    if (pool != NULL) {
-        ret = vps_register_video_elements(pool);
-        if (ret != ESP_OK) {
-            ESP_LOGE(TAG, "Failed to register video elements: %s", esp_err_to_name(ret));
-            return ret;
+    /* Internal pool: register the default video elements. A caller-provided
+       pool (cfg->pool != NULL) is not modified; esp_video_render resolves
+       elements from the pool by capability. */
+    if (cfg == NULL || cfg->pool == NULL) {
+        void *pool = esp_player_service_get_pool(player);
+        if (pool != NULL) {
+            ret = vps_register_video_elements(pool);
+            if (ret != ESP_OK) {
+                ESP_LOGE(TAG, "Failed to register video elements: %s", esp_err_to_name(ret));
+                goto _rollback_audio;
+            }
         }
     }
 
-    esp_video_player_service_ctx_t *ctx = calloc(1, sizeof(*ctx));
+    ctx = calloc(1, sizeof(*ctx));
     if (ctx == NULL) {
         ESP_LOGE(TAG, "Failed to allocate video player context");
-        return ESP_ERR_NO_MEM;
+        ret = ESP_ERR_NO_MEM;
+        goto _rollback_audio;
     }
     ctx->player = player;
     ctx->render_fps = (cfg != NULL && cfg->render_fps != 0) ? cfg->render_fps
@@ -182,9 +206,15 @@ esp_err_t esp_video_player_service_attach(esp_player_service_t *player,
         ESP_LOGE(TAG, "Failed to set video deinit callback: %s", esp_err_to_name(ret));
         (void)ctx_list_take(player);
         free(ctx);
-        return ret;
+        goto _rollback_audio;
     }
     return ESP_OK;
+
+_rollback_audio:
+    if (audio_attached_here) {
+        (void)esp_audio_player_service_detach(player);
+    }
+    return ret;
 }
 
 esp_err_t esp_video_player_service_create(const esp_video_player_service_cfg_t *cfg,

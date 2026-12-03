@@ -26,9 +26,9 @@ extern "C" {
  *         There is exactly one video render installed on a service, and two ways
  *         to install it: this call (from a board LCD) or
  *         `esp_video_player_service_set_render()` (caller-built). Both take effect
- *         immediately and the later call replaces the earlier one, so
- *         `display_dev_name` NULL here means "no video" and drops whatever was
- *         installed.
+ *         immediately: `apply_setup` drops existing stream players and replaces
+ *         whatever was installed (`display_dev_name` NULL means "no video"), while
+ *         `set_render()` replaces the render when no stream has a player yet.
  *
  *         Audio: last audio apply_setup cache if present; otherwise the board DAC
  *         named by `audio_dev_name`.
@@ -71,13 +71,20 @@ typedef struct {
  *        the caller and is never destroyed by the service. Pass NULL to disable
  *        the video path.
  *
+ * @note  A stream player keeps the render it was built with, so a different
+ *        render is refused while any stream already has a player (for example
+ *        after `set_url` before the first start). Install the render before
+ *        `set_url`, or after `esp_service_stop()`, or use
+ *        `esp_video_player_service_apply_setup()`, which drops existing players.
+ *
  * @param[in]  service  Parent handle from video create or attach
  * @param[in]  render   Render to install; NULL disables the video path
  *
  * @return
  *       - ESP_OK                 On success
  *       - ESP_ERR_INVALID_ARG    If service is NULL
- *       - ESP_ERR_INVALID_STATE  If video is not attached, or the service is started
+ *       - ESP_ERR_INVALID_STATE  If video is not attached, the service is started, or a
+ *                                stream already has a player built on another render
  */
 esp_err_t esp_video_player_service_set_render(esp_player_service_t *service,
                                               esp_video_render_handle_t render);
@@ -96,6 +103,12 @@ esp_err_t esp_video_player_service_set_render(esp_player_service_t *service,
  * @note  `display_dev_name` requires the board LCD to be initialized already.
  *        LCD output rate comes from `esp_video_player_service_cfg_t::render_fps`
  *        at create.
+ *
+ * @note  Existing stream players are dropped (as by `esp_player_service_apply_setup()`),
+ *        so call `set_url` again afterwards. The new render is built before the
+ *        old one is released: on any error the previously installed video render
+ *        stays installed. An error from the parent setup step may still have
+ *        released the audio output; call this again to restore it.
  *
  * @param[in]  service  Parent handle from video create or attach
  * @param[in]  cfg      LCD / optional DAC configuration

@@ -75,7 +75,7 @@ ESP_ERROR_CHECK(esp_player_service_play(p, 0));
 
 ## 视频输出
 
-一个服务只有一个视频 render。两种安装方式都立即生效，**后调用的覆盖先调用的**：
+一个服务只有一个视频 render。两种安装方式都立即生效（`apply_setup()` 会丢弃已有流播放器并替换此前的 render，而 `set_render()` 需在各流尚无播放器时替换）：
 
 1. `apply_setup(.display_dev_name)`：从已初始化的板载 LCD 创建，服务持有并负责销毁
 2. `esp_video_player_service_set_render(handle)`：由调用方创建并持有，服务不销毁

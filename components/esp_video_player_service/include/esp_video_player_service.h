@@ -39,7 +39,9 @@ extern "C" {
 typedef struct {
     const char *name;            /*!< Service / scheduler name; NULL uses DEFAULT_NAME */
     uint8_t     max_stream_num;  /*!< Stream count; 0 uses DEFAULT_MAX_STREAM_NUM */
-    void       *pool;            /*!< Optional GMF pool; NULL uses the parent default audio pool */
+    void       *pool;            /*!< Optional GMF pool. NULL uses the parent default pool and
+                                      registers video elements into it; a caller-provided pool
+                                      is not modified and must already contain the elements */
     uint8_t     render_fps;      /*!< LCD output rate; 0 uses DEFAULT_RENDER_FPS */
 } esp_video_player_service_cfg_t;
 
@@ -83,6 +85,9 @@ esp_err_t esp_video_player_service_create(const esp_video_player_service_cfg_t *
  *
  *         Use after `esp_audio_player_service_create()` when adding a display.
  *         Do not call `esp_video_player_service_create()` on the same speaker.
+ *         When `cfg` or `cfg->pool` is NULL, default video elements are registered
+ *         into the parent pool; pass `cfg->pool` when the parent uses a caller-owned
+ *         pool so the pool is left unmodified.
  *
  * @param[in]  player  Parent player handle
  * @param[in]  cfg     Optional configuration; NULL uses defaults
@@ -91,7 +96,8 @@ esp_err_t esp_video_player_service_create(const esp_video_player_service_cfg_t *
  *       - ESP_OK                 On success
  *       - ESP_ERR_INVALID_ARG    If player is NULL
  *       - ESP_ERR_INVALID_STATE  If video is already attached
- *       - ESP_ERR_NO_MEM         If allocation fails
+ *       - ESP_ERR_NO_MEM         If allocation or video element registration fails
+ *       - ESP_FAIL               If a video element cannot be created
  *       - Others                 If audio attach or callback setup fails
  */
 esp_err_t esp_video_player_service_attach(esp_player_service_t *player,
