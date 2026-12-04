@@ -22,6 +22,10 @@
 
 static const char *TAG = "AUD_CAP_MCP";
 
+#define MCP_AUDIO_MIN_SAMPLE_RATE  8000
+#define MCP_AUDIO_MAX_SAMPLE_RATE  192000
+#define MCP_AUDIO_MAX_CHANNEL      8
+
 /* Reject a ".." segment so an MCP path cannot leave its directory. */
 static bool storage_path_ok(const char *path)
 {
@@ -47,16 +51,6 @@ static bool storage_path_ok(const char *path)
 }
 
 extern const uint8_t esp_audio_capture_service_mcp_json_start[] asm("_binary_esp_audio_capture_service_mcp_json_start");
-
-esp_err_t esp_audio_capture_service_mcp_schema_get(const char **out_schema)
-{
-    if (out_schema == NULL) {
-        ESP_LOGE(TAG, "Schema get failed: out_schema is NULL");
-        return ESP_ERR_INVALID_ARG;
-    }
-    *out_schema = (const char *)esp_audio_capture_service_mcp_json_start;
-    return ESP_OK;
-}
 
 static esp_capture_service_t *as_capture(esp_service_t *service)
 {
@@ -225,6 +219,10 @@ static bool parse_fourcc(const cJSON *item, uint32_t *out_value)
         return false;
     }
     const char *s = item->valuestring;
+    size_t len = strlen(s);
+    if (len == 0 || len > 4 || strspn(s, " ") == len) {
+        return false;
+    }
     char a = ' ';
     char b = ' ';
     char c = ' ';
@@ -243,6 +241,16 @@ static bool parse_fourcc(const cJSON *item, uint32_t *out_value)
     }
     *out_value = ((uint32_t)(uint8_t)a) | ((uint32_t)(uint8_t)b << 8) | ((uint32_t)(uint8_t)c << 16) | ((uint32_t)(uint8_t)d << 24);
     return true;
+}
+
+static bool sample_rate_is_valid(uint32_t sample_rate)
+{
+    return sample_rate >= MCP_AUDIO_MIN_SAMPLE_RATE && sample_rate <= MCP_AUDIO_MAX_SAMPLE_RATE;
+}
+
+static bool bits_per_sample_is_valid(uint16_t bits)
+{
+    return bits == 8 || bits == 16 || bits == 24 || bits == 32;
 }
 
 static const char *state_to_str_safe(esp_service_state_t state)
@@ -281,7 +289,8 @@ static esp_err_t tool_apply_setup(esp_capture_service_t *capture, const char *ar
 
     esp_audio_capture_service_setup_t setup = {0};
     setup.stream_num = (uint16_t)stream_num;
-    if (!json_get_optional_uint32(root, "fixed_src_sample_rate", 0, &setup.fixed_src_sample_rate)) {
+    if (!json_get_optional_uint32(root, "fixed_src_sample_rate", 0, &setup.fixed_src_sample_rate) ||
+        (setup.fixed_src_sample_rate != 0 && !sample_rate_is_valid(setup.fixed_src_sample_rate))) {
         cJSON_Delete(root);
         return ESP_ERR_INVALID_ARG;
     }
@@ -311,7 +320,9 @@ static esp_err_t tool_apply_setup(esp_capture_service_t *capture, const char *ar
         if (!json_get_optional_uint32(stream, "sample_rate", 16000, &sample_rate) ||
             !json_get_optional_uint16(stream, "bits_per_sample", 16, &bits) ||
             !json_get_optional_uint16(stream, "channel", 1, &channel) ||
-            !json_get_optional_uint32(stream, "bitrate", 0, &bitrate)) {
+            !json_get_optional_uint32(stream, "bitrate", 0, &bitrate) ||
+            !sample_rate_is_valid(sample_rate) || !bits_per_sample_is_valid(bits) ||
+            channel == 0 || channel > MCP_AUDIO_MAX_CHANNEL) {
             cJSON_Delete(root);
             return ESP_ERR_INVALID_ARG;
         }
@@ -532,6 +543,16 @@ static esp_err_t tool_get_status(esp_capture_service_t *capture, char *result, s
     }
     cJSON_Delete(out);
     return json_ret;
+}
+
+esp_err_t esp_audio_capture_service_mcp_schema_get(const char **out_schema)
+{
+    if (out_schema == NULL) {
+        ESP_LOGE(TAG, "Schema get failed: out_schema is NULL");
+        return ESP_ERR_INVALID_ARG;
+    }
+    *out_schema = (const char *)esp_audio_capture_service_mcp_json_start;
+    return ESP_OK;
 }
 
 esp_err_t esp_audio_capture_service_tool_invoke(esp_service_t *service, const esp_service_tool_t *tool,

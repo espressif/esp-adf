@@ -95,21 +95,26 @@ typedef struct {
  * @brief  Audio front-end configuration.
  */
 typedef struct {
-    const char *model_partition;  /*!< Model partition label, NULL uses default */
+    const char *model_partition;  /*!< Model partition label, NULL uses "model".
+                                       Must be a const or global string; it is not copied. */
     void       *models;           /*!< Optional preloaded model list */
     void       *afe_manager;      /*!< Optional esp_gmf_afe_manager_handle_t */
-    void       *pool;             /*!< Optional GMF pool, NULL creates internal pool on open */
+    void       *pool;             /*!< Optional GMF pool. NULL creates an internal pool and this
+                                       source registers elements into it. A caller-provided pool is
+                                       never modified; it must already contain the elements. */
 } esp_capture_service_ai_audio_src_afe_cfg_t;
 
 /**
  * @brief  AI audio feature configuration.
  *
  *         This config is cached by the audio capture service and forwarded to the
- *         internal AI source. It must be set before the capture service starts.
- *         It may be changed again after the capture service has stopped.
+ *         internal AI source. It may be set or reset while the capture service
+ *         is not running, including before the first start and again after stop.
  *
  * @note  `models`, `afe_manager`, and `pool` are caller-owned when provided.
- *         A create-time `esp_audio_capture_service_cfg_t::pool` (or video
+ *         A caller-provided pool is never given new elements. Register the
+ *         elements the enabled features need before start. A create-time
+ *         `esp_audio_capture_service_cfg_t::pool` (or video
  *         `esp_video_capture_service_cfg_t::pool`) is reused when `afe.pool` is
  *         NULL. The audio capture service / AI source only releases resources it
  *         creates internally. Low-level source open/close is paired by the
@@ -126,8 +131,15 @@ typedef struct {
 /**
  * @brief  Set enabled AI audio features and their configuration.
  *
+ *         Allowed while the service is not running. A feature_mask of 0 clears
+ *         the AI features. apply_setup then selects the AI source when the mask
+ *         is non-zero and the codec source when the mask is 0, unless it was
+ *         given an explicit audio source. Call apply_setup again after changing
+ *         the mask.
+ *
  * @param[in]  capture       Audio capture service handle.
  * @param[in]  feature_mask  Bitwise OR of ESP_AUDIO_CAPTURE_SERVICE_AI_FEATURE_* values.
+ *                           0 resets the features.
  * @param[in]  feature_cfg   Optional AI feature configuration.
  *
  * @return
@@ -237,8 +249,9 @@ esp_err_t esp_capture_service_ai_audio_src_enable_dump(esp_capture_service_t *ca
  * @brief  Set ALC channel gain on the AI audio source.
  *
  *         Call this before the capture service is started. The gain is cached
- *         and applied when the AI source starts. Setting the same channel again
- *         overwrites the cached value.
+ *         and applied every time the AI source starts, so it persists across
+ *         stop/start cycles. Setting the same channel again overwrites the
+ *         cached value.
  *
  * @param[in]  capture  Audio capture service handle.
  * @param[in]  channel  Target channel index.
@@ -316,6 +329,7 @@ esp_err_t esp_capture_service_ai_audio_src_trigger_sleep(esp_capture_service_t *
  *       - Others                 If the AFE command failed
  */
 esp_err_t esp_capture_service_ai_audio_src_keep_awake(esp_capture_service_t *capture, bool enable);
+
 #ifdef __cplusplus
 }
 #endif  /* __cplusplus */

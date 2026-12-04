@@ -25,7 +25,9 @@ extern "C" {
 typedef struct {
     const char *service_name;    /*!< Service name for scheduler / manager; NULL uses ESP_AUDIO_CAPTURE_SERVICE_NAME */
     const char *dev_name;        /*!< Board manager audio ADC device name; NULL uses the default audio ADC */
-    void       *pool;            /*!< Optional GMF pool for AI audio; NULL creates an internal pool on open */
+    void       *pool;            /*!< Optional GMF pool for AI audio. NULL creates an internal pool
+                                      and the source registers elements into it. A caller-provided
+                                      pool is never modified; it must already contain the elements. */
     uint16_t    max_stream_num;  /*!< Maximum output streams; 0 uses 1 */
 } esp_audio_capture_service_cfg_t;
 

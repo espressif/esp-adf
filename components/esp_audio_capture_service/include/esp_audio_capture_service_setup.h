@@ -50,6 +50,16 @@ typedef struct {
 /**
  * @brief  Configure audio source, streams, and optional muxers.
  *
+ * @note  The setup is not rolled back on failure. If an error is returned after the
+ *        capture backend has been applied (e.g. pinning the fixed source sample rate
+ *        or disabling a stream fails), the capture may be left with a partially
+ *        applied configuration. Do not start the service in that case; call this
+ *        function again (which tears down and recreates the capture state) or
+ *        destroy the service. When `audio_src` is NULL, this function selects
+ *        the AI source if the feature mask is non-zero and the codec source
+ *        if the mask is 0. Set or reset the features while the service is not
+ *        running, then call this function again so the next start uses that source.
+ *
  * @param[in]  capture  Audio capture service handle.
  * @param[in]  cfg      Audio capture setup configuration.
  *

@@ -99,7 +99,8 @@ typedef struct {
     esp_ai_audio_feature_t                          features;
     esp_capture_audio_info_t                        input_info;
     esp_capture_service_ai_audio_src_feature_cfg_t  runtime_cfg;
-    const char                                     *model_partition;
+    const char                                     *model_partition;  /* Not copied. Const or global.
+                                                                       NULL means "model". */
     void                                           *models;
     void                                           *afe_manager;
     afe_config_t                                   *afe_cfg;
@@ -139,8 +140,9 @@ typedef struct {
     /* state */
     bool                                            opened;
     bool                                            started;
-    uint64_t                                        frames;
-    bool                                            is_error;
+    uint64_t                                        pcm_bytes;  /* Bytes delivered; PTS is derived from this total */
+    /* Set by pipe_evt() from the pipeline task, read by a_read() */
+    volatile bool                                   is_error;
 } ai_audio_src_t;
 
 /* ---- helpers ---- */
@@ -477,6 +479,18 @@ static esp_gmf_err_t pipe_evt(esp_gmf_event_pkt_t *pkt, void *ctx)
     return ESP_GMF_ERR_OK;
 }
 
+static bool element_has_cap(esp_gmf_element_handle_t el, uint64_t cc)
+{
+    const esp_gmf_cap_t *caps = NULL;
+    esp_gmf_element_get_caps(el, &caps);
+    for (; caps; caps = caps->next) {
+        if (caps->cap_eightcc == cc) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static const char *tag_by_caps(esp_gmf_pool_handle_t pool, uint64_t cc)
 {
     const void *it = NULL;
@@ -529,29 +543,29 @@ static void apply_runtime_defaults(ai_audio_src_t *s)
     }
 }
 
-static esp_err_t validate_features(ai_audio_src_t *s)
+static esp_err_t validate_features(esp_ai_audio_feature_t features)
 {
-    if (f_has(s->features, ESP_AI_AUDIO_FEATURE_DOA) && !doa_enabled()) {
+    if (f_has(features, ESP_AI_AUDIO_FEATURE_DOA) && !doa_enabled()) {
         ESP_LOGE(TAG, "DOA feature requested but DOA element is disabled");
         return ESP_ERR_NOT_SUPPORTED;
     }
-    if (f_has(s->features, ESP_AI_AUDIO_FEATURE_VAD) && !vad_enabled()) {
+    if (f_has(features, ESP_AI_AUDIO_FEATURE_VAD) && !vad_enabled()) {
         ESP_LOGE(TAG, "VAD feature requested but VAD support is disabled");
         return ESP_ERR_NOT_SUPPORTED;
     }
-    if (f_has(s->features, ESP_AI_AUDIO_FEATURE_NS) && !ns_enabled()) {
+    if (f_has(features, ESP_AI_AUDIO_FEATURE_NS) && !ns_enabled()) {
         ESP_LOGE(TAG, "NS feature requested but NS support is disabled");
         return ESP_ERR_NOT_SUPPORTED;
     }
-    if (needs_afe(s->features) && !afe_enabled()) {
+    if (needs_afe(features) && !afe_enabled()) {
         ESP_LOGE(TAG, "Feature combination requires compact AFE but AFE is disabled");
         return ESP_ERR_NOT_SUPPORTED;
     }
-    if (f_has(s->features, ESP_AI_AUDIO_FEATURE_AEC) && !aec_enabled() && !afe_enabled()) {
+    if (f_has(features, ESP_AI_AUDIO_FEATURE_AEC) && !aec_enabled() && !afe_enabled()) {
         ESP_LOGE(TAG, "AEC feature requested but AEC and AFE elements are disabled");
         return ESP_ERR_NOT_SUPPORTED;
     }
-    if (f_has(s->features, ESP_AI_AUDIO_FEATURE_WN) && !wn_enabled() && !afe_enabled()) {
+    if (f_has(features, ESP_AI_AUDIO_FEATURE_WN) && !wn_enabled() && !afe_enabled()) {
         ESP_LOGE(TAG, "WN feature requested but WN and AFE elements are disabled");
         return ESP_ERR_NOT_SUPPORTED;
     }
@@ -593,17 +607,23 @@ static void config_afe(esp_gmf_element_handle_t el, ai_audio_src_t *s)
     if (s->models) {
         cfg->models = s->models;
     }
+    /* The pool template may outlive the AFE manager it was created with
+       (external pool across close/open), so always bind the current one. */
+    if (s->afe_manager) {
+        cfg->afe_manager = s->afe_manager;
+    }
     cfg->event_cb = afe_event_cb;
     cfg->event_ctx = s;
 }
 
-static void config_doa(esp_gmf_element_handle_t el, ai_audio_src_t *s)
+static void config_doa(esp_gmf_element_handle_t el, ai_audio_src_t *s, uint32_t sample_rate)
 {
     esp_ai_audio_wrapper_doa_cfg_t *cfg = (esp_ai_audio_wrapper_doa_cfg_t *)OBJ_GET_CFG(el);
     if (!cfg) {
         return;
     }
-    cfg->sample_rate = s->input_info.sample_rate;
+    /* DOA sees the rate at its position in the pipeline (after rate_cvt when present) */
+    cfg->sample_rate = sample_rate;
     cfg->input_format = input_format_or_default(s->mic_layout);
     cfg->resolution = s->runtime_cfg.doa.resolution;
     cfg->d_mics = s->runtime_cfg.doa.mic_distance;
@@ -617,7 +637,7 @@ static int load_models_in_ram(void *arg)
 {
     ai_audio_src_t *s = (ai_audio_src_t *)arg;
     if (s->models == NULL) {
-        s->models = esp_srmodel_init(s->model_partition);
+        s->models = esp_srmodel_init(s->model_partition ? s->model_partition : "model");
         s->models_owned = s->models != NULL;
         if (s->models == NULL) {
             ESP_LOGW(TAG, "No SR model loaded from partition '%s'",
@@ -754,6 +774,38 @@ static void clear_internal_runtime(ai_audio_src_t *s)
     s->elements_registered = false;
 }
 
+/* Registers into the pool this source created. An external pool is not modified:
+   its elements are already registered, and destroying that pool is the caller's job.
+   The helper always consumes @el: the pool owns it on success, otherwise it is deleted. */
+static esp_gmf_err_t pool_register_owned_element(ai_audio_src_t *s, esp_gmf_element_handle_t el)
+{
+    if (!s->pool_owned) {
+        const char *tag = OBJ_GET_TAG(el);
+        ESP_LOGE(TAG, "Element %s is missing from the external pool", tag ? tag : "?");
+        esp_gmf_obj_delete(el);
+        return ESP_GMF_ERR_NOT_FOUND;
+    }
+    esp_gmf_err_t ret = esp_gmf_pool_register_element((esp_gmf_pool_handle_t)s->pool, el, NULL);
+    if (ret != ESP_GMF_ERR_OK) {
+        ESP_LOGE(TAG, "Register element %s failed: %d", OBJ_GET_TAG(el) ? OBJ_GET_TAG(el) : "?", ret);
+        esp_gmf_obj_delete(el);
+    }
+    return ret;
+}
+
+/* Add a freshly initialised element (init_ret/el from its *_init call) to the pool. */
+static esp_err_t pool_add_new_element(ai_audio_src_t *s, const char *name, esp_gmf_err_t init_ret, esp_gmf_obj_handle_t el)
+{
+    if (init_ret != ESP_GMF_ERR_OK || el == NULL) {
+        ESP_LOGE(TAG, "Init element %s failed: %d", name, init_ret);
+        return ESP_FAIL;
+    }
+    if (pool_register_owned_element(s, (esp_gmf_element_handle_t)el) != ESP_GMF_ERR_OK) {
+        return ESP_FAIL;
+    }
+    return ESP_OK;
+}
+
 static esp_gmf_err_t ensure_afe_element(ai_audio_src_t *s)
 {
     if (!s || !needs_afe(s->features)) {
@@ -766,6 +818,15 @@ static esp_gmf_err_t ensure_afe_element(ai_audio_src_t *s)
     if (!s->afe_manager) {
         return ESP_GMF_ERR_FAIL;
     }
+    /* External pool: do not add an element. The caller's pool must already have AFE. */
+    if (!s->pool_owned) {
+        if (tag_by_caps((esp_gmf_pool_handle_t)s->pool, ESP_GMF_CAPS_AUDIO_VAD) == NULL &&
+            tag_by_caps((esp_gmf_pool_handle_t)s->pool, ESP_GMF_CAPS_AUDIO_NS) == NULL) {
+            ESP_LOGE(TAG, "AFE element is missing from the external pool");
+            return ESP_GMF_ERR_NOT_FOUND;
+        }
+        return ESP_GMF_ERR_OK;
+    }
     if (s->afe_el_registered) {
         return ESP_GMF_ERR_OK;
     }
@@ -775,9 +836,8 @@ static esp_gmf_err_t ensure_afe_element(ai_audio_src_t *s)
     if (ret != ESP_GMF_ERR_OK) {
         return ret;
     }
-    ret = esp_gmf_pool_register_element(s->pool, (esp_gmf_element_handle_t)ael, NULL);
+    ret = pool_register_owned_element(s, (esp_gmf_element_handle_t)ael);
     if (ret != ESP_GMF_ERR_OK) {
-        esp_gmf_obj_delete(ael);
         return ret;
     }
     s->afe_el_registered = true;
@@ -800,15 +860,23 @@ static esp_err_t ensure_pool_and_elements(ai_audio_src_t *s)
     }
     const char *input_format = input_format_or_default(s->mic_layout);
 
+    /* Owned pool is destroyed with the source, so a later open registers into a new pool.
+       An external pool must already contain the elements; registering here would add duplicates. */
+    if (!s->pool_owned) {
+        s->elements_registered = true;
+        return ESP_OK;
+    }
     esp_ae_rate_cvt_cfg_t rc = DEFAULT_ESP_GMF_RATE_CVT_CONFIG();
     esp_gmf_obj_handle_t rel = NULL;
-    if (esp_gmf_rate_cvt_init(&rc, &rel) == ESP_GMF_ERR_OK) {
-        esp_gmf_pool_register_element(s->pool, (esp_gmf_element_handle_t)rel, NULL);
+    esp_gmf_err_t init_ret = esp_gmf_rate_cvt_init(&rc, &rel);
+    if (pool_add_new_element(s, "rate_cvt", init_ret, rel) != ESP_OK) {
+        return ESP_FAIL;
     }
     esp_ae_alc_cfg_t ac = DEFAULT_ESP_GMF_ALC_CONFIG();
     esp_gmf_element_handle_t alc_el = NULL;
-    if (esp_gmf_alc_init(&ac, &alc_el) == ESP_GMF_ERR_OK) {
-        esp_gmf_pool_register_element(s->pool, alc_el, NULL);
+    init_ret = esp_gmf_alc_init(&ac, &alc_el);
+    if (pool_add_new_element(s, "alc", init_ret, alc_el) != ESP_OK) {
+        return ESP_FAIL;
     }
 
 #if CONFIG_ESP_AUDIO_CAPTURE_SERVICE_AI_SRC_AEC_SUPPORT
@@ -820,8 +888,9 @@ static esp_err_t ensure_pool_and_elements(ai_audio_src_t *s)
             .input_format = (char *)input_format,
         };
         esp_gmf_obj_handle_t el = NULL;
-        if (esp_gmf_aec_init(&acfg, &el) == ESP_GMF_ERR_OK) {
-            esp_gmf_pool_register_element(s->pool, (esp_gmf_element_handle_t)el, NULL);
+        init_ret = esp_gmf_aec_init(&acfg, &el);
+        if (pool_add_new_element(s, "aec", init_ret, el) != ESP_OK) {
+            return ESP_FAIL;
         }
     }
 #endif  /* CONFIG_ESP_AUDIO_CAPTURE_SERVICE_AI_SRC_AEC_SUPPORT */
@@ -838,8 +907,9 @@ static esp_err_t ensure_pool_and_elements(ai_audio_src_t *s)
             .ctx = s->doa_ctx,
         };
         esp_gmf_obj_handle_t el = NULL;
-        if (esp_ai_audio_wrapper_doa_init(&dcfg, &el) == ESP_GMF_ERR_OK) {
-            esp_gmf_pool_register_element(s->pool, (esp_gmf_element_handle_t)el, NULL);
+        init_ret = esp_ai_audio_wrapper_doa_init(&dcfg, &el);
+        if (pool_add_new_element(s, "doa", init_ret, el) != ESP_OK) {
+            return ESP_FAIL;
         }
     }
 #endif  /* CONFIG_ESP_AUDIO_CAPTURE_SERVICE_AI_SRC_DOA_SUPPORT */
@@ -857,8 +927,9 @@ static esp_err_t ensure_pool_and_elements(ai_audio_src_t *s)
             .user_ctx = s,
         };
         esp_gmf_element_handle_t el = NULL;
-        if (esp_gmf_wn_init(&wcfg, &el) == ESP_GMF_ERR_OK) {
-            esp_gmf_pool_register_element(s->pool, el, NULL);
+        init_ret = esp_gmf_wn_init(&wcfg, &el);
+        if (pool_add_new_element(s, "wn", init_ret, el) != ESP_OK) {
+            return ESP_FAIL;
         }
     }
 #endif  /* CONFIG_ESP_AUDIO_CAPTURE_SERVICE_AI_SRC_WN_SUPPORT */
@@ -880,7 +951,7 @@ static esp_err_t build_pipeline(ai_audio_src_t *s)
         bool alc_added = false;
         const char *alc_tag = tag_by_caps(s->pool, ESP_GMF_CAPS_AUDIO_ALC);
         if (alc_tag && s->input_info.sample_rate < AI_AUDIO_OUT_RATE) {
-            names[n++] = "aud_alc";
+            names[n++] = alc_tag;
             alc_added = true;
         }
         bool need_rs = (s->input_info.sample_rate != AI_AUDIO_OUT_RATE);
@@ -894,24 +965,35 @@ static esp_err_t build_pipeline(ai_audio_src_t *s)
     }
 
     if (f_has(s->features, ESP_AI_AUDIO_FEATURE_DOA)) {
-        if (tag_by_caps(s->pool, ESP_GMF_CAPS_AUDIO_DOA)) {
-            names[n++] = "ai_doa";
-        } else {
+        const char *doa_tag = tag_by_caps(s->pool, ESP_GMF_CAPS_AUDIO_DOA);
+        if (doa_tag == NULL) {
             return ESP_ERR_NOT_SUPPORTED;
         }
+        names[n++] = doa_tag;
     }
 
     if (needs_afe(s->features)) {
-        if (tag_by_caps(s->pool, ESP_GMF_CAPS_AUDIO_VAD) || tag_by_caps(s->pool, ESP_GMF_CAPS_AUDIO_NS)) {
-            names[n++] = "ai_afe";
-        } else {
+        const char *afe_tag = tag_by_caps(s->pool, ESP_GMF_CAPS_AUDIO_VAD);
+        if (afe_tag == NULL) {
+            afe_tag = tag_by_caps(s->pool, ESP_GMF_CAPS_AUDIO_NS);
+        }
+        if (afe_tag == NULL) {
             return ESP_ERR_NOT_SUPPORTED;
         }
+        names[n++] = afe_tag;
     } else if (f_has(s->features, ESP_AI_AUDIO_FEATURE_AEC)) {
-        names[n++] = "ai_aec";
+        const char *aec_tag = tag_by_caps(s->pool, ESP_GMF_CAPS_AUDIO_AEC);
+        if (aec_tag == NULL) {
+            return ESP_ERR_NOT_SUPPORTED;
+        }
+        names[n++] = aec_tag;
     }
     if (f_has(s->features, ESP_AI_AUDIO_FEATURE_WN) && !needs_afe(s->features)) {
-        names[n++] = "ai_wn";
+        const char *wn_tag = tag_by_caps(s->pool, ESP_GMF_CAPS_AUDIO_WWE);
+        if (wn_tag == NULL) {
+            return ESP_ERR_NOT_SUPPORTED;
+        }
+        names[n++] = wn_tag;
     }
 
     if (n == 0) {
@@ -929,24 +1011,46 @@ static esp_err_t build_pipeline(ai_audio_src_t *s)
     esp_gmf_port_handle_t ip = NEW_ESP_GMF_PORT_IN_BLOCK(src_acquire, src_release, NULL, s, 2048, 20);
     esp_gmf_port_handle_t op = NEW_ESP_GMF_PORT_OUT_BLOCK(sink_acquire, sink_release, NULL, s, 0, ESP_GMF_MAX_DELAY);
     if (!ip || !op) {
+        if (ip) {
+            esp_gmf_port_deinit(ip);
+        }
+        if (op) {
+            esp_gmf_port_deinit(op);
+        }
         esp_gmf_pipeline_destroy(s->pipeline);
         s->pipeline = NULL;
         return ESP_FAIL;
     }
     esp_gmf_element_handle_t head = NULL;
     esp_gmf_pipeline_get_head_el(s->pipeline, &head);
-    esp_gmf_element_register_in_port(head, ip);
-    esp_gmf_element_register_out_port(s->pipeline->last_el, op);
+    /* A port is owned by its element only after a successful registration. */
+    r = esp_gmf_element_register_in_port(head, ip);
+    if (r != ESP_GMF_ERR_OK) {
+        esp_gmf_port_deinit(ip);
+    } else {
+        r = esp_gmf_element_register_out_port(s->pipeline->last_el, op);
+    }
+    if (r != ESP_GMF_ERR_OK) {
+        ESP_LOGE(TAG, "pipeline port register: %d", r);
+        esp_gmf_port_deinit(op);
+        esp_gmf_pipeline_destroy(s->pipeline);
+        s->pipeline = NULL;
+        return ESP_FAIL;
+    }
 
     /* ---- Configure each element from head to tail ---- */
     const void *it = NULL;
     esp_gmf_element_handle_t el = NULL;
+    uint32_t cur_rate = s->input_info.sample_rate;
     while (esp_gmf_pipeline_iterate_element(s->pipeline, &it, &el) == ESP_GMF_ERR_OK) {
         const char *tag = OBJ_GET_TAG(el);
         if (!tag) {
             continue;
         }
-        if (strstr(tag, "rate_cvt") || strstr(tag, "resample") || strstr(tag, "rate")) {
+        /* Caps identify the element. AFE publishes VAD and NS (and also AEC / WakeNet),
+           so those are tested before the single-purpose caps. strstr covers an element
+           whose cap is unset, and AFE when the tag is the only signal. */
+        if (element_has_cap(el, ESP_GMF_CAPS_AUDIO_RATE_CONVERT)) {
             esp_ae_rate_cvt_cfg_t *rc = (esp_ae_rate_cvt_cfg_t *)OBJ_GET_CFG(el);
             if (rc) {
                 rc->src_rate = s->input_info.sample_rate;
@@ -954,15 +1058,34 @@ static esp_err_t build_pipeline(ai_audio_src_t *s)
                 rc->bits_per_sample = AI_AUDIO_OUT_BITS;
                 rc->channel = s->input_info.channel;
             }
+            cur_rate = AI_AUDIO_OUT_RATE;
+        } else if (element_has_cap(el, ESP_GMF_CAPS_AUDIO_VAD) || element_has_cap(el, ESP_GMF_CAPS_AUDIO_NS)) {
+            config_afe(el, s);
+            s->afe_el = el;
+        } else if (element_has_cap(el, ESP_GMF_CAPS_AUDIO_AEC)) {
+            config_aec(el, s);
+        } else if (element_has_cap(el, ESP_GMF_CAPS_AUDIO_WWE)) {
+            config_wn(el, s);
+        } else if (element_has_cap(el, ESP_GMF_CAPS_AUDIO_DOA)) {
+            config_doa(el, s, cur_rate);
+        } else if (strstr(tag, "afe")) {
+            config_afe(el, s);
+            s->afe_el = el;
+        } else if (strstr(tag, "rate_cvt") || strstr(tag, "resample") || strstr(tag, "rate")) {
+            esp_ae_rate_cvt_cfg_t *rc = (esp_ae_rate_cvt_cfg_t *)OBJ_GET_CFG(el);
+            if (rc) {
+                rc->src_rate = s->input_info.sample_rate;
+                rc->dest_rate = AI_AUDIO_OUT_RATE;
+                rc->bits_per_sample = AI_AUDIO_OUT_BITS;
+                rc->channel = s->input_info.channel;
+            }
+            cur_rate = AI_AUDIO_OUT_RATE;
         } else if (strstr(tag, "aec")) {
             config_aec(el, s);
         } else if (strstr(tag, "wn") || strstr(tag, "wakenet")) {
             config_wn(el, s);
-        } else if (strstr(tag, "afe")) {
-            config_afe(el, s);
-            s->afe_el = el;
         } else if (strstr(tag, "doa")) {
-            config_doa(el, s);
+            config_doa(el, s, cur_rate);
         }
     }
 
@@ -1102,7 +1225,9 @@ static esp_capture_err_t a_negotiate(esp_capture_audio_src_if_t *b, esp_capture_
     s->input_info.channel = layout_channels ? layout_channels : 1;
 
     out->format_id = AI_AUDIO_CODEC_PCM;
-    out->sample_rate = AI_AUDIO_OUT_RATE;
+    /* Enabled features build a resample path to AI_AUDIO_OUT_RATE. With no
+       features the read path returns the ADC rate unchanged. */
+    out->sample_rate = (s->features != ESP_AI_AUDIO_FEATURE_NONE) ? AI_AUDIO_OUT_RATE : sample_rate;
     out->bits_per_sample = AI_AUDIO_OUT_BITS;
     out->channel = ai_output_channel_count(s, s->input_info.channel);
     s->out_info = *out;
@@ -1164,6 +1289,29 @@ static esp_err_t cache_setting(ai_audio_src_t *s, const ai_audio_setting_t *sett
     return ESP_OK;
 }
 
+/* Prefer the ALC capability so a caller-owned pool can use its own tag.
+   Fall back to the tag when the element did not publish that capability. */
+static esp_gmf_element_handle_t pipeline_alc_element(esp_gmf_pipeline_handle_t pipeline)
+{
+    const void *it = NULL;
+    esp_gmf_element_handle_t el = NULL;
+    esp_gmf_element_handle_t by_tag = NULL;
+    if (pipeline == NULL) {
+        return NULL;
+    }
+    while (esp_gmf_pipeline_iterate_element(pipeline, &it, &el) == ESP_GMF_ERR_OK) {
+        const char *tag = OBJ_GET_TAG(el);
+        if (element_has_cap(el, ESP_GMF_CAPS_AUDIO_ALC)) {
+            return el;
+        }
+        if (by_tag == NULL && tag != NULL &&
+            (strcmp(tag, "aud_alc") == 0 || strstr(tag, "alc") != NULL)) {
+            by_tag = el;
+        }
+    }
+    return by_tag;
+}
+
 static esp_err_t apply_setting(ai_audio_src_t *s, const ai_audio_setting_t *setting)
 {
     if (s == NULL || setting == NULL) {
@@ -1171,8 +1319,7 @@ static esp_err_t apply_setting(ai_audio_src_t *s, const ai_audio_setting_t *sett
     }
     switch (setting->type) {
         case AI_AUDIO_SETTING_ALC_GAIN: {
-            esp_gmf_element_handle_t el = NULL;
-            esp_gmf_pipeline_get_el_by_name(s->pipeline, "aud_alc", &el);
+            esp_gmf_element_handle_t el = pipeline_alc_element(s->pipeline);
             if (el == NULL ||
                 esp_gmf_audio_param_set_alc_channel_gain(el, setting->data.alc_gain.channel,
                                                          setting->data.alc_gain.gain) != ESP_GMF_ERR_OK) {
@@ -1223,6 +1370,7 @@ static esp_capture_err_t a_start(esp_capture_audio_src_if_t *b)
     if (s->started) {
         return ESP_CAPTURE_ERR_OK;
     }
+    s->is_error = false;
     /* Capture negotiates before start; defaults cover direct/unit use. */
     ensure_input_info_defaults(s);
     if (ensure_pool_and_elements(s) != ESP_OK) {
@@ -1239,6 +1387,9 @@ static esp_capture_err_t a_start(esp_capture_audio_src_if_t *b)
                                           .bits_per_sample = s->input_info.bits_per_sample,
                                           .channel = s->input_info.channel};
         if (esp_codec_dev_open(s->record_handle, &di) != ESP_OK) {
+            ESP_LOGE(TAG, "Failed to open record codec device");
+            /* The pipeline and its task already exist; release them now. */
+            a_stop(b);
             return ESP_CAPTURE_ERR_INTERNAL;
         }
     }
@@ -1260,8 +1411,43 @@ static esp_capture_err_t a_start(esp_capture_audio_src_if_t *b)
     }
 
     s->started = true;
-    s->frames = 0;
+    s->pcm_bytes = 0;
     return ESP_CAPTURE_ERR_OK;
+}
+
+/* PTS in milliseconds from the bytes delivered so far.
+   Dividing each frame drops the remainder, so 44100 Hz drifts. The remainder stays in total_bytes. */
+static uint32_t pcm_pts_ms(uint32_t sample_rate, uint8_t channels, uint8_t bits, uint64_t total_bytes)
+{
+    uint64_t bytes_per_sec = (uint64_t)sample_rate * (channels ? channels : 1) * (bits / 8);
+    if (bytes_per_sec == 0) {
+        return 0;
+    }
+    return (uint32_t)((total_bytes * 1000) / bytes_per_sec);
+}
+
+/* Fill dst from the ring until want bytes arrive or total_timeout elapses. */
+static size_t read_up_to(RingbufHandle_t rb, uint8_t *dst, size_t want, TickType_t total_timeout)
+{
+    size_t got = 0;
+    TickType_t begin = xTaskGetTickCount();
+    while (got < want) {
+        TickType_t elapsed = xTaskGetTickCount() - begin;
+        if (elapsed >= total_timeout) {
+            break;
+        }
+        size_t item_size = 0;
+        uint8_t *item = (uint8_t *)xRingbufferReceiveUpTo(rb, &item_size, total_timeout - elapsed, want - got);
+        if (item == NULL) {
+            break;
+        }
+        if (item_size > 0) {
+            memcpy(dst + got, item, item_size);
+            got += item_size;
+        }
+        vRingbufferReturnItem(rb, item);
+    }
+    return got;
 }
 
 static esp_capture_err_t a_read(esp_capture_audio_src_if_t *b, esp_capture_stream_frame_t *f)
@@ -1271,17 +1457,28 @@ static esp_capture_err_t a_read(esp_capture_audio_src_if_t *b, esp_capture_strea
         return ESP_CAPTURE_ERR_INTERNAL;
     }
     if (s->out_rb) {
-        size_t item_size = 0;
-        uint8_t *item = (uint8_t *)xRingbufferReceiveUpTo(s->out_rb, &item_size, pdMS_TO_TICKS(500), f->size);
-        if (item == NULL || item_size == 0) {
+        /* Keep receiving until the requested frame is full; only a timeout yields a short frame.
+           PTS is milliseconds of audio actually delivered. */
+        if (f->size <= 0) {
+            return ESP_CAPTURE_ERR_INVALID_ARG;
+        }
+        size_t got = read_up_to(s->out_rb, f->data, (size_t)f->size, pdMS_TO_TICKS(500));
+        if (got == 0) {
+            /* A pipeline that stopped on error never produces data again;
+               report it instead of an endlessly retried timeout. */
+            if (s->is_error) {
+                ESP_LOGE(TAG, "AI pipeline stopped on error");
+                return ESP_CAPTURE_ERR_INTERNAL;
+            }
             return ESP_CAPTURE_ERR_TIMEOUT;
         }
-        memcpy(f->data, item, item_size);
-        vRingbufferReturnItem(s->out_rb, item);
-        f->size = item_size;
+        f->size = (int)got;
         f->stream_type = ESP_CAPTURE_STREAM_TYPE_AUDIO;
-        f->pts = (uint32_t)(s->frames * 20000);
-        s->frames++;
+        /* PTS is the start of this frame. Add the bytes after that so the next frame
+           keeps a remainder that 44100 Hz cannot express as a whole millisecond. */
+        f->pts = pcm_pts_ms(AI_AUDIO_OUT_RATE, ai_output_channel_count(s, s->input_info.channel),
+                            AI_AUDIO_OUT_BITS, s->pcm_bytes);
+        s->pcm_bytes += got;
         return ESP_CAPTURE_ERR_OK;
     }
     /* Fallback: direct read for pass-through tests or no-feature source. */
@@ -1292,8 +1489,9 @@ static esp_capture_err_t a_read(esp_capture_audio_src_if_t *b, esp_capture_strea
         }
         f->size = r;
         f->stream_type = ESP_CAPTURE_STREAM_TYPE_AUDIO;
-        f->pts = (uint32_t)(s->frames * 20000);
-        s->frames++;
+        f->pts = pcm_pts_ms(s->input_info.sample_rate, s->input_info.channel,
+                            s->input_info.bits_per_sample, s->pcm_bytes);
+        s->pcm_bytes += (uint64_t)r;
         return ESP_CAPTURE_ERR_OK;
     }
     return ESP_CAPTURE_ERR_INTERNAL;
@@ -1339,7 +1537,6 @@ static esp_capture_err_t a_close(esp_capture_audio_src_if_t *b)
     }
     a_stop(b);
     clear_internal_runtime(s);
-    clear_settings(s);
     if (s->read_buf) {
         esp_gmf_oal_free(s->read_buf);
         s->read_buf = NULL;
@@ -1532,15 +1729,27 @@ esp_capture_err_t esp_ai_audio_set_feature(esp_capture_audio_src_if_t *src,
     if (cfg != NULL) {
         runtime_cfg = *cfg;
     }
+    /* Caller keeps this string alive (const or global). NULL selects the default label. */
     const char *model_partition = runtime_cfg.afe.model_partition ? runtime_cfg.afe.model_partition : "model";
     void *models = runtime_cfg.afe.models;
     void *afe_manager = runtime_cfg.afe.afe_manager;
     void *pool = runtime_cfg.afe.pool;
 
+    /* Validate before touching the source so a rejected request keeps the
+       previous configuration (the service layer also keeps its cached one). */
+    if (validate_features(features) != ESP_OK) {
+        return ESP_CAPTURE_ERR_NOT_SUPPORTED;
+    }
+    if (f_has(features, ESP_AI_AUDIO_FEATURE_DOA) &&
+        validate_doa_layout(input_format_or_default(s->mic_layout)) != ESP_CAPTURE_ERR_OK) {
+        return ESP_CAPTURE_ERR_NOT_SUPPORTED;
+    }
+
     clear_internal_runtime(s);
+    s->model_partition = model_partition;
     s->features = features;
     s->runtime_cfg = runtime_cfg;
-    s->model_partition = model_partition;
+    s->runtime_cfg.afe.model_partition = s->model_partition;
     s->models = models;
     s->afe_manager = afe_manager;
     /* Keep create-time / external pool when afe.pool is not provided. */
@@ -1552,13 +1761,6 @@ esp_capture_err_t esp_ai_audio_set_feature(esp_capture_audio_src_if_t *src,
         s->input_info.channel = channel_count_in_format(input_format_or_default(s->mic_layout));
     }
     s->input_info.format_id = ESP_CAPTURE_FMT_ID_PCM;
-    if (validate_features(s) != ESP_OK) {
-        return ESP_CAPTURE_ERR_NOT_SUPPORTED;
-    }
-    if (f_has(s->features, ESP_AI_AUDIO_FEATURE_DOA) &&
-        validate_doa_layout(input_format_or_default(s->mic_layout)) != ESP_CAPTURE_ERR_OK) {
-        return ESP_CAPTURE_ERR_NOT_SUPPORTED;
-    }
     return ESP_CAPTURE_ERR_OK;
 }
 
@@ -1584,8 +1786,23 @@ esp_capture_audio_src_if_t *esp_ai_audio_new_src(esp_ai_audio_src_cfg_t *cfg)
     s->record_handle = cfg->record_handle;
     s->mic_layout = cfg->mic_layout;
     s->service_name = cfg->service_name ? cfg->service_name : ESP_AUDIO_CAPTURE_SERVICE_NAME;
-    s->model_partition = "model";
     s->pool = cfg->pool;
 
     return &s->base;
+}
+
+void esp_ai_audio_destroy_src(esp_capture_audio_src_if_t *src)
+{
+    ai_audio_src_t *s = (ai_audio_src_t *)src;
+    if (!s) {
+        return;
+    }
+    /* Cached settings live as long as the source object, not one open/close cycle. */
+    clear_settings(s);
+    /* Close a dump file left open when the source is destroyed without a close */
+    if (s->dump_file != NULL) {
+        fclose(s->dump_file);
+        s->dump_file = NULL;
+    }
+    free(s);
 }
