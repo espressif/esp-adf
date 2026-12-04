@@ -15,6 +15,7 @@
 #include "esp_fourcc.h"
 #include "esp_log.h"
 #include "esp_media_dummy_service.h"
+#include "esp_media_provider.h"
 #include "esp_media_service.h"
 #include "esp_service.h"
 #include "esp_sip_service.h"
@@ -22,6 +23,7 @@
 
 #define SIP_LOOPBACK_PORT  5062
 #define SIP_STATE_PORT     5063
+#define SIP_RACE_PORT      5066
 #define SIP_A_USER         "1001"
 #define SIP_B_USER         "1002"
 #define SIP_LOOPBACK_IP    "127.0.0.1"
@@ -40,6 +42,20 @@ typedef struct {
     esp_sip_service_t *service;
     bool               auto_answer;
 } sip_ut_events_t;
+
+/**
+ * @brief  Signaling calls racing a start / stop loop
+ *
+ *         Each API borrows the protocol handle outside the service lock, so
+ *         stop has to wait for the borrowers before it frees the stack. Any
+ *         return code is fine here; the test only needs every call to come
+ *         back without touching a freed stack (run with heap poisoning).
+ */
+typedef struct {
+    esp_sip_service_t *sip;
+    volatile bool      stop;
+    volatile bool      done;
+} sip_ut_race_t;
 
 static void sip_service_delete(esp_sip_service_t *service)
 {
@@ -115,6 +131,20 @@ static void sip_ut_add_opus_track(esp_media_dummy_service_t *dummy)
         },
     };
     TEST_ESP_OK(esp_media_dummy_service_add_track(dummy, ESP_MEDIA_DEFAULT_STREAM, &audio));
+}
+
+static void sip_ut_race_task(void *arg)
+{
+    sip_ut_race_t *race = (sip_ut_race_t *)arg;
+    esp_sip_service_dtmf_t dtmf = {.event = 1, .volume = 10, .duration_ms = 100};
+    while (!race->stop) {
+        (void)esp_sip_service_call(race->sip, SIP_B_USER);
+        (void)esp_sip_service_send_dtmf(race->sip, &dtmf);
+        (void)esp_sip_service_bye(race->sip);
+        vTaskDelay(1);
+    }
+    race->done = true;
+    vTaskDelete(NULL);
 }
 
 void esp_sip_service_ut_force_link(void)  { }
@@ -238,8 +268,16 @@ TEST_CASE("sip setup and uri validation", "[esp_sip_service]")
     TEST_ESP_OK(esp_sip_service_set_video_payload_type(sip, 96));
     TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, esp_sip_service_set_local_port(NULL, 5060));
     TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, esp_sip_service_set_srtp_mode(sip, (esp_rtc_srtp_mode_t)7));
+    /* Sizes are bounded so the stack never sees a negative int. */
+    TEST_ESP_OK(esp_sip_service_set_frame_size(sip, 1024 * 1024, 1024 * 1024));
+    TEST_ESP_OK(esp_sip_service_set_cache_size(sip, 4 * 1024 * 1024, 4 * 1024 * 1024));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, esp_sip_service_set_frame_size(sip, 0x80000000u, 0));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, esp_sip_service_set_frame_size(sip, 0, 1024 * 1024 + 1));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, esp_sip_service_set_cache_size(sip, UINT32_MAX, 0));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, esp_sip_service_set_cache_size(sip, 0, 4 * 1024 * 1024 + 1));
     /* 0 means "back to the default" rather than a rejected value. */
     TEST_ESP_OK(esp_sip_service_set_local_port(sip, 0));
+    TEST_ESP_OK(esp_sip_service_set_frame_size(sip, 0, 0));
     TEST_ESP_OK(esp_sip_service_set_cache_size(sip, 0, 0));
 
     TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, esp_sip_service_set_uri(sip, NULL));
@@ -282,6 +320,25 @@ TEST_CASE("sip setup and uri validation", "[esp_sip_service]")
     esp_sip_service_dtmf_t dtmf = {.event = 16, .volume = 10, .duration_ms = 200};
     TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, esp_sip_service_send_dtmf(sip, NULL));
     TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, esp_sip_service_send_dtmf(sip, &dtmf));
+    /* Range checks run before the running check, so they show while stopped. */
+    dtmf.event = 1;
+    dtmf.volume = 64;
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, esp_sip_service_send_dtmf(sip, &dtmf));
+    dtmf.volume = 10;
+    dtmf.duration_ms = 0;
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, esp_sip_service_send_dtmf(sip, &dtmf));
+    dtmf.duration_ms = 8001;
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, esp_sip_service_send_dtmf(sip, &dtmf));
+    dtmf.event = 15;
+    dtmf.volume = 63;
+    dtmf.duration_ms = 1;
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, esp_sip_service_send_dtmf(sip, &dtmf));
+    dtmf.duration_ms = 8000;
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, esp_sip_service_send_dtmf(sip, &dtmf));
+    esp_sip_service_msg_t msg = {.body = "hi", .body_len = -1};
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, esp_sip_service_send_message(sip, &msg));
+    msg.body_len = 0;
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, esp_sip_service_send_message(sip, &msg));
 
     /* SRTP state is readable while stopped and defaults to inactive. */
     bool srtp_active = true;
@@ -400,9 +457,24 @@ TEST_CASE("sip running state guards and restart", "[esp_sip_service]")
     esp_media_dummy_service_t *dummy_src = NULL;
     TEST_ESP_OK(esp_media_dummy_service_create(&dummy_cfg, &dummy_src));
     sip_ut_add_opus_track(dummy_src);
+
+    esp_media_dummy_service_cfg_t sink_cfg = ESP_MEDIA_DUMMY_SERVICE_CONFIG_DEFAULT();
+    sink_cfg.role = ESP_MEDIA_ROLE_SINK;
+    sink_cfg.max_stream_num = 1;
+    sink_cfg.name = "dummy_state_sink";
+    esp_media_dummy_service_t *dummy_sink = NULL;
+    TEST_ESP_OK(esp_media_dummy_service_create(&sink_cfg, &dummy_sink));
+
     TEST_ESP_OK(esp_media_service_link(ESP_SERVICE_BASE(dummy_src), ESP_MEDIA_DEFAULT_STREAM,
                                        ESP_SERVICE_BASE(sip), ESP_SIP_SERVICE_STREAM_UPLINK));
+    TEST_ESP_OK(esp_media_service_link(ESP_SERVICE_BASE(sip), ESP_SIP_SERVICE_STREAM_DOWNLINK,
+                                       ESP_SERVICE_BASE(dummy_sink), ESP_MEDIA_DEFAULT_STREAM));
+    /* Updating downlink cache size after a global-cache request must apply at start. */
+    esp_media_service_request_t req = {.need_global_cache = true};
+    TEST_ESP_OK(esp_media_service_set_request(ESP_SERVICE_BASE(sip), ESP_SIP_SERVICE_STREAM_DOWNLINK, &req));
+    TEST_ESP_OK(esp_sip_service_set_cache_size(sip, 16384, 131072));
 
+    TEST_ESP_OK(esp_service_start(ESP_SERVICE_BASE(dummy_src)));
     TEST_ESP_OK(esp_service_start(ESP_SERVICE_BASE(sip)));
     vTaskDelay(pdMS_TO_TICKS(100));
 
@@ -427,12 +499,100 @@ TEST_CASE("sip running state guards and restart", "[esp_sip_service]")
     TEST_ESP_OK(esp_sip_service_setup(sip, &setup));
     TEST_ESP_OK(esp_service_start(ESP_SERVICE_BASE(sip)));
     vTaskDelay(pdMS_TO_TICKS(100));
+
+    /* Stopping SIP alone must not abort a running upstream provider. */
+    esp_media_provider_t src_provider = {0};
+    TEST_ESP_OK(esp_media_service_get_provider(ESP_SERVICE_BASE(dummy_src), ESP_MEDIA_DEFAULT_STREAM, &src_provider));
+    uint8_t buf[256] = {0};
+    esp_media_frame_t frame = {
+        .type = ESP_MEDIA_TRACK_TYPE_AUDIO,
+        .data = buf,
+        .size = sizeof(buf),
+    };
+    TEST_ESP_OK(esp_media_provider_read_frame(&src_provider, &frame, 500));
+
+    TEST_ESP_OK(esp_service_stop(ESP_SERVICE_BASE(dummy_src)));
+    TEST_ESP_OK(esp_service_stop(ESP_SERVICE_BASE(sip)));
+
+    TEST_ESP_OK(esp_media_service_unlink(ESP_SERVICE_BASE(dummy_src), ESP_MEDIA_DEFAULT_STREAM,
+                                         ESP_SERVICE_BASE(sip), ESP_SIP_SERVICE_STREAM_UPLINK));
+    TEST_ESP_OK(esp_media_service_unlink(ESP_SERVICE_BASE(sip), ESP_SIP_SERVICE_STREAM_DOWNLINK,
+                                         ESP_SERVICE_BASE(dummy_sink), ESP_MEDIA_DEFAULT_STREAM));
+    sip_service_delete(sip);
+    TEST_ESP_OK(esp_media_dummy_service_destroy(dummy_src));
+    TEST_ESP_OK(esp_media_dummy_service_destroy(dummy_sink));
+}
+
+TEST_CASE("sip start rejects unsupported linked codec", "[esp_sip_service]")
+{
+    esp_sip_service_t *sip = NULL;
+    TEST_ESP_OK(esp_sip_service_create(NULL, &sip));
+
+    /* A setup codec SIP can carry must not mask a linked track it cannot. */
+    esp_sip_service_setup_t setup = ESP_SIP_SERVICE_SETUP_DEFAULT();
+    setup.audio_codec = ESP_FOURCC_ALAW;
+    setup.p2p_mode = true;
+    TEST_ESP_OK(esp_sip_service_setup(sip, &setup));
+    TEST_ESP_OK(esp_sip_service_set_local_addr(sip, SIP_LOOPBACK_IP));
+    sip_set_loopback_account(sip, SIP_A_USER, SIP_RACE_PORT);
+
+    esp_media_dummy_service_cfg_t dummy_cfg = ESP_MEDIA_DUMMY_SERVICE_CONFIG_DEFAULT();
+    dummy_cfg.role = ESP_MEDIA_ROLE_SRC;
+    dummy_cfg.max_stream_num = 1;
+    dummy_cfg.name = "dummy_aac_src";
+    esp_media_dummy_service_t *dummy_src = NULL;
+    TEST_ESP_OK(esp_media_dummy_service_create(&dummy_cfg, &dummy_src));
+    esp_media_track_info_t aac = {
+        .id = 1,
+        .type = ESP_MEDIA_TRACK_TYPE_AUDIO,
+        .info.audio = {
+            .codec = ESP_FOURCC_AAC,
+            .sample_rate = 16000,
+            .channel = 1,
+            .bits_per_sample = 16,
+        },
+    };
+    TEST_ESP_OK(esp_media_dummy_service_add_track(dummy_src, ESP_MEDIA_DEFAULT_STREAM, &aac));
+    TEST_ESP_OK(esp_media_service_link(ESP_SERVICE_BASE(dummy_src), ESP_MEDIA_DEFAULT_STREAM,
+                                       ESP_SERVICE_BASE(sip), ESP_SIP_SERVICE_STREAM_UPLINK));
+
+    TEST_ASSERT_NOT_EQUAL(ESP_OK, esp_service_start(ESP_SERVICE_BASE(sip)));
     TEST_ESP_OK(esp_service_stop(ESP_SERVICE_BASE(sip)));
 
     TEST_ESP_OK(esp_media_service_unlink(ESP_SERVICE_BASE(dummy_src), ESP_MEDIA_DEFAULT_STREAM,
                                          ESP_SERVICE_BASE(sip), ESP_SIP_SERVICE_STREAM_UPLINK));
     sip_service_delete(sip);
     TEST_ESP_OK(esp_media_dummy_service_destroy(dummy_src));
+}
+
+TEST_CASE("sip stop races signaling api", "[esp_sip_service]")
+{
+    esp_sip_service_t *sip = NULL;
+    TEST_ESP_OK(esp_sip_service_create(NULL, &sip));
+
+    esp_sip_service_setup_t setup = ESP_SIP_SERVICE_SETUP_DEFAULT();
+    setup.audio_codec = ESP_FOURCC_ALAW;
+    setup.p2p_mode = true;
+    TEST_ESP_OK(esp_sip_service_setup(sip, &setup));
+    TEST_ESP_OK(esp_sip_service_set_local_port(sip, SIP_RACE_PORT));
+    TEST_ESP_OK(esp_sip_service_set_local_addr(sip, SIP_LOOPBACK_IP));
+    sip_set_loopback_account(sip, SIP_A_USER, SIP_RACE_PORT);
+
+    sip_ut_race_t race = {.sip = sip};
+    TEST_ASSERT_EQUAL(pdPASS, xTaskCreate(sip_ut_race_task, "sip_race", 4096, &race, 5, NULL));
+    for (int i = 0; i < 5; i++) {
+        TEST_ESP_OK(esp_service_start(ESP_SERVICE_BASE(sip)));
+        vTaskDelay(pdMS_TO_TICKS(50 + 20 * i));
+        TEST_ESP_OK(esp_service_stop(ESP_SERVICE_BASE(sip)));
+    }
+    race.stop = true;
+    for (int waited = 0; waited < CALL_SETTLE_MS && !race.done; waited += 10) {
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    TEST_ASSERT_TRUE_MESSAGE(race.done, "signaling task did not return");
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, esp_sip_service_call(sip, SIP_B_USER));
+
+    sip_service_delete(sip);
 }
 
 /**

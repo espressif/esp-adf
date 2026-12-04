@@ -117,13 +117,6 @@ esp_err_t sip_uplink_set_provider(esp_sip_service_t *service, esp_media_stream_i
     return ESP_OK;
 }
 
-void sip_uplink_abort(esp_sip_service_t *service)
-{
-    if (service != NULL && service->uplink.provider.ops != NULL) {
-        esp_media_provider_abort(&service->uplink.provider);
-    }
-}
-
 /**
  * @brief  Fill one audio frame requested by the protocol stack
  *

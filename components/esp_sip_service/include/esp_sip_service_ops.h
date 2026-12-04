@@ -33,8 +33,8 @@ extern "C" {
  *         still registers and exchanges MESSAGE, just without RTP.
  */
 typedef struct {
-    esp_media_codec_fourcc_t  audio_codec;  /*!< Audio FourCC when no uplink audio track is linked; 0 leaves audio out */
-    esp_media_codec_fourcc_t  video_codec;  /*!< Video FourCC when no uplink video track is linked; 0 leaves video out */
+    esp_media_codec_fourcc_t  audio_codec;  /*!< Audio FourCC when no uplink audio track is linked; 0 omits audio */
+    esp_media_codec_fourcc_t  video_codec;  /*!< Video FourCC when no uplink video track is linked; 0 omits video */
     bool                      p2p_mode;     /*!< Invite the peer directly; false registers with the uri server */
 } esp_sip_service_setup_t;
 
@@ -60,8 +60,8 @@ typedef struct {
  */
 typedef struct {
     uint8_t   event;        /*!< DTMF event ID, 0 to 15 */
-    uint8_t   volume;       /*!< Tone volume */
-    uint16_t  duration_ms;  /*!< Tone duration in milliseconds */
+    uint8_t   volume;       /*!< Tone volume, 0 to 63 (RFC 4733 power level in -dBm0) */
+    uint16_t  duration_ms;  /*!< Tone duration in milliseconds, 1 to 8000 */
 } esp_sip_service_dtmf_t;
 
 /**
@@ -70,7 +70,7 @@ typedef struct {
 typedef struct {
     const char *content_type;  /*!< Content-Type, e.g. "text/plain"; NULL uses "text/plain" */
     const char *body;          /*!< Message body; binary is fine as long as body_len is set */
-    int         body_len;      /*!< Body length; 0 derives it with strlen, which needs a text body */
+    int         body_len;      /*!< Body length, not negative; 0 derives it with strlen, which needs a text body */
     const char *peer_uri;      /*!< Target URI; NULL sends through the configured server */
 } esp_sip_service_msg_t;
 
@@ -285,12 +285,12 @@ esp_err_t esp_sip_service_set_identity(esp_sip_service_t *service, const char *u
  *         whose key frames do not fit the default.
  *
  * @param[in]  service          SIP service handle
- * @param[in]  audio_max_bytes  Audio RTP frame buffer; 0 uses default (4 KB)
- * @param[in]  video_max_bytes  Video max frame length; 0 uses default (64 KB)
+ * @param[in]  audio_max_bytes  Audio RTP frame buffer; 0 uses default (4 KB), at most 1 MB
+ * @param[in]  video_max_bytes  Video max frame length; 0 uses default (64 KB), at most 1 MB
  *
  * @return
  *       - ESP_OK                 On success
- *       - ESP_ERR_INVALID_ARG    service is NULL
+ *       - ESP_ERR_INVALID_ARG    service is NULL, or a size is above 1 MB
  *       - ESP_ERR_INVALID_STATE  Service is running
  */
 esp_err_t esp_sip_service_set_frame_size(esp_sip_service_t *service, uint32_t audio_max_bytes,
@@ -303,12 +303,12 @@ esp_err_t esp_sip_service_set_frame_size(esp_sip_service_t *service, uint32_t au
  *         creates, so it does not resize the ones already in place.
  *
  * @param[in]  service      SIP service handle
- * @param[in]  audio_bytes  Per-audio-track cache; 0 uses default (8 KB)
- * @param[in]  video_bytes  Per-video-track cache; 0 uses default (100 KB)
+ * @param[in]  audio_bytes  Per-audio-track cache; 0 uses default (8 KB), at most 4 MB
+ * @param[in]  video_bytes  Per-video-track cache; 0 uses default (100 KB), at most 4 MB
  *
  * @return
  *       - ESP_OK                 On success
- *       - ESP_ERR_INVALID_ARG    service is NULL
+ *       - ESP_ERR_INVALID_ARG    service is NULL, or a size is above 4 MB
  *       - ESP_ERR_INVALID_STATE  Service is running
  */
 esp_err_t esp_sip_service_set_cache_size(esp_sip_service_t *service, uint32_t audio_bytes,
@@ -390,7 +390,8 @@ esp_err_t esp_sip_service_bye(esp_sip_service_t *service);
  *
  * @return
  *       - ESP_OK                 On success
- *       - ESP_ERR_INVALID_ARG    service or dtmf is NULL, or dtmf->event is above 15
+ *       - ESP_ERR_INVALID_ARG    service or dtmf is NULL, or dtmf->event is above 15,
+ *                                dtmf->volume above 63 or dtmf->duration_ms outside 1 to 8000
  *       - ESP_ERR_INVALID_STATE  Service is not running
  *       - Others                 Error returned by the SIP stack
  */
@@ -399,17 +400,18 @@ esp_err_t esp_sip_service_send_dtmf(esp_sip_service_t *service, const esp_sip_se
 /**
  * @brief  Send an out-of-dialog SIP MESSAGE request
  *
- *         Sending is asynchronous; completion is reported as
- *         ESP_SIP_SERVICE_EVENT_MESSAGE_SENT. Only one MESSAGE may be in
- *         flight, so this returns ESP_ERR_INVALID_STATE until the previous one
- *         completes.
+ *         Sending is asynchronous; the stack always emits
+ *         ESP_SIP_SERVICE_EVENT_MESSAGE_SENT once the queued request finishes
+ *         (whether the transaction succeeds, fails or times out). Only one
+ *         MESSAGE may be in flight, so this returns ESP_ERR_INVALID_STATE
+ *         until the previous one completes.
  *
  * @param[in]  service  SIP service handle
  * @param[in]  msg      Message to send
  *
  * @return
  *       - ESP_OK                 Message queued
- *       - ESP_ERR_INVALID_ARG    service or msg is NULL, or body is missing
+ *       - ESP_ERR_INVALID_ARG    service or msg is NULL, body is missing, or body_len is negative
  *       - ESP_ERR_INVALID_STATE  Service is not running, or a MESSAGE is pending
  *       - Others                 Error returned by the SIP stack
  */

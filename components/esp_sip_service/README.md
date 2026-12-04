@@ -5,7 +5,7 @@
 
 SIP service is a high-level wrapper over `esp_rtc`: link it with capture, dummy, or playback services and avoid handling SIP signaling and RTP frame plumbing directly.
 
-A SIP call is full duplex, so unlike the RTSP and RTMP services this one has no role parameter. A single instance reports `ESP_MEDIA_ROLE_SRC_SINK` and serves two media streams:
+A SIP call is full duplex, so unlike the RTSP and RTMP services this one has no role parameter. With both directions enabled (the default, see Kconfig below) a single instance reports `ESP_MEDIA_ROLE_SRC_SINK` and serves two media streams:
 
 - **Uplink** (`ESP_SIP_SERVICE_STREAM_UPLINK`, stream 0) — a sink that consumes a linked provider and sends it to the peer
 - **Downlink** (`ESP_SIP_SERVICE_STREAM_DOWNLINK`, stream 1) — a source that provides what the peer sent
@@ -210,7 +210,7 @@ For a full endpoint with a microphone, speaker and console, see `adf_examples/pr
 
 When `CONFIG_ESP_SIP_SERVICE_MCP_ENABLE=y` (depends on `CONFIG_ESP_MCP_ENABLE`):
 
-- Setup/control tools mirror the C API: `setup`, the nine `set_*` tuning calls, `set_uri`, `set_account`, `set_local_addr`, `start`, `stop`, `call`, `answer`, `bye`, `send_dtmf`, `send_message` and the SRTP and peer queries
+- Setup/control tools mirror the C API: `setup`, the nine `set_*` tuning calls, `set_uri`, `set_account`, `set_local_addr`, `start`, `stop`, `call`, `answer`, `bye`, `send_dtmf` and `send_message`
 - Register with `esp_sip_service_mcp_schema_get()` and `esp_sip_service_tool_invoke()`
 - Media link/unlink remains in `esp_media_service` MCP; frames never go over MCP
 

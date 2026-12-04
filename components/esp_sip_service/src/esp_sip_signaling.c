@@ -14,8 +14,10 @@
 #include "esp_sip_service_ops.h"
 #include "esp_sip_service_priv.h"
 
-#define SIP_CALL_TARGET_MAX  128
-#define SIP_DTMF_EVENT_MAX   15
+#define SIP_CALL_TARGET_MAX       128
+#define SIP_DTMF_EVENT_MAX        15
+#define SIP_DTMF_VOLUME_MAX       63
+#define SIP_DTMF_DURATION_MAX_MS  8000
 
 static const char *TAG = "SIP_SIG";
 
@@ -40,6 +42,8 @@ esp_err_t esp_sip_service_call(esp_sip_service_t *service, const char *remote_us
         remote_user = target;
     }
 
+    /* The handle is borrowed (handle_refs) so a concurrent stop waits for
+     * esp_rtc_call() to return before it frees the stack. */
     ESP_RETURN_ON_ERROR(sip_service_lock(service), TAG, "lock failed");
     esp_rtc_handle_t handle = service->handle;
     if (handle == NULL) {
@@ -53,6 +57,7 @@ esp_err_t esp_sip_service_call(esp_sip_service_t *service, const char *remote_us
     /* Mark the attempt before inviting: the protocol may report CALLING from
      * its own thread before esp_rtc_call() returns here. */
     service->call_state = SIP_CALL_OUTGOING;
+    service->handle_refs++;
     sip_service_unlock(service);
 
     int ret = esp_rtc_call(handle, remote_user);
@@ -63,6 +68,9 @@ esp_err_t esp_sip_service_call(esp_sip_service_t *service, const char *remote_us
             }
             sip_service_unlock(service);
         }
+    }
+    sip_service_release_handle(service);
+    if (ret != ESP_OK) {
         RET_FOR((esp_err_t)ret, "call failed: %s", esp_err_to_name((esp_err_t)ret));
     }
     return ESP_OK;
@@ -76,11 +84,16 @@ esp_err_t esp_sip_service_answer(esp_sip_service_t *service)
     ESP_RETURN_ON_ERROR(sip_service_lock(service), TAG, "lock failed");
     esp_rtc_handle_t handle = service->handle;
     sip_call_state_t state = service->call_state;
+    bool borrowed = handle != NULL && state == SIP_CALL_INCOMING;
+    if (borrowed) {
+        service->handle_refs++;
+    }
     sip_service_unlock(service);
     ESP_RETURN_ON_FALSE(handle != NULL, ESP_ERR_INVALID_STATE, TAG, "service not running");
     ESP_RETURN_ON_FALSE(state == SIP_CALL_INCOMING, ESP_ERR_INVALID_STATE, TAG, "no ringing call");
 
     int ret = esp_rtc_answer(handle);
+    sip_service_release_handle(service);
     ESP_RETURN_ON_FALSE(ret == ESP_OK, (esp_err_t)ret, TAG, "answer failed");
     return ESP_OK;
 }
@@ -93,6 +106,10 @@ esp_err_t esp_sip_service_bye(esp_sip_service_t *service)
     ESP_RETURN_ON_ERROR(sip_service_lock(service), TAG, "lock failed");
     esp_rtc_handle_t handle = service->handle;
     sip_call_state_t state = service->call_state;
+    bool borrowed = handle != NULL && state != SIP_CALL_IDLE;
+    if (borrowed) {
+        service->handle_refs++;
+    }
     sip_service_unlock(service);
     ESP_RETURN_ON_FALSE(handle != NULL, ESP_ERR_INVALID_STATE, TAG, "service not running");
     if (state == SIP_CALL_IDLE) {
@@ -100,6 +117,7 @@ esp_err_t esp_sip_service_bye(esp_sip_service_t *service)
     }
 
     int ret = esp_rtc_bye(handle);
+    sip_service_release_handle(service);
     ESP_RETURN_ON_FALSE(ret == ESP_OK, (esp_err_t)ret, TAG, "bye failed");
     return ESP_OK;
 }
@@ -108,10 +126,16 @@ esp_err_t esp_sip_service_send_dtmf(esp_sip_service_t *service, const esp_sip_se
 {
     ESP_RETURN_ON_FALSE(service != NULL && dtmf != NULL && dtmf->event <= SIP_DTMF_EVENT_MAX, ESP_ERR_INVALID_ARG,
                         TAG, "invalid arg");
+    /* RFC 4733: 6-bit volume and a 16-bit duration in 8 kHz timestamp units. */
+    ESP_RETURN_ON_FALSE(dtmf->volume <= SIP_DTMF_VOLUME_MAX, ESP_ERR_INVALID_ARG, TAG, "dtmf volume above %d",
+                        SIP_DTMF_VOLUME_MAX);
+    ESP_RETURN_ON_FALSE(dtmf->duration_ms > 0 && dtmf->duration_ms <= SIP_DTMF_DURATION_MAX_MS, ESP_ERR_INVALID_ARG,
+                        TAG, "dtmf duration must be 1 to %d ms", SIP_DTMF_DURATION_MAX_MS);
     esp_rtc_handle_t handle = NULL;
-    ESP_RETURN_ON_ERROR(sip_service_get_handle(service, &handle), TAG, "service not running");
+    ESP_RETURN_ON_ERROR(sip_service_acquire_handle(service, &handle), TAG, "service not running");
 
     int ret = esp_rtc_send_dtmf(handle, dtmf->event, dtmf->volume, dtmf->duration_ms);
+    sip_service_release_handle(service);
     ESP_RETURN_ON_FALSE(ret == ESP_OK, (esp_err_t)ret, TAG, "send dtmf failed");
     return ESP_OK;
 }
@@ -119,6 +143,7 @@ esp_err_t esp_sip_service_send_dtmf(esp_sip_service_t *service, const esp_sip_se
 esp_err_t esp_sip_service_send_message(esp_sip_service_t *service, const esp_sip_service_msg_t *msg)
 {
     ESP_RETURN_ON_FALSE(service != NULL && msg != NULL && msg->body != NULL, ESP_ERR_INVALID_ARG, TAG, "invalid arg");
+    ESP_RETURN_ON_FALSE(msg->body_len >= 0, ESP_ERR_INVALID_ARG, TAG, "negative body_len");
     ESP_RETURN_ON_ERROR(sip_service_check_running(service), TAG, "service not running");
 
     /* The protocol stack allows only one MESSAGE in flight and is not
@@ -134,6 +159,7 @@ esp_err_t esp_sip_service_send_message(esp_sip_service_t *service, const esp_sip
         RET_FOR(ESP_ERR_INVALID_STATE, "a MESSAGE is still pending");
     }
     service->msg_pending = true;
+    service->handle_refs++;
     sip_service_unlock(service);
 
     esp_rtc_msg_data_t data = {
@@ -148,6 +174,9 @@ esp_err_t esp_sip_service_send_message(esp_sip_service_t *service, const esp_sip
             service->msg_pending = false;
             sip_service_unlock(service);
         }
+    }
+    sip_service_release_handle(service);
+    if (ret != ESP_OK) {
         RET_FOR((esp_err_t)ret, "send message failed: %s", esp_err_to_name((esp_err_t)ret));
     }
     return ESP_OK;
@@ -218,7 +247,7 @@ esp_err_t esp_sip_service_set_invite_info(esp_sip_service_t *service, const esp_
 {
     ESP_RETURN_ON_FALSE(service != NULL && headers != NULL, ESP_ERR_INVALID_ARG, TAG, "invalid arg");
     esp_rtc_handle_t handle = NULL;
-    ESP_RETURN_ON_ERROR(sip_service_get_handle(service, &handle), TAG, "service not running");
+    ESP_RETURN_ON_ERROR(sip_service_acquire_handle(service, &handle), TAG, "service not running");
 
     /* The stack copies the fields, so the caller strings need only live for
      * the duration of this call. */
@@ -230,6 +259,7 @@ esp_err_t esp_sip_service_set_invite_info(esp_sip_service_t *service, const esp_
         .special = (char *)headers->special,
     };
     int ret = esp_rtc_set_invite_info(handle, &info);
+    sip_service_release_handle(service);
     ESP_RETURN_ON_FALSE(ret == ESP_OK, (esp_err_t)ret, TAG, "set invite info failed");
     return ESP_OK;
 }
@@ -238,9 +268,10 @@ esp_err_t esp_sip_service_set_private_header(esp_sip_service_t *service, const c
 {
     ESP_RETURN_ON_FALSE(service != NULL, ESP_ERR_INVALID_ARG, TAG, "invalid arg");
     esp_rtc_handle_t handle = NULL;
-    ESP_RETURN_ON_ERROR(sip_service_get_handle(service, &handle), TAG, "service not running");
+    ESP_RETURN_ON_ERROR(sip_service_acquire_handle(service, &handle), TAG, "service not running");
 
     int ret = esp_rtc_set_private_header(handle, header);
+    sip_service_release_handle(service);
     ESP_RETURN_ON_FALSE(ret == ESP_OK, (esp_err_t)ret, TAG, "set private header failed");
     return ESP_OK;
 }
