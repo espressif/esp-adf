@@ -36,3 +36,32 @@ push_to_github:
     - git remote remove github &>/dev/null || true
     - git remote add github git@github.com:espressif/esp-adf.git
     - tools/ci/push_to_github.sh
+
+sync_regression_branch:
+  stage: deploy
+  needs: []
+  resource_group: sync_regression_branch
+  tags:
+    - host_test
+  rules:
+    - if: '$UPSTREAM_COMPONENT'
+      when: never
+    - if: '$CI_COMMIT_BRANCH == "master" && $CI_PIPELINE_SOURCE == "push"'
+  image: "$ADF_CI_ESP_ENV_DEFAULT"
+  variables:
+    GIT_STRATEGY: clone
+  before_script:
+    - echo "skip default before_script"
+  script:
+    - source $PROJECT_ROOT/tools/ci/utils.sh
+    - add_gitlab_local_dns
+    - |
+      REMOTE_URL="https://oauth2:${GITLAB_TOKEN}@${CI_SERVER_HOST}:${CI_SERVER_PORT}/${CI_PROJECT_PATH}.git"
+      MASTER_TIP=$(git ls-remote "${REMOTE_URL}" refs/heads/master) || { echo "git ls-remote failed"; exit 1; }
+      MASTER_TIP=$(echo "${MASTER_TIP}" | awk '{print $1}')
+      if [ -z "${MASTER_TIP}" ]; then echo "could not determine master tip"; exit 1; fi
+      if [ "${MASTER_TIP}" != "${CI_COMMIT_SHA}" ]; then
+        echo "master has already advanced to ${MASTER_TIP} (current job is ${CI_COMMIT_SHA}), skipping."
+        exit 0
+      fi
+      git push --force -o ci.skip "${REMOTE_URL}" "${CI_COMMIT_SHA}:refs/heads/ci/regression"
