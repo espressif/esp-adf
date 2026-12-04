@@ -33,22 +33,32 @@ extern "C" {
 
 /**
  * @brief  Output stream configuration
+ *
+ * @note  A video track is added when video_info.codec is non-zero. width, height and fps
+ *        must be non-zero. bitrate has no upper limit; 0 selects the encoder auto bitrate.
+ *        GOP is not a setup field and has no upper limit; 0 selects the esp_video_codec
+ *        auto GOP of 2 seconds times fps.
  */
 typedef struct {
     bool                             enabled;     /*!< Stream run-state after setup; tracks are still added when disabled */
     esp_media_audio_info_t           audio_info;  /*!< Add audio track when codec is non-zero */
-    esp_media_video_info_t           video_info;  /*!< Add video track when codec is non-zero */
+    esp_media_video_info_t           video_info;  /*!< Add video track when codec, width, height and fps are non-zero */
     esp_capture_service_muxer_cfg_t  muxer_info;  /*!< Muxer configuration */
 } esp_video_capture_service_stream_cfg_t;
 
 /**
  * @brief  Video text overlay configuration
+ *
+ *         Template overlay for a capture created by esp_video_capture_service_create().
+ *         The overlay nodes are stored on that video-capture instance. For a custom
+ *         overlay, take the capture handle and call the esp_capture sink overlay APIs
+ *         directly. This module does not attach the template to a capture it did not create.
  */
 typedef struct {
     bool        enabled;           /*!< Enable text overlay on video source path */
     bool        show_camera_type;  /*!< Draw camera type text */
     bool        show_datetime;     /*!< Draw build/current date-time text */
-    const char *camera_type;       /*!< NULL uses default "Espressif" */
+    const char *camera_type;       /*!< NULL uses default "Espressif"; copied, may be freed once apply returns */
 } esp_video_capture_service_overlay_cfg_t;
 
 /**
@@ -57,7 +67,7 @@ typedef struct {
 typedef struct {
     uint16_t                                 stream_num;                                         /*!< Number of configured output streams */
     esp_video_capture_service_stream_cfg_t   streams[ESP_VIDEO_CAPTURE_SERVICE_MAX_STREAM_NUM];  /*!< Output stream configurations */
-    uint8_t                                  fb_num;                                             /*!< V4L2 frame buffer count for default video source; 0 uses Kconfig */
+    uint8_t                                  fb_num;                                             /*!< Default-source buffer count; 0 uses 2, max 4. A changed count rebuilds it */
     esp_video_capture_service_overlay_cfg_t  overlay;                                            /*!< Text overlay configuration */
     uint32_t                                 fixed_src_sample_rate;                              /*!< Optional source audio rate pin */
     esp_capture_audio_src_if_t              *audio_src;                                          /*!< Caller-owned source; NULL selects attached codec/AI source */
@@ -69,8 +79,12 @@ typedef struct {
      *         When true, a single `vid_overlay` runs before the share copier so
      *         all sinks get the same overlaid frames.
      *
+     * @note  Only takes effect with more than one video stream; a single video
+     *        stream always mixes the overlay in its own sink pipeline.
+     * @note  A shared overlay is mixed at the source resolution, so its text is
+     *        sized for the largest video stream (per-axis maximum of all streams).
      * @note  Requires `CONFIG_ESP_CAPTURE_ENABLE_VIDEO_OVERLAY=y` and at least
-     *        one painter font (for example `CONFIG_PAINTER_BASIC_FONT_24`).
+     *        one painter font (for example `CONFIG_ESP_PAINTER_BASIC_FONT_24`).
      */
     bool                                     share_overlay;
 
@@ -80,7 +94,9 @@ typedef struct {
      *         Enables high-speed parallel decode/encode for compressed camera
      *         input that sinks re-encode (for example UVC MJPEG/H.264 → H.264/MJPEG).
      *
-     * @note  Requires `CONFIG_ESP_CAPTURE_ENABLE_VIDEO_DECODER=y`. Prefer
+     * @note  Requires `CONFIG_ESP_CAPTURE_ENABLE_VIDEO_DECODER=y`; when it is
+     *        disabled the flag is silently ignored (apply_setup does not fail).
+     *        Prefer
      *        `CONFIG_ESP_CAPTURE_VIDEO_DEC_OUT_POOL_SIZE=3` for decoder output depth.
      */
     bool                                     full_speed_decode;
@@ -92,13 +108,17 @@ typedef struct {
  *         May be called multiple times before the capture service is started.
  *         Existing capture state is torn down and recreated with the new settings.
  *
+ * @note  Overlay options are validated before the capture is touched. If a later step fails
+ *        (fixed audio caps, overlay allocation, disabling a stream), the capture keeps the new
+ *        stream settings without the failed part; apply a setup again before starting.
+ *
  * @param[in]  capture  Video capture service handle
  * @param[in]  cfg      Setup configuration
  *
  * @return
  *       - ESP_OK                 On success
- *       - ESP_ERR_INVALID_ARG    capture or cfg is NULL, stream_num is invalid,
- *                                or no media track is configured
+ *       - ESP_ERR_INVALID_ARG    capture or cfg is NULL, stream_num is invalid or exceeds
+ *                                the create max_stream_num, or no media track is configured
  *       - ESP_ERR_NO_MEM         Failed to allocate setup resources
  *       - ESP_ERR_NOT_FOUND      Required source is unavailable
  *       - ESP_ERR_NOT_SUPPORTED  Requested overlay feature is unavailable
@@ -114,8 +134,11 @@ esp_err_t esp_video_capture_service_apply_setup(esp_capture_service_t *capture,
  *         created to update changed text every 900 ms while the capture service
  *         is running. Disabling waits for the redraw task to quit.
  *
- * @param[in]  capture  Video capture service handle
+ * @param[in]  capture  Handle from esp_video_capture_service_create()
  * @param[in]  enable   True to enable periodic redraw; false to disable it
+ *
+ * @note  Template overlay only. A capture this module did not create has no overlay
+ *        list here; draw a custom overlay through the esp_capture sink APIs.
  *
  * @return
  *       - ESP_OK                 On success

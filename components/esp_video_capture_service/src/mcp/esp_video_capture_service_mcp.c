@@ -205,6 +205,7 @@ static bool json_get_optional_uint8(const cJSON *root, const char *name, uint8_t
     return true;
 }
 
+/* The returned string is borrowed from root and is only valid until root is deleted. */
 static bool json_get_optional_string(const cJSON *root, const char *name, const char **out_value)
 {
     const cJSON *item = cJSON_GetObjectItemCaseSensitive(root, name);
@@ -244,6 +245,10 @@ static bool parse_fourcc(const cJSON *item, uint32_t *out_value)
         *out_value = 0;
         return true;
     }
+    /* Shorter codes are space padded ('AAC' -> 'AAC '); longer ones are not a FourCC */
+    if (strlen(s) > 4) {
+        return false;
+    }
     char a = ' ';
     char b = ' ';
     char c = ' ';
@@ -260,7 +265,8 @@ static bool parse_fourcc(const cJSON *item, uint32_t *out_value)
     if (s[0] != '\0' && s[1] != '\0' && s[2] != '\0' && s[3] != '\0') {
         d = s[3];
     }
-    *out_value = ((uint32_t)(uint8_t)a) | ((uint32_t)(uint8_t)b << 8) | ((uint32_t)(uint8_t)c << 16) | ((uint32_t)(uint8_t)d << 24);
+    *out_value = ((uint32_t)(uint8_t)a) | ((uint32_t)(uint8_t)b << 8) |
+                 ((uint32_t)(uint8_t)c << 16) | ((uint32_t)(uint8_t)d << 24);
     return true;
 }
 
@@ -344,16 +350,16 @@ static esp_err_t tool_apply_setup(esp_capture_service_t *capture, const char *ar
         uint32_t sample_rate = 0;
         uint32_t audio_bitrate = 0;
         uint32_t video_bitrate = 0;
-        uint16_t bits = 0;
-        uint16_t channel = 0;
+        uint8_t bits = 0;
+        uint8_t channel = 0;
         uint16_t width = 0;
         uint16_t height = 0;
         uint16_t fps = 0;
         if (!json_get_optional_bool(stream, "enabled", true, &cfg->enabled) ||
             !parse_optional_fourcc(stream, "audio_codec", &audio_codec) ||
             !json_get_optional_uint32(stream, "sample_rate", 16000, &sample_rate) ||
-            !json_get_optional_uint16(stream, "bits_per_sample", 16, &bits) ||
-            !json_get_optional_uint16(stream, "channel", 1, &channel) ||
+            !json_get_optional_uint8(stream, "bits_per_sample", 16, &bits) ||
+            !json_get_optional_uint8(stream, "channel", 1, &channel) ||
             !json_get_optional_uint32(stream, "audio_bitrate", 0, &audio_bitrate) ||
             !parse_optional_fourcc(stream, "video_codec", &video_codec) ||
             !json_get_optional_uint16(stream, "width", 0, &width) ||
@@ -367,11 +373,18 @@ static esp_err_t tool_apply_setup(esp_capture_service_t *capture, const char *ar
             cJSON_Delete(root);
             return ESP_ERR_INVALID_ARG;
         }
+        /* A codec without the mandatory geometry / rate would be silently dropped by the setup layer */
+        if ((audio_codec != 0 && sample_rate == 0) ||
+            (video_codec != 0 && (width == 0 || height == 0 || fps == 0))) {
+            ESP_LOGE(TAG, "Stream %d: codec set without sample_rate, width, height or fps", i);
+            cJSON_Delete(root);
+            return ESP_ERR_INVALID_ARG;
+        }
         if (audio_codec != 0) {
             cfg->audio_info.codec = audio_codec;
             cfg->audio_info.sample_rate = sample_rate;
-            cfg->audio_info.bits_per_sample = (uint8_t)bits;
-            cfg->audio_info.channel = (uint8_t)channel;
+            cfg->audio_info.bits_per_sample = bits;
+            cfg->audio_info.channel = channel;
             cfg->audio_info.bitrate = audio_bitrate;
         }
         if (video_codec != 0) {
@@ -425,7 +438,8 @@ static esp_err_t tool_enable_stream(esp_capture_service_t *capture, const char *
     return ret;
 }
 
-static esp_err_t tool_record(esp_capture_service_t *capture, bool start, const char *args, char *result, size_t result_size)
+static esp_err_t tool_record(esp_capture_service_t *capture, bool start, const char *args,
+                             char *result, size_t result_size)
 {
     cJSON *root = NULL;
     esp_err_t ret = parse_args_object(args, &root);
@@ -437,7 +451,8 @@ static esp_err_t tool_record(esp_capture_service_t *capture, bool start, const c
         cJSON_Delete(root);
         return ESP_ERR_INVALID_ARG;
     }
-    esp_err_t op_ret = start ? esp_capture_service_start_record(capture, stream) : esp_capture_service_stop_record(capture, stream);
+    esp_err_t op_ret = start ? esp_capture_service_start_record(capture, stream) :
+                               esp_capture_service_stop_record(capture, stream);
     ret = finish_op(result, result_size,
                     start ? "esp_video_capture_service_start_record" : "esp_video_capture_service_stop_record",
                     op_ret);
@@ -445,7 +460,8 @@ static esp_err_t tool_record(esp_capture_service_t *capture, bool start, const c
     return ret;
 }
 
-static esp_err_t tool_set_storage_url(esp_capture_service_t *capture, const char *args, char *result, size_t result_size)
+static esp_err_t tool_set_storage_url(esp_capture_service_t *capture, const char *args,
+                                      char *result, size_t result_size)
 {
     cJSON *root = NULL;
     esp_err_t ret = parse_args_object(args, &root);

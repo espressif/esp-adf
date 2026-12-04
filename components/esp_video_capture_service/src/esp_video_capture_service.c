@@ -8,6 +8,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "internal/esp_audio_capture_service_priv.h"
 #include "esp_board_manager.h"
 #include "esp_board_manager_defs.h"
@@ -24,39 +26,51 @@
 #include "capture_service_err.h"
 
 #define V4L2_DEFAULT_FB_NUM  (2)
+#define V4L2_MAX_FB_NUM      (4) /* esp_capture V4L2 source clamps buf_count to this */
 
 static const char *TAG = "VIDEO_CAPTURE_SERVICE";
 static esp_video_capture_service_ctx_t *s_ctx_list;
+/* Same critical section as the other services: create, destroy and setup run on different tasks. */
+static portMUX_TYPE s_ctx_list_lock = portMUX_INITIALIZER_UNLOCKED;
 
 static void ctx_list_add(esp_video_capture_service_ctx_t *ctx)
 {
+    portENTER_CRITICAL(&s_ctx_list_lock);
     ctx->next = s_ctx_list;
     s_ctx_list = ctx;
+    portEXIT_CRITICAL(&s_ctx_list_lock);
 }
 
 static esp_video_capture_service_ctx_t *ctx_list_take(esp_capture_service_t *capture)
 {
+    esp_video_capture_service_ctx_t *ctx = NULL;
+    portENTER_CRITICAL(&s_ctx_list_lock);
     esp_video_capture_service_ctx_t **cur = &s_ctx_list;
     while (*cur != NULL) {
         if ((*cur)->capture == capture) {
-            esp_video_capture_service_ctx_t *ctx = *cur;
+            ctx = *cur;
             *cur = ctx->next;
             ctx->next = NULL;
-            return ctx;
+            break;
         }
         cur = &(*cur)->next;
     }
-    return NULL;
+    portEXIT_CRITICAL(&s_ctx_list_lock);
+    return ctx;
 }
 
 static esp_video_capture_service_ctx_t *ctx_list_find(esp_capture_service_t *capture)
 {
+    esp_video_capture_service_ctx_t *ctx = NULL;
+    portENTER_CRITICAL(&s_ctx_list_lock);
     for (esp_video_capture_service_ctx_t *cur = s_ctx_list; cur != NULL; cur = cur->next) {
         if (cur->capture == capture) {
-            return cur;
+            ctx = cur;
+            break;
         }
     }
-    return NULL;
+    portEXIT_CRITICAL(&s_ctx_list_lock);
+    return ctx;
 }
 
 static void copy_v4l2_dev_name(char dev_name[16], const char *path)
@@ -111,15 +125,37 @@ static esp_err_t new_board_v4l2_src(esp_video_capture_service_ctx_t *ctx, uint8_
     return ESP_OK;
 }
 
-esp_err_t esp_video_capture_service_ensure_video_src(esp_video_capture_service_ctx_t *ctx, uint8_t fb_num)
+esp_err_t esp_video_capture_service_ensure_video_src(esp_video_capture_service_ctx_t *ctx, uint8_t fb_num,
+                                                    esp_capture_video_src_if_t **out_src, uint8_t *out_fb_num)
 {
-    if (ctx == NULL) {
+    if (ctx == NULL || out_src == NULL) {
         return ESP_ERR_INVALID_ARG;
     }
-    if (ctx->v4l2_src != NULL) {
+    uint8_t buf_count = fb_num ? fb_num : V4L2_DEFAULT_FB_NUM;
+    if (buf_count > V4L2_MAX_FB_NUM) {
+        ESP_LOGW(TAG, "fb_num %u exceeds V4L2 source limit, clamped to %u", buf_count, V4L2_MAX_FB_NUM);
+        buf_count = V4L2_MAX_FB_NUM;
+    }
+    if (out_fb_num != NULL) {
+        *out_fb_num = buf_count;
+    }
+    /* apply_setup calls this only when the caller did not pass a source. A different count builds
+       a replacement and leaves the previous object installed until setup_apply has closed it. */
+    if (ctx->v4l2_src != NULL && buf_count == ctx->v4l2_fb_num) {
+        *out_src = ctx->v4l2_src;
         return ESP_OK;
     }
-    return new_board_v4l2_src(ctx, fb_num, &ctx->v4l2_src);
+    esp_capture_video_src_if_t *fresh = NULL;
+    esp_err_t ret = new_board_v4l2_src(ctx, buf_count, &fresh);
+    if (ret != ESP_OK) {
+        return ret;
+    }
+    if (ctx->v4l2_src == NULL) {
+        ctx->v4l2_src = fresh;
+        ctx->v4l2_fb_num = buf_count;
+    }
+    *out_src = fresh;
+    return ESP_OK;
 }
 
 static esp_err_t create_ctx(const esp_video_capture_service_cfg_t *cfg, esp_video_capture_service_ctx_t **out_ctx)
@@ -141,11 +177,12 @@ static esp_err_t create_ctx(const esp_video_capture_service_cfg_t *cfg, esp_vide
 static esp_err_t video_capture_service_deinit_cb(esp_capture_service_t *capture, void *user_data)
 {
     (void)user_data;
+    /* Overlays are stored on the context, so drop them before the context leaves the list. */
+    esp_video_capture_service_cleanup_overlays(capture);
     esp_video_capture_service_ctx_t *rec = ctx_list_take(capture);
     if (rec == NULL) {
         return ESP_OK;
     }
-    esp_video_capture_service_cleanup_overlays(capture);
     if (rec->audio_attached) {
         esp_audio_capture_service_detach(capture);
         rec->audio_attached = false;
@@ -160,6 +197,10 @@ esp_err_t esp_video_capture_service_create(const esp_video_capture_service_cfg_t
 {
     if (out_capture == NULL) {
         CAPTURE_SERVICE_RET_FOR(ESP_ERR_INVALID_ARG, "Invalid output capture");
+    }
+    if (cfg != NULL && cfg->max_stream_num > ESP_VIDEO_CAPTURE_SERVICE_MAX_STREAM_NUM) {
+        CAPTURE_SERVICE_RET_FOR(ESP_ERR_INVALID_ARG, "max_stream_num %u exceeds %u", cfg->max_stream_num,
+                ESP_VIDEO_CAPTURE_SERVICE_MAX_STREAM_NUM);
     }
     esp_video_capture_service_ctx_t *rec = NULL;
     esp_err_t ret = create_ctx(cfg, &rec);

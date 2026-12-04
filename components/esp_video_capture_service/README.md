@@ -167,7 +167,7 @@ typedef struct {
 typedef struct {
     uint16_t                                stream_num;             /* 1..ESP_VIDEO_CAPTURE_SERVICE_MAX_STREAM_NUM (2) */
     esp_video_capture_service_stream_cfg_t  streams[...];
-    uint8_t                                 fb_num;                 /* V4L2 buffer count; 0 uses Kconfig */
+    uint8_t                                 fb_num;                 /* V4L2 buffer count; 0 uses 2, max 4 */
     esp_video_capture_service_overlay_cfg_t overlay;
     uint32_t                                fixed_src_sample_rate;  /* pin raw audio rate; 0 keeps default */
     esp_capture_audio_src_if_t             *audio_src;              /* NULL selects attached codec / AI source */
@@ -181,8 +181,16 @@ Notes:
 
 - Setup may be re-applied any number of times **before** start; an existing capture state is torn down and recreated. Applying while running is rejected.
 - A **disabled stream is still configured** (tracks are added) but is explicitly disabled after setup. Enable it later with `esp_capture_service_enable_stream()`.
-- Video tracks are added when `video_info.codec` is non-zero; audio tracks when `audio_info.codec` is non-zero. At least one media track is required.
+- Video tracks are added when `video_info.codec` is non-zero. `width`, `height` and `fps` must be non-zero. `bitrate` has no upper limit; `0` selects the encoder auto bitrate. GOP is not a setup field and has no upper limit; `0` selects the esp_video_codec auto GOP of 2 seconds times `fps`. Audio tracks are added when `audio_info.codec` is non-zero. At least one media track is required.
 - Typical video codecs: H264 / MJPEG / RGB565. Typical audio codecs: AAC / G711A / PCM. Storage containers: MP4 / TS / FLV.
+- `fb_num` sets the frame buffer count of the default V4L2 source (`0` uses 2; values above 4 are clamped to 4). It applies when `video_src` is NULL. A later apply with a different count rebuilds that source after the previous capture is closed. Each buffer holds one full camera frame, normally in PSRAM:
+
+| Camera output | One buffer | `fb_num = 2` | `fb_num = 3` |
+| --- | --- | --- | --- |
+| 1280x720 YUV420 | about 1.3 MB | about 2.6 MB | about 4.0 MB |
+| 1280x720 RGB565 | about 1.8 MB | about 3.5 MB | about 5.3 MB |
+| 1920x1080 YUV420 | about 3.0 MB | about 5.9 MB | about 8.9 MB |
+| 1920x1080 RGB565 | about 4.0 MB | about 7.9 MB | about 11.9 MB |
 
 ### Overlay
 
@@ -196,12 +204,13 @@ typedef struct {
 ```
 
 - Requires `CONFIG_ESP_CAPTURE_ENABLE_VIDEO_OVERLAY=y`, and at least one painter font (for example `CONFIG_ESP_PAINTER_BASIC_FONT_24`) when drawing text.
-- For dual / multi-stream capture that should share one overlay, set `share_overlay = true` together with `overlay.enabled`.
+- For dual / multi-stream capture that should share one overlay, set `share_overlay = true` together with `overlay.enabled`. Sharing only applies with more than one video stream; a single video stream always mixes the overlay in its own sink pipeline. A shared overlay is mixed at the source resolution, so the text is sized for the largest video stream.
 - Call `esp_video_capture_service_overlay_enable_redraw(capture, true)` after setup to refresh timestamp text about every 900 ms while running.
+- This is a template overlay for a capture created by `esp_video_capture_service_create()`. Its nodes live on that video-capture instance. For a custom overlay, take the capture handle and call the `esp_capture` sink overlay APIs directly.
 
 ### Full-Speed Decode
 
-Set `full_speed_decode = true` when the camera outputs a compressed format that sinks must re-encode (for example UVC MJPEG / H.264 → H.264 / MJPEG). Requires `CONFIG_ESP_CAPTURE_ENABLE_VIDEO_DECODER=y`. Tune `CONFIG_ESP_CAPTURE_VIDEO_DEC_OUT_POOL_SIZE` (prefer 3) for decoder output pool depth.
+Set `full_speed_decode = true` when the camera outputs a compressed format that sinks must re-encode (for example UVC MJPEG / H.264 → H.264 / MJPEG). Requires `CONFIG_ESP_CAPTURE_ENABLE_VIDEO_DECODER=y`; otherwise the flag is ignored without error. Tune `CONFIG_ESP_CAPTURE_VIDEO_DEC_OUT_POOL_SIZE` (prefer 3) for decoder output pool depth.
 
 ## Create Configuration
 
@@ -212,7 +221,7 @@ Set `full_speed_decode = true` when the camera outputs a compressed format that 
 | `audio_dev_name` | Board-manager audio ADC device name; `NULL` uses the default |
 | `video_dev_name` | Board-manager camera device name; `NULL` uses the default |
 | `pool` | Optional GMF pool forwarded to AI audio; `NULL` creates an internal pool on open. Caller-owned. |
-| `max_stream_num` | Maximum output streams; `0` uses 1 |
+| `max_stream_num` | Maximum output streams, at most `ESP_VIDEO_CAPTURE_SERVICE_MAX_STREAM_NUM` (2); `0` uses 1. Set 2 for dual-stream setups; apply with more streams than this is rejected |
 
 > Create / destroy / setup APIs are **not thread-safe** and must be serialized by the application.
 
@@ -257,7 +266,7 @@ See the video capture example scheduler helper for a concrete multi-task callbac
 - Initialize camera (and audio ADC when recording audio) before create / setup.
 - Configure AI audio features **before** `apply_setup()` when using the AI audio source.
 - Always release every acquired frame before stop / destroy.
-- Overlay and full-speed decode fail with `ESP_ERR_NOT_SUPPORTED` when the matching `esp_capture` Kconfig is disabled.
+- Overlay fails with `ESP_ERR_NOT_SUPPORTED` when `CONFIG_ESP_CAPTURE_ENABLE_VIDEO_OVERLAY` is disabled. `full_speed_decode` is silently ignored (no error) when `CONFIG_ESP_CAPTURE_ENABLE_VIDEO_DECODER` is disabled.
 - Storage directories configured through the muxer are auto-created by `esp_capture_service` (maximum depth 2, for example `/sdcard/video_capture`).
 - See [`esp_capture_service`](../esp_capture_service/README.md) for muxer lazy-binding, timeout semantics, and linking rules.
 
