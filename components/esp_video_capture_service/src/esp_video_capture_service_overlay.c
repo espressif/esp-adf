@@ -34,15 +34,34 @@ typedef struct video_capture_overlay_node {
     esp_capture_service_t                   *capture;
     esp_capture_overlay_if_t                *overlay;
     esp_video_capture_service_overlay_cfg_t  cfg;
+    char                                    *camera_type;  /*!< Owned copy; cfg.camera_type points here */
     esp_capture_rgn_t                        rgn;
     uint16_t                                 font_size;
     QueueHandle_t                            ctrl_queue;
     TaskHandle_t                             task;
     volatile bool                            task_running;
+    bool                                     orphaned;  /*!< Unlinked after a stop timeout; redraw task frees it */
     struct video_capture_overlay_node       *next;
 } video_capture_overlay_node_t;
 
-static video_capture_overlay_node_t *s_overlay_list;
+/* One critical section for every capture's overlay list and for handing a busy node to its redraw task.
+   Never held across a delay or a heap call. */
+static portMUX_TYPE s_overlay_lock = portMUX_INITIALIZER_UNLOCKED;
+
+static void free_overlay_node(video_capture_overlay_node_t *node)
+{
+    if (node->overlay != NULL) {
+        if (node->overlay->close != NULL) {
+            node->overlay->close(node->overlay);
+        }
+        free(node->overlay);
+    }
+    if (node->ctrl_queue != NULL) {
+        vQueueDelete(node->ctrl_queue);
+    }
+    free(node->camera_type);
+    free(node);
+}
 
 #if CONFIG_ESP_CAPTURE_ENABLE_VIDEO_OVERLAY
 static uint16_t prefer_font_size(uint16_t width, uint16_t height)
@@ -168,6 +187,34 @@ static esp_err_t calc_overlay_region(const esp_media_video_info_t *video,
     return ESP_OK;
 }
 
+/* Frame size the overlay is mixed on. With more than one video stream apply_setup shares the overlay
+   on the source pipeline, whose resolution esp_capture negotiates from the per-axis maximum of all
+   video sinks, so size the text for that frame rather than for the first stream. */
+static void overlay_frame_info(const esp_video_capture_service_setup_t *cfg,
+                               const esp_video_capture_service_stream_cfg_t *stream_cfg,
+                               esp_media_video_info_t *frame)
+{
+    *frame = stream_cfg->video_info;
+    uint16_t video_stream_num = 0;
+    esp_media_video_info_t max_info = stream_cfg->video_info;
+    for (uint16_t i = 0; i < cfg->stream_num; i++) {
+        const esp_media_video_info_t *video = &cfg->streams[i].video_info;
+        if (video->codec == 0 || video->width == 0 || video->height == 0) {
+            continue;
+        }
+        video_stream_num++;
+        if (video->width > max_info.width) {
+            max_info.width = video->width;
+        }
+        if (video->height > max_info.height) {
+            max_info.height = video->height;
+        }
+    }
+    if (video_stream_num > 1) {
+        *frame = max_info;
+    }
+}
+
 static const esp_video_capture_service_stream_cfg_t *find_overlay_stream(const esp_video_capture_service_setup_t *cfg,
                                                                          uint16_t *out_stream_idx)
 {
@@ -258,7 +305,6 @@ static bool overlay_capture_running(esp_capture_service_t *capture)
 static void overlay_redraw_task(void *arg)
 {
     video_capture_overlay_node_t *node = (video_capture_overlay_node_t *)arg;
-    node->task_running = true;
     uint8_t cmd = 0;
     while (xQueueReceive(node->ctrl_queue, &cmd, pdMS_TO_TICKS(OVERLAY_REDRAW_INTERVAL_MS)) != pdTRUE) {
         if (!overlay_capture_running(node->capture)) {
@@ -269,7 +315,14 @@ static void overlay_redraw_task(void *arg)
             ESP_LOGW(TAG, "Overlay redraw failed: %s", esp_err_to_name(ret));
         }
     }
+    portENTER_CRITICAL(&s_overlay_lock);
+    bool orphaned = node->orphaned;
     node->task_running = false;
+    portEXIT_CRITICAL(&s_overlay_lock);
+    /* Cleanup gave up waiting and left the node to this task; nothing else references it now */
+    if (orphaned) {
+        free_overlay_node(node);
+    }
     vTaskDelete(NULL);
 }
 
@@ -303,7 +356,9 @@ static esp_err_t start_overlay_redraw(video_capture_overlay_node_t *node)
         node->ctrl_queue = NULL;
         return ret;
     }
+    portENTER_CRITICAL(&s_overlay_lock);
     node->task_running = true;
+    portEXIT_CRITICAL(&s_overlay_lock);
     BaseType_t ok = xTaskCreatePinnedToCore(overlay_redraw_task,
                                             ESP_VIDEO_CAPTURE_TASK_OVL_REDRAW,
                                             task_cfg.stack_size,
@@ -312,7 +367,9 @@ static esp_err_t start_overlay_redraw(video_capture_overlay_node_t *node)
                                             &node->task,
                                             task_cfg.core_id < 0 ? tskNO_AFFINITY : task_cfg.core_id);
     if (ok != pdPASS) {
+        portENTER_CRITICAL(&s_overlay_lock);
         node->task_running = false;
+        portEXIT_CRITICAL(&s_overlay_lock);
         vQueueDelete(node->ctrl_queue);
         node->ctrl_queue = NULL;
         node->task = NULL;
@@ -329,7 +386,14 @@ static esp_err_t stop_overlay_redraw(video_capture_overlay_node_t *node)
     uint8_t cmd = 1;
     xQueueOverwrite(node->ctrl_queue, &cmd);
     uint16_t wait_ms = 0;
-    while (node->task_running && wait_ms < OVERLAY_REDRAW_STOP_WAIT_MS) {
+    bool running = true;
+    while (running && wait_ms < OVERLAY_REDRAW_STOP_WAIT_MS) {
+        portENTER_CRITICAL(&s_overlay_lock);
+        running = node->task_running;
+        portEXIT_CRITICAL(&s_overlay_lock);
+        if (!running) {
+            break;
+        }
         vTaskDelay(pdMS_TO_TICKS(10));
         wait_ms += 10;
     }
@@ -349,26 +413,79 @@ static esp_err_t register_overlay(esp_capture_service_t *capture,
                                   esp_capture_overlay_if_t *overlay,
                                   const esp_video_capture_service_overlay_cfg_t *cfg,
                                   const esp_capture_rgn_t *rgn,
-                                  uint16_t font_size)
+                                  uint16_t font_size,
+                                  video_capture_overlay_node_t **out_node)
 {
     video_capture_overlay_node_t *node = calloc(1, sizeof(*node));
     if (node == NULL) {
         return ESP_ERR_NO_MEM;
     }
+    /* The redraw task reads camera_type long after apply returns; do not borrow the caller's string. */
+    if (cfg->camera_type != NULL) {
+        node->camera_type = strdup(cfg->camera_type);
+        if (node->camera_type == NULL) {
+            free(node);
+            return ESP_ERR_NO_MEM;
+        }
+    }
     node->capture = capture;
     node->overlay = overlay;
     node->cfg = *cfg;
+    node->cfg.camera_type = node->camera_type;
     node->rgn = *rgn;
     node->font_size = font_size;
-    node->next = s_overlay_list;
-    s_overlay_list = node;
+    esp_video_capture_service_ctx_t *ctx = esp_video_capture_service_ctx_find(capture);
+    if (ctx == NULL) {
+        free(node->camera_type);
+        free(node);
+        return ESP_ERR_NOT_SUPPORTED;
+    }
+    portENTER_CRITICAL(&s_overlay_lock);
+    node->next = ctx->overlay_list;
+    ctx->overlay_list = node;
+    portEXIT_CRITICAL(&s_overlay_lock);
+    *out_node = node;
     return ESP_OK;
 }
 
-static esp_err_t overlay_only_deinit_cb(esp_capture_service_t *capture, void *user_data)
+/* Drop a node whose overlay never reached a sink; the caller still owns and frees the overlay. */
+static void unregister_overlay(video_capture_overlay_node_t *node)
 {
-    (void)user_data;
-    return esp_video_capture_service_cleanup_overlays(capture);
+    esp_video_capture_service_ctx_t *ctx = esp_video_capture_service_ctx_find(node->capture);
+    if (ctx != NULL) {
+        portENTER_CRITICAL(&s_overlay_lock);
+        for (video_capture_overlay_node_t **cur = &ctx->overlay_list; *cur != NULL; cur = &(*cur)->next) {
+            if (*cur == node) {
+                *cur = node->next;
+                break;
+            }
+        }
+        portEXIT_CRITICAL(&s_overlay_lock);
+    }
+    free(node->camera_type);
+    free(node);
+}
+
+esp_err_t esp_video_capture_service_check_overlay(const esp_video_capture_service_setup_t *cfg)
+{
+    if (cfg == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    uint8_t line_num = overlay_line_num(&cfg->overlay);
+    if (!cfg->overlay.enabled || line_num == 0) {
+        return ESP_OK;
+    }
+    uint16_t stream_idx = 0;
+    const esp_video_capture_service_stream_cfg_t *stream_cfg = find_overlay_stream(cfg, &stream_idx);
+    if (stream_cfg == NULL) {
+        ESP_LOGE(TAG, "Overlay needs an enabled video stream");
+        return ESP_ERR_INVALID_ARG;
+    }
+    esp_capture_rgn_t rgn = {0};
+    uint16_t font_size = 0;
+    esp_media_video_info_t frame = {0};
+    overlay_frame_info(cfg, stream_cfg, &frame);
+    return calc_overlay_region(&frame, line_num, &rgn, &font_size);
 }
 
 esp_err_t esp_video_capture_service_apply_overlay(esp_capture_service_t *capture,
@@ -376,6 +493,10 @@ esp_err_t esp_video_capture_service_apply_overlay(esp_capture_service_t *capture
 {
     if (capture == NULL || cfg == NULL || !cfg->overlay.enabled) {
         return ESP_OK;
+    }
+    if (esp_video_capture_service_ctx_find(capture) == NULL) {
+        ESP_LOGE(TAG, "Template overlay requires esp_video_capture_service_create");
+        return ESP_ERR_NOT_SUPPORTED;
     }
     uint8_t line_num = overlay_line_num(&cfg->overlay);
     if (line_num == 0) {
@@ -390,7 +511,9 @@ esp_err_t esp_video_capture_service_apply_overlay(esp_capture_service_t *capture
 
     esp_capture_rgn_t rgn = {0};
     uint16_t font_size = 0;
-    esp_err_t ret = calc_overlay_region(&stream_cfg->video_info, line_num, &rgn, &font_size);
+    esp_media_video_info_t frame = {0};
+    overlay_frame_info(cfg, stream_cfg, &frame);
+    esp_err_t ret = calc_overlay_region(&frame, line_num, &rgn, &font_size);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Failed to select overlay font ret=%s", esp_err_to_name(ret));
         return ret;
@@ -404,31 +527,51 @@ esp_err_t esp_video_capture_service_apply_overlay(esp_capture_service_t *capture
     if (ret == ESP_OK) {
         ret = draw_overlay_text(overlay, &cfg->overlay, &rgn, font_size);
     }
+    esp_capture_sink_handle_t sink = NULL;
     if (ret == ESP_OK) {
-        esp_capture_sink_handle_t sink = NULL;
         ret = esp_capture_service_get_sink_handle(capture, stream_idx, &sink);
-        if (ret == ESP_OK) {
-            ret = capture_err_to_esp(esp_capture_sink_add_overlay(sink, overlay));
-        }
-        if (ret == ESP_OK) {
-            ret = capture_err_to_esp(esp_capture_sink_enable_overlay(sink, true));
-        }
+    }
+    /* Track the overlay before the sink can reference it: once added, the sink keeps using it until
+       the capture is torn down, so from then on only esp_video_capture_service_cleanup_overlays frees it. */
+    video_capture_overlay_node_t *node = NULL;
+    if (ret == ESP_OK) {
+        ret = register_overlay(capture, overlay, &cfg->overlay, &rgn, font_size, &node);
     }
     if (ret == ESP_OK) {
-        ret = register_overlay(capture, overlay, &cfg->overlay, &rgn, font_size);
+        ret = capture_err_to_esp(esp_capture_sink_add_overlay(sink, overlay));
+        if (ret != ESP_OK) {
+            unregister_overlay(node);
+            node = NULL;
+        }
     }
-    if (ret == ESP_OK && esp_video_capture_service_ctx_find(capture) == NULL) {
-        /* Raw esp_capture_service_create path has no video deinit_cb; ensure destroy frees overlays. */
-        (void)esp_capture_service_set_deinit_cb(capture, overlay_only_deinit_cb, NULL);
-    }
-    if (ret != ESP_OK) {
+    if (node == NULL) {
         if (overlay->close != NULL) {
             overlay->close(overlay);
         }
         free(overlay);
         ESP_LOGE(TAG, "Failed to apply overlay ret=%s", esp_err_to_name(ret));
+        return ret;
+    }
+    ret = capture_err_to_esp(esp_capture_sink_enable_overlay(sink, true));
+    if (ret != ESP_OK) {
+        /* Keep the sink from mixing it; the overlay stays registered and is freed at capture teardown. */
+        (void)esp_capture_sink_enable_overlay(sink, false);
+        ESP_LOGE(TAG, "Failed to enable overlay ret=%s", esp_err_to_name(ret));
     }
     return ret;
+}
+
+static int collect_capture_overlays(esp_video_capture_service_ctx_t *ctx,
+                                    video_capture_overlay_node_t **out, int max_nodes)
+{
+    int count = 0;
+    portENTER_CRITICAL(&s_overlay_lock);
+    for (video_capture_overlay_node_t *node = ctx->overlay_list; node != NULL && count < max_nodes;
+         node = node->next) {
+        out[count++] = node;
+    }
+    portEXIT_CRITICAL(&s_overlay_lock);
+    return count;
 }
 
 esp_err_t esp_video_capture_service_overlay_enable_redraw(esp_capture_service_t *capture, bool enable)
@@ -436,14 +579,16 @@ esp_err_t esp_video_capture_service_overlay_enable_redraw(esp_capture_service_t 
     if (capture == NULL) {
         CAPTURE_SERVICE_RET_FOR(ESP_ERR_INVALID_ARG, "Invalid capture");
     }
-    bool found = false;
+    esp_video_capture_service_ctx_t *ctx = esp_video_capture_service_ctx_find(capture);
+    if (ctx == NULL) {
+        CAPTURE_SERVICE_RET_FOR(ESP_ERR_NOT_SUPPORTED, "Template overlay belongs to esp_video_capture_service_create");
+    }
+    video_capture_overlay_node_t *nodes[ESP_VIDEO_CAPTURE_SERVICE_MAX_STREAM_NUM];
+    int count = collect_capture_overlays(ctx, nodes, ESP_VIDEO_CAPTURE_SERVICE_MAX_STREAM_NUM);
+    bool found = count > 0;
     esp_err_t ret = ESP_OK;
-    for (video_capture_overlay_node_t *node = s_overlay_list; node != NULL; node = node->next) {
-        if (node->capture != capture) {
-            continue;
-        }
-        found = true;
-        esp_err_t op_ret = enable ? start_overlay_redraw(node) : stop_overlay_redraw(node);
+    for (int i = 0; i < count; i++) {
+        esp_err_t op_ret = enable ? start_overlay_redraw(nodes[i]) : stop_overlay_redraw(nodes[i]);
         if (op_ret != ESP_OK && ret == ESP_OK) {
             ret = op_ret;
         }
@@ -464,6 +609,14 @@ esp_err_t esp_video_capture_service_apply_overlay(esp_capture_service_t *capture
     return (cfg != NULL && cfg->overlay.enabled) ? ESP_ERR_NOT_SUPPORTED : ESP_OK;
 }
 
+esp_err_t esp_video_capture_service_check_overlay(const esp_video_capture_service_setup_t *cfg)
+{
+    if (cfg == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    return cfg->overlay.enabled ? ESP_ERR_NOT_SUPPORTED : ESP_OK;
+}
+
 esp_err_t esp_video_capture_service_overlay_enable_redraw(esp_capture_service_t *capture, bool enable)
 {
     if (capture == NULL) {
@@ -481,22 +634,40 @@ esp_err_t esp_video_capture_service_cleanup_overlays(esp_capture_service_t *capt
     if (capture == NULL) {
         return ESP_ERR_INVALID_ARG;
     }
+    esp_video_capture_service_ctx_t *ctx = esp_video_capture_service_ctx_find(capture);
+    if (ctx == NULL) {
+        return ESP_OK;
+    }
     (void)esp_video_capture_service_overlay_enable_redraw(capture, false);
-    video_capture_overlay_node_t **cur = &s_overlay_list;
+    video_capture_overlay_node_t *removed = NULL;
+    portENTER_CRITICAL(&s_overlay_lock);
+    video_capture_overlay_node_t **cur = &ctx->overlay_list;
     while (*cur != NULL) {
         video_capture_overlay_node_t *node = *cur;
-        if (node->capture != capture) {
-            cur = &node->next;
-            continue;
-        }
         *cur = node->next;
-        if (node->overlay != NULL) {
-            if (node->overlay->close != NULL) {
-                node->overlay->close(node->overlay);
+        node->next = removed;
+        removed = node;
+    }
+    portEXIT_CRITICAL(&s_overlay_lock);
+    while (removed != NULL) {
+        video_capture_overlay_node_t *node = removed;
+        removed = node->next;
+        node->next = NULL;
+        if (node->task != NULL) {
+            /* Redraw stop timed out. The task may still draw into this overlay, so it frees the node. */
+            bool handed_over = false;
+            portENTER_CRITICAL(&s_overlay_lock);
+            if (node->task_running) {
+                node->orphaned = true;
+                handed_over = true;
             }
-            free(node->overlay);
+            portEXIT_CRITICAL(&s_overlay_lock);
+            if (handed_over) {
+                ESP_LOGW(TAG, "Overlay redraw task still busy, it releases the overlay on exit");
+                continue;
+            }
         }
-        free(node);
+        free_overlay_node(node);
     }
     return ESP_OK;
 }

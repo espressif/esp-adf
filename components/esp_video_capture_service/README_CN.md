@@ -167,7 +167,7 @@ typedef struct {
 typedef struct {
     uint16_t                                stream_num;             /* 1..ESP_VIDEO_CAPTURE_SERVICE_MAX_STREAM_NUM (2) */
     esp_video_capture_service_stream_cfg_t  streams[...];
-    uint8_t                                 fb_num;                 /* V4L2 缓冲数量；0 使用 Kconfig */
+    uint8_t                                 fb_num;                 /* V4L2 缓冲数量；0 使用 2，最大 4 */
     esp_video_capture_service_overlay_cfg_t overlay;
     uint32_t                                fixed_src_sample_rate;  /* 固定原始音频采样率；0 表示保持默认 */
     esp_capture_audio_src_if_t             *audio_src;              /* NULL 选择挂接的 codec / AI 源 */
@@ -181,8 +181,16 @@ typedef struct {
 
 - start 前可多次 apply；已有采集状态会被拆除并重建。运行中 apply 会被拒绝。
 - **disabled 的 stream 仍会被配置**（会添加 track），但应用配置后会被显式禁用。之后可用 `esp_capture_service_enable_stream()` 启用。
-- `video_info.codec` 非 0 时添加视频 track；`audio_info.codec` 非 0 时添加音频 track。至少需要一条媒体 track。
+- `video_info.codec` 非 0 时添加视频 track。`width`、`height`、`fps` 不能为 0。`bitrate` 没有上限，`0` 使用编码器自动码率。GOP 不是 setup 字段，也没有上限；`0` 使用 esp_video_codec 的自动 GOP（2 秒乘以 `fps`）。`audio_info.codec` 非 0 时添加音频 track。至少需要一条媒体 track。
 - 常见视频编码：H264 / MJPEG / RGB565。常见音频编码：AAC / G711A / PCM。存储容器：MP4 / TS / FLV。
+- `fb_num` 设置默认 V4L2 源的帧缓冲数量（`0` 使用 2；超过 4 时截为 4）。仅在 `video_src` 为 NULL 时生效。之后以不同值 apply 时，会在旧 capture 关闭后重建该源。每个缓冲保存一整帧摄像头图像，通常位于 PSRAM：
+
+| 摄像头输出 | 单个缓冲 | `fb_num = 2` | `fb_num = 3` |
+| --- | --- | --- | --- |
+| 1280x720 YUV420 | 约 1.3 MB | 约 2.6 MB | 约 4.0 MB |
+| 1280x720 RGB565 | 约 1.8 MB | 约 3.5 MB | 约 5.3 MB |
+| 1920x1080 YUV420 | 约 3.0 MB | 约 5.9 MB | 约 8.9 MB |
+| 1920x1080 RGB565 | 约 4.0 MB | 约 7.9 MB | 约 11.9 MB |
 
 ### 叠加层
 
@@ -196,12 +204,13 @@ typedef struct {
 ```
 
 - 需要 `CONFIG_ESP_CAPTURE_ENABLE_VIDEO_OVERLAY=y`；绘制文字时还需要至少一个 painter 字体（例如 `CONFIG_ESP_PAINTER_BASIC_FONT_24`）。
-- 多 stream 共享同一叠加层时，请同时设置 `share_overlay = true` 与 `overlay.enabled`。
+- 多 stream 共享同一叠加层时，请同时设置 `share_overlay = true` 与 `overlay.enabled`。共享仅在视频 stream 多于一路时生效；单路视频始终在其 sink 管线内叠加。共享叠加层按源分辨率混合，文字尺寸按最大的一路视频计算。
 - 应用配置后调用 `esp_video_capture_service_overlay_enable_redraw(capture, true)`，可在运行期间大约每 900 ms 刷新时间戳文字。
+- 这是 `esp_video_capture_service_create()` 创建的 capture 上的模板叠加层，节点保存在该 video capture 实例上。自定义叠加层请拿到 capture 句柄后直接调用 `esp_capture` 的 sink overlay API。
 
 ### 全速解码
 
-当摄像头输出压缩格式且 sink 需要重编码时（例如 UVC MJPEG / H.264 → H.264 / MJPEG），设置 `full_speed_decode = true`。需要 `CONFIG_ESP_CAPTURE_ENABLE_VIDEO_DECODER=y`。建议将 `CONFIG_ESP_CAPTURE_VIDEO_DEC_OUT_POOL_SIZE` 调到 3。
+当摄像头输出压缩格式且 sink 需要重编码时（例如 UVC MJPEG / H.264 → H.264 / MJPEG），设置 `full_speed_decode = true`。需要 `CONFIG_ESP_CAPTURE_ENABLE_VIDEO_DECODER=y`，否则该标志会被忽略且不报错。建议将 `CONFIG_ESP_CAPTURE_VIDEO_DEC_OUT_POOL_SIZE` 调到 3。
 
 ## 创建配置
 
@@ -212,7 +221,7 @@ typedef struct {
 | `audio_dev_name` | board-manager 音频 ADC 设备名；`NULL` 使用默认值 |
 | `video_dev_name` | board-manager 摄像头设备名；`NULL` 使用默认值 |
 | `pool` | 可选 GMF pool，会转发给 AI 音频；`NULL` 时在 open 时创建内部 pool。由调用方持有。 |
-| `max_stream_num` | 最大输出 stream 数；`0` 表示 1 |
+| `max_stream_num` | 最大输出 stream 数，最大为 `ESP_VIDEO_CAPTURE_SERVICE_MAX_STREAM_NUM`（2）；`0` 表示 1。双路配置需设为 2；apply 的 stream 数超过该值会被拒绝 |
 
 > create / destroy / 配置 API **非线程安全**，需由应用程序串行化调用。
 
@@ -257,7 +266,7 @@ esp_video_capture_service_overlay_enable_redraw(capture, true);
 - create / 配置前必须先初始化摄像头（录制音频时还需初始化 audio ADC）。
 - 使用 AI 音频源时，必须在 `apply_setup()` 之前配置 AI 功能。
 - stop / destroy 前必须释放所有已获取帧。
-- 对应 `esp_capture` Kconfig 未开启时，overlay 与全速解码会返回 `ESP_ERR_NOT_SUPPORTED`。
+- `CONFIG_ESP_CAPTURE_ENABLE_VIDEO_OVERLAY` 未开启时，overlay 会返回 `ESP_ERR_NOT_SUPPORTED`；`CONFIG_ESP_CAPTURE_ENABLE_VIDEO_DECODER` 未开启时，`full_speed_decode` 会被静默忽略（不返回错误）。
 - muxer 配置的存储目录由 `esp_capture_service` 自动创建（最大深度 2，例如 `/sdcard/video_capture`）。
 - muxer 延迟绑定、超时语义与链接规则请参见 [`esp_capture_service`](../esp_capture_service/README_CN.md)。
 

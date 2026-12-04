@@ -11,7 +11,7 @@
         },
         "fb_num": {
           "type": "integer",
-          "description": "V4L2 frame buffer count; 0 uses Kconfig default"
+          "description": "V4L2 frame buffer count; 0 uses 2, values above 4 are clamped; a changed count rebuilds the default source on the next apply"
         },
         "share_overlay": {
           "type": "boolean",
@@ -39,21 +39,28 @@
               "enabled": { "type": "boolean" },
               "audio_codec": {
                 "type": "string",
+                "maxLength": 4,
                 "description": "Optional audio FourCC such as 'AAC '; omit or empty for no audio track"
               },
-              "sample_rate": { "type": "integer" },
-              "bits_per_sample": { "type": "integer" },
-              "channel": { "type": "integer" },
-              "audio_bitrate": { "type": "integer" },
+              "sample_rate": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+              "bits_per_sample": { "type": "integer", "minimum": 0, "maximum": 255 },
+              "channel": { "type": "integer", "minimum": 0, "maximum": 255 },
+              "audio_bitrate": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
               "video_codec": {
                 "type": "string",
-                "description": "Optional video FourCC such as 'H264' or 'MJPG'"
+                "maxLength": 4,
+                "description": "Optional video FourCC such as 'H264' or 'MJPG'. When set, width, height, and fps of at least 1 are required"
               },
-              "width": { "type": "integer" },
-              "height": { "type": "integer" },
-              "fps": { "type": "integer" },
-              "video_bitrate": { "type": "integer" },
-              "muxer_type": { "type": "string" },
+              "width": { "type": "integer", "minimum": 0, "maximum": 65535 },
+              "height": { "type": "integer", "minimum": 0, "maximum": 65535 },
+              "fps": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 65535,
+                "description": "Frames per second. Required and at least 1 when video_codec is set; omit for an audio-only stream"
+              },
+              "video_bitrate": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+              "muxer_type": { "type": "string", "maxLength": 4 },
               "auto_record": { "type": "boolean" },
               "streaming": { "type": "boolean" },
               "storage_dir": { "type": "string" }

@@ -16,7 +16,7 @@ idf_component_register(
     INCLUDE_DIRS "include"
     PRIV_INCLUDE_DIRS
         "private_inc"
-    REQUIRES esp_audio_capture_service
+    REQUIRES esp_capture_service esp_audio_capture_service esp_capture esp_board_manager esp_muxer
     EMBED_FILES ${embed_files}
 )
 

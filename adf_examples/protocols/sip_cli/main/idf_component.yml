@@ -5,7 +5,7 @@ dependencies:
   # Video capture is used when `-v` is not none; audio-only sessions use the audio service below
   espressif/esp_video_capture_service:
     require: public
-    version: "~0.5"
+    version: "~1.0.0-beta1"
     override_path: "../../../../components/esp_video_capture_service"
 
   espressif/esp_audio_capture_service:

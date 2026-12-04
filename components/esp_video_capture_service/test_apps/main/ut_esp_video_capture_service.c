@@ -134,11 +134,11 @@ static void unregister_fake_muxers(void)
 static esp_capture_service_t *create_capture(uint16_t max_stream_num)
 {
     esp_capture_service_t *capture = NULL;
-    esp_capture_service_cfg_t cfg = {
-        .name = "video-rec-ut",
+    esp_video_capture_service_cfg_t cfg = {
+        .service_name = "video-rec-ut",
         .max_stream_num = max_stream_num,
     };
-    TEST_ASSERT_EQUAL(ESP_OK, esp_capture_service_create(&cfg, &capture));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_video_capture_service_create(&cfg, &capture));
     return capture;
 }
 
@@ -232,8 +232,20 @@ static void drain_stream(esp_capture_service_t *capture, esp_media_stream_id_t s
     }
 }
 
+/* The fake source fills its last buffer with 0xff, so a white pixel only proves the overlay when the
+   bottom-right pixel, which lies outside the top-left overlay region, is not white as well. */
+static bool frame_is_fully_lit(const esp_media_frame_t *frame)
+{
+    const uint16_t *pixels = (const uint16_t *)frame->data;
+    uint32_t pixel_num = frame->size / sizeof(uint16_t);
+    return pixel_num > 0 && pixels[pixel_num - 1] == 0xffff;
+}
+
 static bool frame_has_white_pixel(const esp_media_frame_t *frame)
 {
+    if (frame_is_fully_lit(frame)) {
+        return false;
+    }
     const uint16_t *pixels = (const uint16_t *)frame->data;
     uint32_t pixel_num = frame->size / sizeof(uint16_t);
     for (uint32_t i = 0; i < pixel_num; i++) {
@@ -250,6 +262,26 @@ TEST_CASE("video rec service create validates board discovery path", "[esp_video
     TEST_ASSERT_EQUAL(ESP_OK, esp_video_capture_service_create(NULL, &capture));
     TEST_ASSERT_NOT_NULL(capture);
     esp_capture_service_destroy(capture);
+}
+
+TEST_CASE("video rec service create bounds max_stream_num", "[esp_video_capture_service]")
+{
+    esp_capture_service_t *capture = NULL;
+    esp_video_capture_service_cfg_t cfg = ESP_VIDEO_CAPTURE_SERVICE_CFG_DEFAULT();
+    cfg.max_stream_num = ESP_VIDEO_CAPTURE_SERVICE_MAX_STREAM_NUM + 1;
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, esp_video_capture_service_create(&cfg, &capture));
+    TEST_ASSERT_NULL(capture);
+
+    /* Default max_stream_num is 1: a dual-stream apply is rejected up front with a clear error */
+    cfg.max_stream_num = 0;
+    TEST_ASSERT_EQUAL(ESP_OK, esp_video_capture_service_create(&cfg, &capture));
+    TEST_ASSERT_NOT_NULL(capture);
+    esp_capture_video_src_if_t *video = new_fake_video_src();
+    esp_video_capture_service_setup_t setup_cfg = make_setup_cfg(video, NULL, 2);
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, esp_video_capture_service_apply_setup(capture, &setup_cfg));
+    setup_cfg.stream_num = 1;
+    TEST_ASSERT_EQUAL(ESP_OK, esp_video_capture_service_apply_setup(capture, &setup_cfg));
+    destroy_capture_and_srcs(capture, NULL, video);
 }
 
 TEST_CASE("video rec setup streams dual streams", "[esp_video_capture_service]")
@@ -391,4 +423,148 @@ TEST_CASE("video rec setup supports text overlay", "[esp_video_capture_service]"
     TEST_ASSERT_TRUE(found_overlay);
     TEST_ASSERT_EQUAL(ESP_OK, esp_video_capture_service_overlay_enable_redraw(capture, false));
     destroy_capture_and_srcs(capture, NULL, video);
+}
+
+static bool provider_shows_overlay(const esp_media_provider_t *provider, uint8_t rounds)
+{
+    bool found_overlay = false;
+    for (uint8_t i = 0; i < rounds; i++) {
+        esp_media_frame_t frame = {
+            .type = ESP_MEDIA_TRACK_TYPE_VIDEO,
+        };
+        TEST_ASSERT_EQUAL(ESP_OK, esp_media_provider_acquire_frame(provider, &frame, TEST_TIMEOUT_MS));
+        TEST_ASSERT_NOT_NULL(frame.data);
+        found_overlay = found_overlay || frame_has_white_pixel(&frame);
+        TEST_ASSERT_EQUAL(ESP_OK, esp_media_provider_release_frame(provider, &frame));
+    }
+    return found_overlay;
+}
+
+TEST_CASE("video rec rejected apply keeps attached overlay", "[esp_video_capture_service]")
+{
+    esp_capture_service_t *capture = create_capture(1);
+    esp_capture_video_src_if_t *video = new_fake_video_src();
+    esp_video_capture_service_setup_t setup_cfg = make_setup_cfg(video, NULL, 1);
+    setup_cfg.overlay = (esp_video_capture_service_overlay_cfg_t) {
+        .enabled = true,
+        .show_camera_type = true,
+        .show_datetime = true,
+        .camera_type = "Espressif",
+    };
+    TEST_ASSERT_EQUAL(ESP_OK, esp_video_capture_service_apply_setup(capture, &setup_cfg));
+
+    esp_media_provider_t provider = {0};
+    TEST_ASSERT_EQUAL(ESP_OK, esp_capture_service_get_provider(capture, ESP_MEDIA_DEFAULT_STREAM, &provider));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_service_start(ESP_SERVICE_BASE(capture)));
+
+    /* Apply while running is rejected; the overlay still attached to the running sink must survive */
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, esp_video_capture_service_apply_setup(capture, &setup_cfg));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_video_capture_service_overlay_enable_redraw(capture, true));
+    TEST_ASSERT_TRUE(provider_shows_overlay(&provider, 10));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_video_capture_service_overlay_enable_redraw(capture, false));
+
+    /* Stopped, but more streams than max_stream_num: rejected before teardown, old capture stays configured */
+    TEST_ASSERT_EQUAL(ESP_OK, esp_service_stop(ESP_SERVICE_BASE(capture)));
+    esp_video_capture_service_setup_t bad_cfg = make_setup_cfg(video, NULL, 2);
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, esp_video_capture_service_apply_setup(capture, &bad_cfg));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_video_capture_service_overlay_enable_redraw(capture, true));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_capture_service_get_provider(capture, ESP_MEDIA_DEFAULT_STREAM, &provider));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_service_start(ESP_SERVICE_BASE(capture)));
+    TEST_ASSERT_TRUE(provider_shows_overlay(&provider, 10));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_video_capture_service_overlay_enable_redraw(capture, false));
+    destroy_capture_and_srcs(capture, NULL, video);
+}
+
+TEST_CASE("video rec invalid overlay setup is rejected before reconfigure", "[esp_video_capture_service]")
+{
+    esp_capture_service_t *capture = create_capture(1);
+    esp_capture_video_src_if_t *video = new_fake_video_src();
+    esp_video_capture_service_setup_t setup_cfg = make_setup_cfg(video, NULL, 1);
+    setup_cfg.overlay = (esp_video_capture_service_overlay_cfg_t) {
+        .enabled = true,
+        .show_camera_type = true,
+        .show_datetime = true,
+        .camera_type = "Espressif",
+    };
+    TEST_ASSERT_EQUAL(ESP_OK, esp_video_capture_service_apply_setup(capture, &setup_cfg));
+
+    /* Overlay requested but its only video stream is disabled: must fail before the capture is rebuilt */
+    esp_video_capture_service_setup_t bad_cfg = setup_cfg;
+    bad_cfg.streams[0].enabled = false;
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, esp_video_capture_service_apply_setup(capture, &bad_cfg));
+
+    /* The previous configuration, including its overlay, is still in place */
+    esp_media_provider_t provider = {0};
+    TEST_ASSERT_EQUAL(ESP_OK, esp_capture_service_get_provider(capture, ESP_MEDIA_DEFAULT_STREAM, &provider));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_service_start(ESP_SERVICE_BASE(capture)));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_video_capture_service_overlay_enable_redraw(capture, true));
+    TEST_ASSERT_TRUE(provider_shows_overlay(&provider, 10));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_video_capture_service_overlay_enable_redraw(capture, false));
+    destroy_capture_and_srcs(capture, NULL, video);
+}
+
+static int first_white_row(const esp_media_frame_t *frame)
+{
+    const uint16_t *pixels = (const uint16_t *)frame->data;
+    uint32_t pixel_num = frame->size / sizeof(uint16_t);
+    for (uint32_t i = 0; i < pixel_num; i++) {
+        if (pixels[i] == 0xffff) {
+            return (int)(i / TEST_VIDEO_W);
+        }
+    }
+    return -1;
+}
+
+static int fresh_frame_first_white_row(esp_capture_service_t *capture, const esp_media_provider_t *provider)
+{
+    drain_stream(capture, ESP_MEDIA_DEFAULT_STREAM, 1);
+    for (uint8_t i = 0; i < 6; i++) {
+        esp_media_frame_t frame = {
+            .type = ESP_MEDIA_TRACK_TYPE_VIDEO,
+        };
+        TEST_ASSERT_EQUAL(ESP_OK, esp_media_provider_acquire_frame(provider, &frame, TEST_TIMEOUT_MS));
+        TEST_ASSERT_NOT_NULL(frame.data);
+        bool fully_lit = frame_is_fully_lit(&frame);
+        int row = first_white_row(&frame);
+        TEST_ASSERT_EQUAL(ESP_OK, esp_media_provider_release_frame(provider, &frame));
+        /* Skip the all-white fake source buffer; its row 0 says nothing about the overlay */
+        if (!fully_lit) {
+            return row;
+        }
+    }
+    TEST_FAIL_MESSAGE("No fake source frame without full white fill");
+    return -1;
+}
+
+TEST_CASE("video rec overlay redraw keeps camera type after caller buffer is gone", "[esp_video_capture_service]")
+{
+    esp_capture_service_t *capture = create_capture(1);
+    esp_capture_video_src_if_t *video = new_fake_video_src();
+    /* Caller-owned buffer, like the cJSON string used by the MCP apply_setup tool */
+    char *camera_type = strdup("WWWWWWWW");
+    TEST_ASSERT_NOT_NULL(camera_type);
+    esp_video_capture_service_setup_t setup_cfg = make_setup_cfg(video, NULL, 1);
+    setup_cfg.overlay = (esp_video_capture_service_overlay_cfg_t) {
+        .enabled = true,
+        .show_camera_type = true,
+        .show_datetime = true,
+        .camera_type = camera_type,
+    };
+    TEST_ASSERT_EQUAL(ESP_OK, esp_video_capture_service_apply_setup(capture, &setup_cfg));
+    /* Invalidate the caller string once apply returned (kept allocated so the old code reads "" deterministically) */
+    memset(camera_type, 0, strlen(camera_type));
+
+    esp_media_provider_t provider = {0};
+    TEST_ASSERT_EQUAL(ESP_OK, esp_capture_service_get_provider(capture, ESP_MEDIA_DEFAULT_STREAM, &provider));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_service_start(ESP_SERVICE_BASE(capture)));
+    int camera_row = fresh_frame_first_white_row(capture, &provider);
+    TEST_ASSERT_GREATER_OR_EQUAL(0, camera_row);
+
+    /* Let the redraw task repaint at least twice; the camera type line must still be drawn on top */
+    TEST_ASSERT_EQUAL(ESP_OK, esp_video_capture_service_overlay_enable_redraw(capture, true));
+    vTaskDelay(pdMS_TO_TICKS(2000));
+    TEST_ASSERT_EQUAL(camera_row, fresh_frame_first_white_row(capture, &provider));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_video_capture_service_overlay_enable_redraw(capture, false));
+    destroy_capture_and_srcs(capture, NULL, video);
+    free(camera_type);
 }
