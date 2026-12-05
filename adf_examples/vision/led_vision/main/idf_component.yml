@@ -1,0 +1,27 @@
+dependencies:
+  idf:
+    version: ">=5.5.3"
+  espressif/esp_board_manager:
+    version: "0.7.3~1"
+  espressif/esp_cam_sensor:
+    version: "2.6.0"
+  espressif/esp_video:
+    version: "2.5.0"
+  espressif/esp_video_codec:
+    version: "0.5.7"
+  espressif/esp_capture:
+    version: "1.1.1"
+  # esp_capture_defaults.h exposes audio-device declarations, so consumers of
+  # that public header also need the codec-device include path.
+  espressif/esp_codec_dev:
+    version: "~2.0.0-beta1"
+  espressif/esp_ambient_led:
+    version: "1.0.0"
+  espressif/led_strip:
+    version: "3.1.0~1"
+  espressif/esp_config_manager:
+    version: "^0.5"
+    override_path: "../../../../components/esp_config_manager"
+  espressif/esp_wifi_service:
+    version: "^0.5.3"
+    override_path: "../../../../components/esp_wifi_service"

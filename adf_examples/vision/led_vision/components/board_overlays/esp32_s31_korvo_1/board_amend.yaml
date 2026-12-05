@@ -1,0 +1,6 @@
+version: "1.0"
+description: "LED Vision device configuration for ESP32-S31-Korvo-1"
+
+apply:
+  - board_devices.yaml
+  - sdkconfig.defaults.board

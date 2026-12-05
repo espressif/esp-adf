@@ -1,0 +1,216 @@
+<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/><title>LED Vision 配置</title><style>*{box-sizing:border-box}body{margin:0;background:#f5f5f7;color:#1d1d1f;font:17px/1.47059 -apple-system,BlinkMacSystemFont,'SF Pro Text','Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;-webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale}.shell{max-width:692px;margin:0 auto;padding:44px 22px 88px}h1{font-size:28px;font-weight:600;letter-spacing:-0.03em;line-height:1.15;margin:0 0 10px;color:#1d1d1f}.lede{font-size:14px;line-height:1.5;color:#86868b;margin:0 0 14px}#s{font-size:14px;line-height:1.5;color:#636366;margin:0 0 36px}.sheet{background:#fff;border-radius:12px;padding:22px 24px 20px;margin-bottom:11px;box-shadow:0 1px 3px rgba(0,0,0,.06)}.sheet fieldset{border:0;margin:0;padding:0;min-width:0}.sheet h2{font-size:17px;font-weight:600;margin:0 0 6px;letter-spacing:-0.02em}.subhead{font-size:15px;font-weight:600;margin:24px 0 10px;padding-top:20px;border-top:1px solid #e8e8ed}.subhead.first{margin-top:0;padding-top:0;border:0}.sheet>p.desc{font-size:12px;line-height:1.45;color:#86868b;margin:0 0 18px}.field>p.desc{font-size:12px;line-height:1.45;color:#86868b;margin:10px 0 0}#wrap{position:relative;width:100%;max-width:1280px;border-radius:10px;background:#fff;box-shadow:inset 0 0 0 1px rgba(0,0,0,.06)}#cam{display:block;width:100%;height:auto;cursor:crosshair;vertical-align:top;background:#ececef;border-radius:10px}#cv{position:absolute;left:0;top:0;pointer-events:auto;cursor:crosshair;touch-action:none}#lp{position:fixed;right:16px;top:16px;width:200px;height:200px;border:2px solid #0071e3;border-radius:50%;box-shadow:0 6px 16px rgba(0,0,0,.25);background:#000;display:none;pointer-events:none;z-index:9999;overflow:hidden}#lp canvas{display:block;width:100%;height:100%;image-rendering:pixelated;image-rendering:crisp-edges}.tools{display:flex;flex-wrap:wrap;gap:16px 18px;margin:18px 0 20px;align-items:center}button{margin:0;padding:10px 22px;font:inherit;font-size:15px;font-weight:400;border:none;border-radius:12px;cursor:pointer;-webkit-tap-highlight-color:transparent;transition:opacity .15s}button:active{opacity:.75}button:disabled{opacity:.5;cursor:wait}button#bNew,button#bClr{background:#e8e8ed;color:#1d1d1f}button#bAmbientRead{background:#e8e8ed;color:#1d1d1f}button#bAmbientApply{background:#0071e3;color:#fff}button#bPcolorRead{background:#e8e8ed;color:#1d1d1f}button#bPcolorApply{background:#0071e3;color:#fff}button#bCamRead{background:#e8e8ed;color:#1d1d1f}button#bCamApply{background:#0071e3;color:#fff}select{padding:10px 12px;border:1px solid #d2d2d7;border-radius:10px;font:inherit;font-size:15px;background:#fff;cursor:pointer}.field>select{display:block;width:100%;max-width:220px}.coord-wrap{border-radius:12px;overflow:hidden;background:#fafafa;box-shadow:inset 0 0 0 1px rgba(0,0,0,.06);margin-bottom:8px}.coord-row{display:grid;grid-template-columns:72px 1fr 1fr;align-items:center;font-size:15px}.coord-head{background:#f5f5f7;font-size:13px;font-weight:600;color:#86868b}.coord-row>span{padding:12px 16px;border-bottom:1px solid #ececee}.coord-row.coord-head>span{border-bottom:1px solid #e8e8ed}.coord-list .coord-row:last-child>span{border-bottom:none}.coord-list .coord-row>span:nth-child(1){color:#636366;font-weight:500}.coord-list .coord-row>span:nth-child(2),.coord-list .coord-row>span:nth-child(3){font-variant-numeric:tabular-nums;font-family:ui-monospace,'SF Mono',Menlo,monospace}.good{color:#1b5e20!important}.bad{color:#c62828!important}a{color:#0071e3;text-decoration:none}a:hover{text-decoration:underline}.mesh{font-size:15px;color:#1d1d1f}.field{margin:0 0 16px}.field:last-child{margin-bottom:0}.field>label,.field>.field-cap{display:block;font-size:13px;font-weight:500;color:#636366;margin:0 0 8px}.field>input[type=number]{display:block;width:100%;max-width:220px;padding:10px 12px;border:1px solid #d2d2d7;border-radius:10px;font:inherit;font-size:15px;background:#fff}.field .arc-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px 18px}.field .arc-grid .cell{display:flex;flex-direction:column;align-items:stretch}.field .arc-grid .cell>input,.field .arc-grid .cell>select{margin-top:auto}.field .arc-grid select{display:block;width:100%}.field .arc-grid label{font-size:12px;color:#86868b;margin-bottom:6px}.field .arc-grid input[type=number]{width:100%;padding:10px 12px;border:1px solid #d2d2d7;border-radius:10px;font:inherit;font-size:15px;background:#fff}.ae-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px}.ae-grid input{width:100%;padding:8px 4px;text-align:center;border:1px solid #d2d2d7;border-radius:8px;font:inherit}.hint{display:block;margin-top:8px;font-size:12px;color:#86868b}.control-status{font-size:13px;color:#0071e3}code{font-size:12px;background:#f5f5f7;padding:3px 7px;border-radius:6px;color:#424245;font-family:ui-monospace,'SF Mono',Menlo,Consolas,monospace}#out{font-size:13px;line-height:1.45;word-break:break-word;margin:14px 0 0;padding:14px 16px;background:#f5f5f7;border-radius:8px;color:#3a3a3c;min-height:2.5em}</style></head><body><div class="shell"><h1>LED Vision 配置</h1><p class="lede">在图像像素坐标系中依序采集 8 个标定点；标定数据随完整 Ambient 配置通过 <code>POST /ambient_ctrl</code> 提交至设备。若要查看或<strong>另存为</strong>当前一帧 JPEG，请在新标签打开 <a href="/pic" target="_blank" rel="noopener">/pic</a> 后使用浏览器「另存为」。</p><p id="s">本页不会自动请求相机图像。请先轻点「采集一帧」，再在预览图上逐点标定。</p><section class="sheet"><h2 id="ambientHeading">esp_ambient_led 完整配置</h2><p class="desc">八点标定、每边 LED 数和算法参数属于同一份配置；点击下方「应用」时通过 /ambient_ctrl 一次提交。重启恢复固件默认配置。</p><h3 class="subhead first">取景与标定</h3><p class="desc">在预览图上按下并拖动选取位置、松开落点；可拖动已有圆点微调。按下时页面右上角会固定显示局部放大镜。采满 8 个点后请在本区底部点击「应用」。</p><div id="wrap"><img id="cam" alt="preview" style="display:block;max-width:100%;min-height:160px;cursor:crosshair"/><canvas id="cv"></canvas></div><div id="lp"><canvas id="lpc" width="200" height="200"></canvas></div><div class="tools"><button type="button" id="bNew">采集一帧</button><button type="button" id="bClr">清除</button><span id="captureOut" class="control-status" role="status"></span></div><div class="coord-wrap" role="grid" aria-label="标定点像素坐标"><div class="coord-row coord-head"><span>序号</span><span>x</span><span>y</span></div><div id="tb" class="coord-list"></div></div><p id="out"></p><fieldset id="ambientControls" disabled aria-labelledby="ambientHeading"><h3 class="subhead">每边 LED 数</h3><div class="mesh"><div class="field"><div class="arc-grid"><div class="cell"><label for="a0">top / bottom</label><input type="number" id="a0" min="2" max="255" step="1" placeholder="32"/></div><div class="cell"><label for="a1">left / right</label><input type="number" id="a1" min="2" max="255" step="1" placeholder="18"/></div></div></div><p class="desc" style="margin-bottom:0;margin-top:8px">若参数无效，设备将沿用上次有效配置。</p></div><h3 class="subhead">算法参数</h3><p class="desc">调整 ROI 比例、动态黑边偏移阈值等参数；点「读取」获取设备当前值，修改后点「应用」即时生效。</p><div class="mesh"><div class="field"><label class="field-cap" for="sptStart">标定点起始角 pts.start_corner</label><select id="sptStart"><option value="0">0 TL 左上</option><option value="1">1 TR 右上</option><option value="2">2 BR 右下</option><option value="3">3 BL 左下</option></select></div><div class="field"><label class="field-cap" for="sptWind">标定点绕行方向 pts.winding</label><select id="sptWind"><option value="0">0 CCW 逆时针</option><option value="1">1 CW 顺时针</option></select></div><div class="field"><span class="field-cap">ROI 比例 roi_number.scale（每边 0.05–1.0，顺序：上/右/下/左）</span><div class="arc-grid"><div class="cell"><label for="sRoiT">上</label><input type="number" id="sRoiT" min="0.05" max="1" step="any"/></div><div class="cell"><label for="sRoiR">右</label><input type="number" id="sRoiR" min="0.05" max="1" step="any"/></div><div class="cell"><label for="sRoiB">下</label><input type="number" id="sRoiB" min="0.05" max="1" step="any"/></div><div class="cell"><label for="sRoiL">左</label><input type="number" id="sRoiL" min="0.05" max="1" step="any"/></div></div></div><div class="field"><label class="field-cap" for="sOutStart">输出起始角 roi_number.start_corner</label><select id="sOutStart"><option value="0">0 TL 左上</option><option value="1">1 TR 右上</option><option value="2">2 BR 右下</option><option value="3">3 BL 左下</option></select></div><div class="field"><label class="field-cap" for="sOutWind">输出绕行方向 roi_number.winding</label><select id="sOutWind"><option value="0">0 CCW 逆时针</option><option value="1">1 CW 顺时针</option></select></div><div class="field"><span class="field-cap">黑边亮度阈值 roi_th（越大越灵敏，上/右/下/左）</span><div class="arc-grid"><div class="cell"><label for="sThT">上</label><input type="number" id="sThT" min="0" max="255" step="any"/></div><div class="cell"><label for="sThR">右</label><input type="number" id="sThR" min="0" max="255" step="any"/></div><div class="cell"><label for="sThB">下</label><input type="number" id="sThB" min="0" max="255" step="any"/></div><div class="cell"><label for="sThL">左</label><input type="number" id="sThL" min="0" max="255" step="any"/></div></div></div><div class="field"><span class="field-cap">最大偏移 max_shift（大于 0 且不超过 0.5，上/右/下/左）</span><div class="arc-grid"><div class="cell"><label for="sMxT">上</label><input type="number" id="sMxT" min="0.000001" max="0.5" step="any"/></div><div class="cell"><label for="sMxR">右</label><input type="number" id="sMxR" min="0.000001" max="0.5" step="any"/></div><div class="cell"><label for="sMxB">下</label><input type="number" id="sMxB" min="0.000001" max="0.5" step="any"/></div><div class="cell"><label for="sMxL">左</label><input type="number" id="sMxL" min="0.000001" max="0.5" step="any"/></div></div></div><div class="field"><span class="field-cap">偏移步长 shift_step（上/右/下/左）</span><div class="arc-grid"><div class="cell"><label for="sSsT">上</label><input type="number" id="sSsT" min="0.000001" max="0.5" step="any"/></div><div class="cell"><label for="sSsR">右</label><input type="number" id="sSsR" min="0.000001" max="0.5" step="any"/></div><div class="cell"><label for="sSsB">下</label><input type="number" id="sSsB" min="0.000001" max="0.5" step="any"/></div><div class="cell"><label for="sSsL">左</label><input type="number" id="sSsL" min="0.000001" max="0.5" step="any"/></div></div></div><div class="field"><span class="field-cap">触发帧 delay / 恢复帧 recover / 黑边 R/G、B/G 比值范围（非负有限值，无固定上限）</span><div class="arc-grid"><div class="cell"><label for="sDly">触发帧</label><input type="number" id="sDly" min="0" max="255" step="1"/></div><div class="cell"><label for="sRcv">恢复帧</label><input type="number" id="sRcv" min="0" max="255" step="1"/></div><div class="cell"><label for="sRgMin">R/G min</label><input type="number" id="sRgMin" min="0" step="any"/></div><div class="cell"><label for="sRg">R/G max</label><input type="number" id="sRg" min="0" step="any"/></div><div class="cell"><label for="sBgMin">B/G min</label><input type="number" id="sBgMin" min="0" step="any"/></div><div class="cell"><label for="sBg">B/G max</label><input type="number" id="sBg" min="0" step="any"/></div></div></div><div class="field"><label class="field-cap" for="sJoint">四边联合偏移 joint_shift</label><select id="sJoint"><option value="0">0 关闭</option><option value="1">1 开启</option></select></div><div class="field"><span class="field-cap">最少满足块数 shift_match_count（0=全部，顺序：上[0]/右[1]/下[2]/左[3]）</span><div class="arc-grid"><div class="cell"><label for="sMcT">上</label><input type="number" id="sMcT" min="0" max="255" step="1"/></div><div class="cell"><label for="sMcR">右</label><input type="number" id="sMcR" min="0" max="255" step="1"/></div><div class="cell"><label for="sMcB">下</label><input type="number" id="sMcB" min="0" max="255" step="1"/></div><div class="cell"><label for="sMcL">左</label><input type="number" id="sMcL" min="0" max="255" step="1"/></div></div></div><div class="field"><span class="field-cap">初始偏移级别 start_index（整数，0=不偏移；recover 时也重置到此值，顺序：上/右/下/左）</span><div class="arc-grid"><div class="cell"><label for="sSimT">上</label><input type="number" id="sSimT" min="0" max="255" step="1"/></div><div class="cell"><label for="sSimR">右</label><input type="number" id="sSimR" min="0" max="255" step="1"/></div><div class="cell"><label for="sSimB">下</label><input type="number" id="sSimB" min="0" max="255" step="1"/></div><div class="cell"><label for="sSimL">左</label><input type="number" id="sSimL" min="0" max="255" step="1"/></div></div></div><div class="field"><span class="field-cap">四边共用采样像素过滤（R/G/B 任一已启用通道命中即通过；R/G 与 B/G 同时命中比例框时剔除）</span><div class="arc-grid"><div class="cell"><label for="fuMode">四边取色方式</label><select id="fuMode"><option value="0">0 均值 MEAN</option><option value="1">1 主色 DOMINANT</option></select></div><div class="cell"><label for="fuMinOk">最低有效像素比例 %</label><input type="number" id="fuMinOk" min="0" max="100" step="1"/></div><div class="cell"><label for="fuRMin">R min</label><input type="number" id="fuRMin" min="0" max="255" step="1"/></div><div class="cell"><label for="fuRMax">R max</label><input type="number" id="fuRMax" min="0" max="255" step="1"/></div><div class="cell"><label for="fuGMin">G min</label><input type="number" id="fuGMin" min="0" max="255" step="1"/></div><div class="cell"><label for="fuGMax">G max</label><input type="number" id="fuGMax" min="0" max="255" step="1"/></div><div class="cell"><label for="fuBMin">B min</label><input type="number" id="fuBMin" min="0" max="255" step="1"/></div><div class="cell"><label for="fuBMax">B max</label><input type="number" id="fuBMax" min="0" max="255" step="1"/></div><div class="cell"><label for="fuRgMin">剔除 R/G min</label><input type="number" id="fuRgMin" min="0" step="any"/></div><div class="cell"><label for="fuRgMax">剔除 R/G max</label><input type="number" id="fuRgMax" min="0" step="any"/></div><div class="cell"><label for="fuBgMin">剔除 B/G min</label><input type="number" id="fuBgMin" min="0" step="any"/></div><div class="cell"><label for="fuBgMax">剔除 B/G max</label><input type="number" id="fuBgMax" min="0" step="any"/></div></div><span class="hint">最低有效像素比例为 0 时，任意像素通过即可；不足设定比例时回退到原始 ROI 彩色均值。</span></div></div></fieldset><div class="tools" style="margin:12px 0 0"><button type="button" id="bAmbientRead">读取</button><button type="button" id="bAmbientApply">应用</button><span id="ambientOut" class="control-status"></span></div></section><section class="sheet"><h2 id="cameraHeading">摄像头参数</h2><p class="desc">所有可调参数始终可见；点击「应用」时将整份摄像头配置一次提交。模式只决定传感器的自动或手动工作方式；重启恢复固件默认值。</p><fieldset id="cameraControls" disabled aria-labelledby="cameraHeading"><div class="field"><label for="camExposureMode">曝光模式</label><select id="camExposureMode"><option value="auto">自动曝光</option><option value="manual">手动曝光</option></select></div><div class="field"><span class="field-cap">自动曝光设定</span><div class="arc-grid"><div class="cell"><label for="camAeTarget">目标亮度（0–127）</label><input type="number" id="camAeTarget" min="0" max="127" step="1"/></div></div><span class="field-cap">4×4 测光权重（0–3）</span><div id="aeWeights" class="ae-grid"></div><span id="aeWeightRaw" class="hint"></span><p class="desc">以上参数用于自动曝光。</p></div><div class="field"><span class="field-cap">手动曝光设定 · 传感器原始值</span><div class="arc-grid"><div class="cell"><label for="camIntegrationTime">积分时间（0–65535）</label><input type="number" id="camIntegrationTime" min="0" max="65535" step="1"/></div><div class="cell"><label for="camGlobalGain">全局增益（0–4095）</label><input type="number" id="camGlobalGain" min="0" max="4095" step="1"/></div></div><p class="desc">以上参数用于手动曝光；自动曝光时显示传感器当前读回值。</p></div><div class="field"><label for="awbMode">白平衡模式</label><select id="awbMode"><option value="auto">自动白平衡</option><option value="manual">手动白平衡</option></select></div><div class="field"><span class="field-cap">手动白平衡设定 · 传感器原始值</span><div class="arc-grid"><div class="cell"><label for="awbRedGain">红色增益 R（0–255）</label><input type="number" id="awbRedGain" min="0" max="255" step="1"/></div><div class="cell"><label for="awbBlueGain">蓝色增益 B（0–255）</label><input type="number" id="awbBlueGain" min="0" max="255" step="1"/></div></div><p class="desc">自动白平衡由传感器调节 R/B；手动白平衡使用上方数值。绿色为归一化基准。</p></div><div class="field"><span class="field-cap">传感器显色数值</span><div class="arc-grid"><div class="cell"><label for="camBlueSaturation">蓝色饱和度 Cb（0–255）</label><input type="number" id="camBlueSaturation" min="0" max="255" step="1"/></div><div class="cell"><label for="camRedSaturation">红色饱和度 Cr（0–255）</label><input type="number" id="camRedSaturation" min="0" max="255" step="1"/></div><div class="cell"><label for="camContrast">对比度（0–255）</label><input type="number" id="camContrast" min="0" max="255" step="1"/></div></div><p class="desc">Gamma、颜色校正、饱和度和对比度开关沿用设备状态；固件启动默认启用。</p></div><div class="tools"><button type="button" id="bCamRead">读取</button><button type="button" id="bCamApply">应用</button><span id="camOut" class="control-status">等待读取…</span></div></fieldset></section><section class="sheet"><h2 id="pcolorHeading">应用层颜色后处理</h2><p class="desc">对 esp_ambient_led 输出应用一套全局 HSV 参数，不依赖 ROI 分区；应用后下一帧生效，重启恢复默认值。</p><fieldset id="pcolorControls" disabled aria-labelledby="pcolorHeading"><div class="field"><span class="field-cap">全局 S / V 调整（百分比）</span><div class="arc-grid"><div class="cell"><label for="cSaturation">饱和度 S</label><input type="number" id="cSaturation" min="0" max="2147483647" step="1"/></div><div class="cell"><label for="cValue">亮度 V</label><input type="number" id="cValue" min="0" max="2147483647" step="1"/></div></div></div><div class="field"><span class="field-cap">全局色环色相吸附</span><label for="cAttrEnabled"><input type="checkbox" id="cAttrEnabled"/> 启用</label><div class="arc-grid"><div class="cell"><label for="cAttrCenters">色环中心数</label><select id="cAttrCenters"><option value="6">6（每 60°）</option><option value="12">12（每 30°）</option><option value="24">24（每 15°）</option><option value="48">48（每 7.5°）</option></select></div><div class="cell"><label for="cAttrStrength">吸附强度 %（100 = 硬分类）</label><input type="number" id="cAttrStrength" min="0" max="100" step="1"/></div><div class="cell"><label for="cAttrRange">作用范围 °</label><input type="number" id="cAttrRange" min="0" max="90" step="1"/></div><div class="cell"><label for="cAttrMinSat">最低饱和度 %</label><input type="number" id="cAttrMinSat" min="0" max="100" step="1"/></div></div></div><div class="tools" style="margin:4px 0 0"><button type="button" id="bPcolorRead">读取</button><button type="button" id="bPcolorApply">应用</button><span id="pcolorOut" class="control-status">等待读取…</span></div></fieldset></section></div><script>(function(){var N=8,I=document.getElementById('cam'),C=document.getElementById('cv'),x=C.getContext('2d'),P=[],s=document.getElementById('s'),tb=document.getElementById('tb'),o=document.getElementById('out');var LP=document.getElementById('lp'),LC=document.getElementById('lpc'),lx=LC.getContext('2d');var mode='idle',dragIx=-1,pend=null,activeTouch=null,HIT=18,LP_W=200,LP_H=200,LP_SRC=100,ambientImage=null;var ambientBusy='',captureTimer=null,captureOut=document.getElementById('captureOut');
+var ambientControls = document.getElementById('ambientControls');
+function setAmbientBusy(operation) {
+    ambientBusy = operation;
+    ambientControls.disabled = !ambientImage || operation === 'read' || operation === 'apply';
+    document.getElementById('bAmbientRead').disabled = !!operation;
+    var editDisabled = !ambientImage || !!operation;
+    document.getElementById('bNew').disabled = editDisabled;
+    document.getElementById('bClr').disabled = editDisabled;
+    document.getElementById('bAmbientApply').disabled = editDisabled;
+    if (operation && mode !== 'idle') finishGesture(true);
+}
+lx.imageSmoothingEnabled=false;function drawMark(ctx,px,py,color,label){ctx.beginPath();ctx.arc(px,py,10,0,6.283);ctx.strokeStyle=color;ctx.lineWidth=2.5;ctx.stroke();ctx.strokeStyle='rgba(255,255,255,.9)';ctx.lineWidth=3;ctx.lineCap='round';ctx.beginPath();ctx.moveTo(px-9,py);ctx.lineTo(px-3,py);ctx.moveTo(px+3,py);ctx.lineTo(px+9,py);ctx.moveTo(px,py-9);ctx.lineTo(px,py-3);ctx.moveTo(px,py+3);ctx.lineTo(px,py+9);ctx.stroke();ctx.strokeStyle=color;ctx.lineWidth=1.5;ctx.beginPath();ctx.moveTo(px-9,py);ctx.lineTo(px-3,py);ctx.moveTo(px+3,py);ctx.lineTo(px+9,py);ctx.moveTo(px,py-9);ctx.lineTo(px,py-3);ctx.moveTo(px,py+3);ctx.lineTo(px,py+9);ctx.stroke();ctx.fillStyle=color;ctx.beginPath();ctx.arc(px,py,1.6,0,6.283);ctx.fill();if(label){ctx.font='600 15px -apple-system,sans-serif';ctx.strokeStyle='rgba(255,255,255,.9)';ctx.lineWidth=3;ctx.strokeText(label,px+12,py-8);ctx.fillText(label,px+12,py-8);}}function draw(){x.clearRect(0,0,C.width,C.height);var nw=I.naturalWidth,nh=I.naturalHeight;if(!nw)return;for(var i=0;i<P.length;i++){var px=P[i][0]*C.width/nw,py=P[i][1]*C.height/nh;drawMark(x,px,py,'#0071e3',String(i+1));}if(mode==='add'&&pend){var ppx=pend[0]*C.width/nw,ppy=pend[1]*C.height/nh;drawMark(x,ppx,ppy,'#ff9500',String(P.length+1));}}function tab(){tb.innerHTML='';for(var i=0;i<P.length;i++){tb.innerHTML+='<div class="coord-row"><span>'+(i+1)+'</span><span>'+P[i][0]+'</span><span>'+P[i][1]+'</span></div>';}s.textContent='已采集标定点：'+P.length+' / '+N;s.className=P.length===N?'good':'';o.textContent=P.length===N?'八点已就绪，请在完整配置区点击「应用」。':(P.length?('当前 '+P.length+' / '+N+' 点'):'');}function fit(){var r=I.getBoundingClientRect();C.width=Math.max(1,Math.round(r.width));C.height=Math.max(1,Math.round(r.height));C.style.width=r.width+'px';C.style.height=r.height+'px';draw();}function toPixClient(cx,cy){var r=I.getBoundingClientRect(),nw=I.naturalWidth,nh=I.naturalHeight;if(!nw||!nh)return null;var px=Math.round((cx-r.left)*(nw/r.width));var py=Math.round((cy-r.top)*(nh/r.height));if(px<0)px=0;if(px>=nw)px=nw-1;if(py<0)py=0;if(py>=nh)py=nh-1;return[px,py];}function toPix(ev){return toPixClient(ev.clientX,ev.clientY);}function hitTest(ex,ey){var r=C.getBoundingClientRect(),nw=I.naturalWidth,nh=I.naturalHeight;if(!nw||!nh)return -1;var mx=ex-r.left,my=ey-r.top;for(var i=P.length-1;i>=0;i--){var px=P[i][0]*C.width/nw,py=P[i][1]*C.height/nh,dx=mx-px,dy=my-py;if(dx*dx+dy*dy<=HIT*HIT)return i;}return -1;}function showLoupe(srcPx,srcPy){var nw=I.naturalWidth,nh=I.naturalHeight;if(!nw||!nh)return;LP.style.display='block';var sx=srcPx-LP_SRC/2,sy=srcPy-LP_SRC/2;if(sx<0)sx=0;if(sy<0)sy=0;if(sx+LP_SRC>nw)sx=nw-LP_SRC;if(sy+LP_SRC>nh)sy=nh-LP_SRC;lx.fillStyle='#000';lx.fillRect(0,0,LP_W,LP_H);lx.drawImage(I,sx,sy,LP_SRC,LP_SRC,0,0,LP_W,LP_H);var cxp=(srcPx-sx)*LP_W/LP_SRC,cyp=(srcPy-sy)*LP_H/LP_SRC;lx.strokeStyle='rgba(0,0,0,.65)';lx.lineWidth=3;lx.beginPath();lx.moveTo(0,cyp);lx.lineTo(LP_W,cyp);lx.moveTo(cxp,0);lx.lineTo(cxp,LP_H);lx.stroke();lx.strokeStyle='#ff9500';lx.lineWidth=1.5;lx.beginPath();lx.moveTo(0,cyp);lx.lineTo(LP_W,cyp);lx.moveTo(cxp,0);lx.lineTo(cxp,LP_H);lx.stroke();lx.beginPath();lx.arc(cxp,cyp,6,0,6.283);lx.strokeStyle='#ff9500';lx.lineWidth=2;lx.stroke();lx.fillStyle='rgba(0,0,0,.55)';lx.fillRect(0,LP_H-18,LP_W,18);lx.fillStyle='#fff';lx.font='600 12px -apple-system,sans-serif';lx.textAlign='center';lx.fillText(srcPx+', '+srcPy,LP_W/2,LP_H-5);lx.textAlign='start';}function hideLoupe(){LP.style.display='none';}function onPointerDown(ev){if(ev.button!==0||!ambientImage||ambientBusy||activeTouch)return;var hx=hitTest(ev.clientX,ev.clientY);if(hx>=0){mode='drag';dragIx=hx;C.style.cursor='grabbing';var pd=toPix(ev);if(pd){P[dragIx]=pd;draw();tab();showLoupe(pd[0],pd[1]);}ev.preventDefault();return;}if(P.length>=N)return;var p=toPix(ev);if(!p)return;mode='add';pend=p;draw();showLoupe(p[0],p[1]);ev.preventDefault();}function onPointerMove(ev){if(activeTouch)return;if(mode==='drag'){var p=toPix(ev);if(!p)return;P[dragIx]=p;draw();tab();showLoupe(p[0],p[1]);ev.preventDefault();return;}if(mode==='add'){var q=toPix(ev);if(!q)return;pend=q;draw();showLoupe(q[0],q[1]);ev.preventDefault();return;}}
+function finishGesture(cancelled, point) {
+    if (cancelled && mode === 'drag' && activeTouch) {
+        P[dragIx] = activeTouch.origin;
+    } else if (!cancelled && mode === 'drag' && point) {
+        P[dragIx] = point;
+    } else if (!cancelled && mode === 'add' && pend && P.length < N) {
+        P.push(point || pend);
+        if (P.length === N) o.className = '';
+    }
+    activeTouch = null;
+    mode = 'idle';
+    dragIx = -1;
+    pend = null;
+    C.style.cursor = '';
+    hideLoupe();
+    draw();
+    tab();
+}
+function finishTouch(ev) {
+    if (!activeTouch) return;
+    for (var i = 0; i < ev.changedTouches.length; i++) {
+        var touch = ev.changedTouches[i];
+        if (touch.identifier !== activeTouch.id) continue;
+        var cancelled = ev.type === 'touchcancel';
+        finishGesture(cancelled, cancelled ? null : toPix(touch));
+        return;
+    }
+}
+I.addEventListener('load',function(){fit();if(ambientBusy==='capture'){P=[];pend=null;mode='idle';dragIx=-1;hideLoupe();draw();captureOut.textContent='采集完成，可在图像上标定';finishCapture('重新采集一帧');}tab();});I.addEventListener('error',function(){if(ambientBusy!=='capture')return;captureOut.textContent='图片加载失败，请打开 /pic 检查';finishCapture('重试采集');});window.addEventListener('resize',fit);C.addEventListener('mousedown',onPointerDown);document.addEventListener('mousemove',onPointerMove);document.addEventListener('mouseup', function(ev) {
+    if (ev.button === 0 && !activeTouch && mode !== 'idle') {
+        finishGesture(false, toPix(ev));
+    }
+});
+C.addEventListener('touchstart', function(ev) {
+    if (!ambientImage || ambientBusy || mode !== 'idle' || ev.touches.length !== 1) return;
+    var touch = ev.touches[0];
+    var hit = hitTest(touch.clientX, touch.clientY);
+    if (hit < 0 && P.length >= N) return;
+    var point = toPixClient(touch.clientX, touch.clientY);
+    if (!point) return;
+    activeTouch = {id: touch.identifier, origin: hit >= 0 ? P[hit] : null};
+    if (hit >= 0) {
+        mode = 'drag';
+        dragIx = hit;
+        P[hit] = point;
+        tab();
+    } else {
+        mode = 'add';
+        pend = point;
+    }
+    draw();
+    showLoupe(point[0], point[1]);
+    ev.preventDefault();
+}, {passive: false});
+document.addEventListener('touchmove', function(ev) {
+    if (!activeTouch || ev.touches.length !== 1) return;
+    var touch = ev.touches[0];
+    if (touch.identifier !== activeTouch.id) return;
+    var point = toPixClient(touch.clientX, touch.clientY);
+    if (!point) return;
+    if (mode === 'drag') P[dragIx] = point;
+    else pend = point;
+    draw();
+    tab();
+    showLoupe(point[0], point[1]);
+    ev.preventDefault();
+}, {passive: false});
+document.addEventListener('touchend', finishTouch);
+document.addEventListener('touchcancel', finishTouch);
+document.getElementById('bClr').onclick=function(){if(ambientBusy)return;P=[];pend=null;activeTouch=null;mode='idle';dragIx=-1;hideLoupe();draw();tab();};function finishCapture(label){clearTimeout(captureTimer);captureTimer=null;setAmbientBusy('');document.getElementById('bNew').textContent=label;}document.getElementById('bNew').onclick=function(){if(ambientBusy)return;setAmbientBusy('capture');document.getElementById('bNew').textContent='正在采集…';captureOut.textContent='正在采集一帧，请稍候…';captureTimer=setTimeout(function(){I.removeAttribute('src');captureOut.textContent='采集超时，请重试';finishCapture('重试采集');},20000);I.src='/pic?ts='+Date.now();};function setControlValue(id,v){var e=document.getElementById(id);if(e){if(e.tagName==='SELECT'&&!Array.prototype.some.call(e.options,function(o){return o.value===String(v);})){var option=document.createElement('option');option.value=String(v);option.textContent=String(v);e.appendChild(option);}e.value=v;}}function waitMs(ms){return new Promise(function(resolve){setTimeout(resolve,ms);});}function fetchJson(url,opt,retries){var timer=null;return Promise.resolve().then(function(){var controller=typeof AbortController==='function'?new AbortController():null,options=Object.assign({},opt||{});if(controller)options.signal=controller.signal;var timeout=new Promise(function(resolve,reject){timer=setTimeout(function(){if(controller)controller.abort();reject(new Error('请求超时'));},15000);});var request=Promise.resolve().then(function(){return fetch(url,options);}).then(function(r){return r.text().then(function(t){var j;try{j=JSON.parse(t);}catch(e){throw new Error('响应格式错误');}if(!r.ok)throw new Error((j&&j.err)||('HTTP '+r.status));return j;});});return Promise.race([request,timeout]);}).then(function(j){clearTimeout(timer);return j;},function(e){clearTimeout(timer);if(retries>0)return waitMs(250*(4-retries)).then(function(){return fetchJson(url,opt,retries-1);});throw e;});}
+function readControlInt(id){var e=document.getElementById(id),s=e?e.value.trim():'';var v=s===''?NaN:Number(s);return Number.isInteger(v)&&v>=0&&v<=4294967295?v:null;}
+var pcolorControls = document.getElementById('pcolorControls');
+var pcolorStatus = document.getElementById('pcolorOut');
+
+function readPcolorBody() {
+    var saturation = readControlInt('cSaturation');
+    var value = readControlInt('cValue');
+    var centers = readControlInt('cAttrCenters');
+    var range = readControlInt('cAttrRange');
+    var strength = readControlInt('cAttrStrength');
+    var minSat = readControlInt('cAttrMinSat');
+    if (saturation === null || saturation > 2147483647 || value === null || value > 2147483647 ||
+        centers === null || centers < 2 || centers > 72 || range === null || range > 90 ||
+        strength === null || strength > 100 || minSat === null || minSat > 100) return null;
+    return {
+        saturation_percent: saturation,
+        value_percent: value,
+        hue_attraction_enabled: document.getElementById('cAttrEnabled').checked,
+        hue_center_count: centers,
+        hue_range_degrees: range,
+        hue_strength_percent: strength,
+        min_saturation_percent: minSat
+    };
+}
+
+async function requestPcolor(method, retries = 0) {
+    if (pcolorControls.disabled) return;
+    var applying = method === 'POST';
+    var options = null;
+    if (applying) {
+        var body = readPcolorBody();
+        if (!body) {
+            pcolorStatus.textContent = '请输入有效的颜色参数';
+            return;
+        }
+        options = {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)};
+    }
+
+    pcolorControls.disabled = true;
+    try {
+        pcolorStatus.textContent = applying ? '正在应用…' : '读取中…';
+        var state = await fetchJson('/pcolor_ctrl', options, applying ? 0 : retries);
+        if (!state.ok) throw new Error(state.err || '设备返回错误');
+        setControlValue('cSaturation', state.saturation_percent);
+        setControlValue('cValue', state.value_percent);
+        document.getElementById('cAttrEnabled').checked = state.hue_attraction_enabled;
+        setControlValue('cAttrCenters', state.hue_center_count);
+        setControlValue('cAttrRange', state.hue_range_degrees);
+        setControlValue('cAttrStrength', state.hue_strength_percent);
+        setControlValue('cAttrMinSat', state.min_saturation_percent);
+        pcolorStatus.textContent = applying ? '已应用，下一帧生效' : '';
+    } catch (error) {
+        pcolorStatus.textContent = applying ? '应用失败：' + error.message + '；请读取实际配置确认' : '读取失败：' + error.message;
+    } finally {
+        pcolorControls.disabled = false;
+    }
+}
+document.getElementById('bPcolorRead').onclick = function() { return requestPcolor('GET', 1); };
+document.getElementById('bPcolorApply').onclick = function() { return requestPcolor('POST'); };
+var aeGrid=document.getElementById('aeWeights');for(var wi=0;wi<16;wi++){var we=document.createElement('input');we.type='number';we.id='aeW'+wi;we.min='0';we.max='3';we.step='1';we.setAttribute('aria-label','AE weight '+(wi+1));aeGrid.appendChild(we);}function showCameraCtrl(j){var tip=document.getElementById('camOut');document.getElementById('camExposureMode').value=j.exposure_auto?'auto':'manual';setControlValue('camIntegrationTime',j.integration_time);setControlValue('camGlobalGain',j.global_gain);setControlValue('camAeTarget',j.ae_target);var w=j.ae_weights||[];for(var i=0;i<16;i++)setControlValue('aeW'+i,w[i]);var raw=j.ae_weight_registers||[];document.getElementById('aeWeightRaw').textContent=raw.length===4?('当前寄存器：'+raw.join(' ')):'';document.getElementById('awbMode').value=j.awb_enabled?'auto':'manual';setControlValue('awbRedGain',j.awb_red_gain);setControlValue('awbBlueGain',j.awb_blue_gain);setControlValue('camBlueSaturation',j.blue_saturation);setControlValue('camRedSaturation',j.red_saturation);setControlValue('camContrast',j.contrast);if(tip)tip.textContent=(j.exposure_auto?'自动曝光':'手动曝光')+'；目标亮度约 '+j.target_luma+'；'+(j.awb_enabled?'自动白平衡':'手动白平衡')+'；R='+j.awb_red_gain+'，B='+j.awb_blue_gain;}function fetchCameraCtrl(retries){return fetchJson('/camera_ctrl',null,retries||0).then(function(j){if(!j.ok)throw new Error(j.err||'读取失败');return j;});}
+var cameraControls = document.getElementById('cameraControls');
+var cameraReadButton = document.getElementById('bCamRead');
+var cameraApplyButton = document.getElementById('bCamApply');
+var cameraStatus = document.getElementById('camOut');
+async function loadCameraCtrl(retries) {
+    if (cameraControls.disabled) return;
+    cameraControls.disabled = true;
+    try {
+        cameraStatus.textContent = '读取中…';
+        var state = await fetchCameraCtrl(retries);
+        showCameraCtrl(state);
+        return state;
+    } catch (error) {
+        cameraStatus.textContent = '读取失败：' + error.message;
+    } finally {
+        cameraControls.disabled = false;
+    }
+}
+function readCameraBody(){var target=readControlInt('camAeTarget');var it=readControlInt('camIntegrationTime'),gg=readControlInt('camGlobalGain');var weights=[];for(var i=0;i<16;i++)weights.push(readControlInt('aeW'+i));var ar=readControlInt('awbRedGain'),ab=readControlInt('awbBlueGain');var bs=readControlInt('camBlueSaturation'),rs=readControlInt('camRedSaturation'),ct=readControlInt('camContrast');if(target===null||target>127||it===null||it>65535||gg===null||gg>4095||ar===null||ar>255||ab===null||ab>255||bs===null||bs>255||rs===null||rs>255||ct===null||ct>255||weights.some(function(v){return v===null||v>3;}))return null;return {exposure_auto:document.getElementById('camExposureMode').value==='auto',integration_time:it,global_gain:gg,ae_target:target,ae_weights:weights,awb_enabled:document.getElementById('awbMode').value==='auto',awb_red_gain:ar,awb_blue_gain:ab,blue_saturation:bs,red_saturation:rs,contrast:ct};}function addUnchangedCameraFields(body,j){var keys=['front_light_mode','back_light_mode','gamma_enabled','color_correction_enabled','saturation_enabled','contrast_enabled'];for(var i=0;i<keys.length;i++){var key=keys[i];if(!Object.prototype.hasOwnProperty.call(j,key))throw new Error('摄像头状态缺少 '+key);body[key]=j[key];}return body;}
+async function applyCameraCtrl() {
+    if (cameraControls.disabled) return;
+    var body = readCameraBody();
+    if (!body) {
+        cameraStatus.textContent = '请输入有效的曝光、白平衡和显色参数';
+        return;
+    }
+    cameraControls.disabled = true;
+    var postStarted = false;
+    try {
+        cameraStatus.textContent = '正在应用…';
+        var previous = await fetchCameraCtrl(1);
+        var payload = JSON.stringify(addUnchangedCameraFields(body, previous));
+        postStarted = true;
+        var state = await fetchJson('/camera_ctrl', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: payload
+        }, 0);
+        if (!state.ok) throw new Error(state.err || '应用失败');
+        showCameraCtrl(state);
+    } catch (error) {
+        if (!postStarted) {
+            cameraStatus.textContent = '读取相机参数失败（' + error.message + '），当前输入已保留，可重试。';
+            return;
+        }
+        var failure = '应用失败：' + error.message;
+        try {
+            showCameraCtrl(await fetchCameraCtrl(1));
+            cameraStatus.textContent = failure + '；已重新读取实际状态';
+        } catch (readError) {
+            cameraStatus.textContent = failure + '；状态读取失败：' + readError.message;
+        }
+    } finally {
+        cameraControls.disabled = false;
+    }
+}
+cameraReadButton.onclick = function() { return loadCameraCtrl(1); };
+cameraApplyButton.onclick = applyCameraCtrl;
+var meshIds=['a0','a1'];for(var mi=0;mi<meshIds.length;mi++){document.getElementById(meshIds[mi]).addEventListener('input',function(){tab();});}function setSv(id,v){var e=document.getElementById(id);if(e)e.value=v;}function getSn(id){var e=document.getElementById(id),s=e?e.value.trim():'';var v=s===''?NaN:Number(s);return Number.isFinite(v)?v:null;}function getSi(id){var v=getSn(id);return Number.isInteger(v)?v:null;}function makeFilter(p){return {mode:getSi(p+'Mode'),r_min:getSi(p+'RMin'),r_max:getSi(p+'RMax'),g_min:getSi(p+'GMin'),g_max:getSi(p+'GMax'),b_min:getSi(p+'BMin'),b_max:getSi(p+'BMax'),rg_ratio_min:getSn(p+'RgMin'),rg_ratio_max:getSn(p+'RgMax'),bg_ratio_min:getSn(p+'BgMin'),bg_ratio_max:getSn(p+'BgMax'),min_ok_percent:getSi(p+'MinOk')};}
+function invalidAmbientInput() {
+    var inputs = ambientControls.querySelectorAll('input[type=number]');
+    for (var i = 0; i < inputs.length; i++) {
+        if (inputs[i].value === '' || !inputs[i].checkValidity()) return inputs[i];
+    }
+    return null;
+}
+function loadAmbientCfg(retries){if(ambientBusy)return Promise.resolve();setAmbientBusy('read');var tip=document.getElementById('ambientOut');if(tip)tip.textContent='正在读取，请稍候…';return fetchJson('/ambient_ctrl',null,retries||0).then(function(j){if(!j.ok||!j.image)throw new Error(j.err||'未读到图像配置');if(tip)tip.textContent='';var pts=j.pts||{},cp=pts.ctrl_points||[];if(Array.isArray(cp)&&cp.length===8){P=cp.map(function(p){return[p[0],p[1]];});draw();tab();}var roi=j.roi_number||{},rn=roi.roi_number||{};setSv('a0',rn.top_bottom);setSv('a1',rn.right_left);setSv('sptStart',pts.start_corner);setSv('sptWind',pts.winding);setSv('sOutStart',roi.start_corner);setSv('sOutWind',roi.winding);var rs=roi.scale||{};setSv('sRoiT',rs.top);setSv('sRoiR',rs.right);setSv('sRoiB',rs.bottom);setSv('sRoiL',rs.left);var sh=j.shift||{};var mx=sh.max_shift||{};setSv('sMxT',mx.top);setSv('sMxR',mx.right);setSv('sMxB',mx.bottom);setSv('sMxL',mx.left);var ss=sh.shift_step||{};setSv('sSsT',ss.top);setSv('sSsR',ss.right);setSv('sSsB',ss.bottom);setSv('sSsL',ss.left);var rt=sh.roi_th||{};setSv('sThT',rt.top);setSv('sThR',rt.right);setSv('sThB',rt.bottom);setSv('sThL',rt.left);setSv('sDly',sh.delay_frames);setSv('sRcv',sh.recover_frames);setSv('sRgMin',sh.rg_ratio_min);setSv('sRg',sh.rg_ratio_max);setSv('sBgMin',sh.bg_ratio_min);setSv('sBg',sh.bg_ratio_max);setSv('sJoint',sh.joint_shift);var mc=sh.shift_match_count||[0,0,0,0];setSv('sMcT',mc[0]);setSv('sMcR',mc[1]);setSv('sMcB',mc[2]);setSv('sMcL',mc[3]);var sim=sh.start_index||[0,0,0,0];setSv('sSimT',sim[0]);setSv('sSimR',sim[1]);setSv('sSimB',sim[2]);setSv('sSimL',sim[3]);var fu=j.sample_filter||{};function setFilter(prefix,f){setSv(prefix+'Mode',f.mode);setSv(prefix+'RMin',f.r_min);setSv(prefix+'RMax',f.r_max);setSv(prefix+'GMin',f.g_min);setSv(prefix+'GMax',f.g_max);setSv(prefix+'BMin',f.b_min);setSv(prefix+'BMax',f.b_max);setSv(prefix+'RgMin',f.rg_ratio_min);setSv(prefix+'RgMax',f.rg_ratio_max);setSv(prefix+'BgMin',f.bg_ratio_min);setSv(prefix+'BgMax',f.bg_ratio_max);setSv(prefix+'MinOk',f.min_ok_percent==null?0:f.min_ok_percent);}setFilter('fu',fu);ambientImage=j.image;}).catch(function(e){if(tip)tip.textContent='读取失败：'+e.message+(ambientImage?'':'，请点击“读取”重试');}).then(function(){setAmbientBusy('');});}document.getElementById('bAmbientRead').onclick=function(){loadAmbientCfg(1);};document.getElementById('bAmbientApply').onclick=function(){if(ambientBusy)return;var tip=document.getElementById('ambientOut'),bad=invalidAmbientInput();if(P.length!==8){if(tip)tip.textContent='请先读取或选择完整的八个标定点';return;}if(bad){if(tip)tip.textContent='参数为空、越界或不是有效步进值';bad.focus();return;}setAmbientBusy('apply');if(tip)tip.textContent='正在应用，请稍候…';var p={image:ambientImage,pts:{ctrl_points:P,start_corner:getSi('sptStart'),winding:getSi('sptWind')},roi_number:{roi_number:{top_bottom:getSi('a0'),right_left:getSi('a1')},scale:{top:getSn('sRoiT'),right:getSn('sRoiR'),bottom:getSn('sRoiB'),left:getSn('sRoiL')},start_corner:getSi('sOutStart'),winding:getSi('sOutWind')},shift:{max_shift:{top:getSn('sMxT'),right:getSn('sMxR'),bottom:getSn('sMxB'),left:getSn('sMxL')},shift_step:{top:getSn('sSsT'),right:getSn('sSsR'),bottom:getSn('sSsB'),left:getSn('sSsL')},roi_th:{top:getSn('sThT'),right:getSn('sThR'),bottom:getSn('sThB'),left:getSn('sThL')},delay_frames:getSi('sDly'),recover_frames:getSi('sRcv'),rg_ratio_min:getSn('sRgMin'),rg_ratio_max:getSn('sRg'),bg_ratio_min:getSn('sBgMin'),bg_ratio_max:getSn('sBg'),joint_shift:getSi('sJoint'),shift_match_count:[getSi('sMcT'),getSi('sMcR'),getSi('sMcB'),getSi('sMcL')],start_index:[getSi('sSimT'),getSi('sSimR'),getSi('sSimB'),getSi('sSimL')]},sample_filter:makeFilter('fu')};fetchJson('/ambient_ctrl',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(p)},0).then(function(j){if(!j.ok)throw new Error(j.err||'应用失败');if(tip)tip.textContent='已应用';}).catch(function(e){if(tip)tip.textContent='应用失败：'+e.message+'；请读取实际配置确认';}).then(function(){setAmbientBusy('');});};loadAmbientCfg(3).then(function() {
+    pcolorControls.disabled = false;
+    return requestPcolor('GET', 3);
+}).then(function() {
+    cameraControls.disabled = false;
+    return loadCameraCtrl(3);
+});})();</script></body></html>
