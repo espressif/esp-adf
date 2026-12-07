@@ -12,7 +12,7 @@ Key capabilities:
 - Primary/backup dual-slot storage (Primary + Backup)
 - Record header validation (`magic / schema_version / payload_len / crc32`)
 - Automatic load fallback (`primary -> backup -> defaults`)
-- Default merge with custom `merge_fn` support (for migration/evolution)
+- Default merge with custom `merge_fn` support (for migration/evolution; `merge_fn` receives the schema version stored with the record, while the built-in merge ignores it)
 - Synchronous primary repair (copy backup back to primary)
 - Pluggable storage backends (NVS / filesystem / raw flash / custom)
 - Optional crypto hooks (`encrypt` / `decrypt`)
@@ -45,7 +45,7 @@ Each slot stores one binary blob in this format (before optional encryption):
 You provide `default_config` and `default_size` through `esp_config_manager_cfg_t`. If both primary and backup are invalid, the manager will:
 
 1. Build runtime config from defaults (optionally via `merge_fn`)
-2. Persist that result back into both primary and backup
+2. Persist that result back into both primary and backup (skipped when `defaults_no_persist` is set, e.g. so that blobs written with an older crypto setup are not overwritten before the application decides)
 
 If `merge_fn` is `NULL`, the built-in merge strategy is prefix overlay:
 
@@ -59,13 +59,16 @@ This typically preserves newly appended tail fields when structs grow. For persi
 `esp_config_manager_load()` uses this fallback flow:
 
 1. Read `primary`
-2. If `primary` is missing or fails CRC/magic, try `backup`
-3. If both are invalid, fall back to `defaults`
+2. If `primary` cannot be used for any reason (missing, CRC/magic failure, storage read or decrypt error), try `backup`
+3. If both are missing or fail CRC/magic, fall back to `defaults` (and persist them)
+4. If a slot failed with any other error (e.g. I/O or decrypt failure), defaults are not persisted, so a slot that may still hold valid data is never overwritten; the error is returned
 
 When `backup` succeeds but `primary` fails:
 
 - `info.primary_repair_scheduled` is set
 - Primary repair (`backup -> primary`) is completed before `esp_config_manager_load()` returns
+
+When `primary` is valid but `backup` is invalid or holds a different record, `backup` is rewritten from `primary` during the same load.
 
 Use `esp_config_load_info_t::source` to identify where the loaded config came from:
 
@@ -90,6 +93,13 @@ The component already includes three adapters:
 - Raw flash partitions: `esp_config_storage_flash_ops`
 
 You can implement your own `ops` for any medium (e.g. external EEPROM, remote KV), bind them with `esp_config_storage_init()`, and pass the resulting handle through `esp_config_manager_cfg_t.storage`.
+
+## Thread Safety
+
+- `esp_config_manager_load()` and `esp_config_manager_save()` on the same handle are serialized by an internal non-recursive mutex.
+- `merge_fn`, the crypto hooks and the storage ops are called with that mutex held: they must not call `load`/`save` on the same handle (that deadlocks).
+- `esp_config_manager_deinit()` does not take the mutex: make sure no `load`/`save` on that handle is running or can start.
+- Several handles that use the same NVS key, file path or flash partition are not serialized against each other; the application must serialize them.
 
 ## Encryption Support
 
@@ -160,4 +170,4 @@ void init_and_use_config(void)
 
 For advanced usage (multiple config groups, FS/Flash backends, crypto hooks, self-test flow), see:
 
-- `examples/simple/main/config_manager_example.c`
+- `examples/config_manager_example/main/config_manager_example.c`

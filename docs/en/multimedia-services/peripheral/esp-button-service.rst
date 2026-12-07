@@ -13,7 +13,7 @@ Feature List
 
 - Zero-configuration auto-discovery: iterates over all ``ESP_BOARD_DEVICE_TYPE_BUTTON`` devices registered in ``esp_board_manager``, supporting both single-GPIO buttons and ADC multi-button groups
 - Fine-grained event registration: uses the ``event_mask`` bitmask to precisely select which ``iot_button`` callbacks to install, reducing unnecessary overhead
-- Lifecycle-aware forwarding: events are only published while the service is in the running state; forwarding is automatically suppressed when the service is stopped, paused, or enters low power mode, and automatically resumes when the service resumes
+- Lifecycle-aware forwarding: events are published only while the service is running and not in low-power mode. Stop, pause, and low-power enter suppress forwarding independently, so leaving low power does not resume a stopped or paused service, and start or resume does not override an active low-power state
 - Typed payload: each event carries an ``esp_button_service_payload_t`` containing the board-level device label, facilitating dispatch handling in multi-button scenarios
 - Inherits the standard lifecycle and event subscription interfaces provided by :doc:`/multimedia-services/service-infra/esp-service`, requiring no additional learning of new calling conventions
 
@@ -23,7 +23,7 @@ Technical Deep Dive
 Auto-Discovery and Event Forwarding
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-:cpp:func:`esp_button_service_create` scans the device registry of ``esp_board_manager``, initializes each button device, and registers the selected ``iot_button`` callbacks according to ``cfg->event_mask``; after calling :cpp:func:`esp_service_start`, every button action is published through the service's event bus, and all subscribers can respond to it.
+:cpp:func:`esp_button_service_create` scans the device registry of ``esp_board_manager``, initializes each button device, and registers the selected ``iot_button`` callbacks according to ``cfg->event_mask``. A device that fails is skipped with a warning, and create succeeds when at least one button is usable. After calling :cpp:func:`esp_service_start`, every button action is published through the service's event bus, and all subscribers can respond to it. Destroy unregisters the ``iot_button`` callbacks this service registered, waits for a callback already inside to return, then drops the device reference. That unregister clears every callback of the same event. Stop and pause leave the callbacks registered. The button object is deleted when its reference count reaches zero.
 
 .. only:: html
 

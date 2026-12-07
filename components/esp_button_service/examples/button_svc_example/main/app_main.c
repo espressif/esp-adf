@@ -7,15 +7,13 @@
 
 /**
  * @file  app_main.c
- * @brief  esp_button_service example — 5-button scenario
+ * @brief  esp_button_service example
  *
- *         Hardware layout (configurable via menuconfig):
- *         Key 1 (gpio_button_0): GPIO 0  — BOOT button on ESP32-S3-DevKitC, active-low
- *         Key 2 (gpio_button_1): GPIO 2  — external momentary switch with 10 kΩ pull-up
- *         Key 3–5 (adc_button_group): ADC1 channel 4 (GPIO 5)
- *         key[0] PLAY:     ~380 mV
- *         key[1] VOL_UP:   ~820 mV
- *         key[2] VOL_DOWN: ~1110 mV
+ *         Device names come from the selected board-manager configuration.
+ *         This example tries each name below and continues when a board does
+ *         not have that device. One successful init is enough.
+ *         On ESP32-S3-Korvo-2 the devices are boot_button and adc_button_group.
+ *         The ADC group reports VOLUME_UP, VOLUME_DOWN, SET, PLAY, MUTE, REC.
  *
  *         Usage:
  *         1. Flash and open serial monitor.
@@ -24,6 +22,7 @@
  */
 
 #include <stdio.h>
+#include <stdbool.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_log.h"
@@ -81,23 +80,30 @@ static void on_button_event(const adf_event_t *event, void *ctx)
 }
 
 static const char *const s_button_devices[] = {
+    "boot_button",
+    "adc_button_group",
     "gpio_button_0",
     "gpio_button_1",
-    "adc_button_group",
 };
+
+static bool s_button_inited[sizeof(s_button_devices) / sizeof(s_button_devices[0])];
 
 static esp_err_t board_init_buttons(void)
 {
+    int ready = 0;
     for (size_t i = 0; i < sizeof(s_button_devices) / sizeof(s_button_devices[0]); i++) {
         esp_err_t ret = esp_board_manager_init_device_by_name(s_button_devices[i]);
         if (ret != ESP_OK) {
-            ESP_LOGW(TAG, "Init device '%s' failed: %s",
-                     s_button_devices[i], esp_err_to_name(ret));
-            for (size_t j = i; j > 0; j--) {
-                (void)esp_board_manager_deinit_device_by_name(s_button_devices[j - 1]);
-            }
+            ESP_LOGW(TAG, "Skip device '%s': %s", s_button_devices[i], esp_err_to_name(ret));
+            continue;
         }
+        s_button_inited[i] = true;
+        ready++;
         ESP_LOGI(TAG, "Init device '%s' ok", s_button_devices[i]);
+    }
+    if (ready == 0) {
+        ESP_LOGE(TAG, "Init failed: no button device from the try list");
+        return ESP_ERR_NOT_FOUND;
     }
     return ESP_OK;
 }
@@ -105,17 +111,17 @@ static esp_err_t board_init_buttons(void)
 static void board_deinit_buttons(void)
 {
     for (size_t i = sizeof(s_button_devices) / sizeof(s_button_devices[0]); i > 0; i--) {
+        if (!s_button_inited[i - 1]) {
+            continue;
+        }
         (void)esp_board_manager_deinit_device_by_name(s_button_devices[i - 1]);
+        s_button_inited[i - 1] = false;
     }
 }
 
 void app_main(void)
 {
-    ESP_LOGI(TAG, "=== esp_button_service example — 5 keys ===");
-    ESP_LOGI(TAG, "GPIO button 0 : GPIO %d", CONFIG_BTN_EXAMPLE_GPIO0_PIN);
-    ESP_LOGI(TAG, "GPIO button 1 : GPIO %d", CONFIG_BTN_EXAMPLE_GPIO1_PIN);
-    ESP_LOGI(TAG, "ADC buttons   : ADC1 ch %d (PLAY / VOL_UP / VOL_DOWN)",
-             CONFIG_BTN_EXAMPLE_ADC_CHANNEL);
+    ESP_LOGI(TAG, "=== esp_button_service example ===");
 
     /* 1. Initialize only the button devices we need (no esp_board_manager_init). */
     ESP_ERROR_CHECK(board_init_buttons());

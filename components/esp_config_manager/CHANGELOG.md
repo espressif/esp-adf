@@ -1,5 +1,33 @@
 # Changelog
 
+## v1.0.0-beta1
+
+### Features
+
+- Added `defaults_no_persist` so invalid slots are kept until the next explicit save
+
+### Bugfix
+
+- Rejected a wrapping `payload_len` before the CRC read
+- Tried the backup after any primary failure, and did not persist defaults over a storage or decrypt error
+- Loaded a record written with a larger `default_size` by growing the read buffer
+- Left the backup untouched when the primary write failed, and kept an FS blob in the `.tmp` file when rename failed
+- Rewrote a missing or different backup from a valid primary
+- Treated only `ENOENT` as a missing file, and failed the write when `fclose` failed
+- Wrote encrypted flash partitions with 16-byte alignment and erased only the sectors in use
+- Rejected unpaired crypto hooks, oversized callback lengths, and primary/backup that name the same target
+- Declared ESP-IDF `>=5.4.0`. The library does not use an IDF 5.5-only API, and the in-tree dependents and CI still build with 5.4
+
+### Changes
+
+- Passed the stored schema version into `merge_fn`
+- Documented the load fallback, lock contract, and load error outputs
+
+### Breaking changes
+
+- `esp_config_merge_fn` takes `loaded_schema_version` after `loaded_len`
+- `esp_config_manager_save` takes `size_t len`
+
 ## v0.5.0
 
 ### Features

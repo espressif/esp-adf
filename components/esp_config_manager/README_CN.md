@@ -12,7 +12,7 @@
 - 主/备双槽存储（Primary + Backup）
 - 记录头校验（magic / schema_version / payload_len / crc32）
 - 自动加载回退（primary -> backup -> defaults）
-- 默认值合并（支持自定义 `merge_fn`，用于版本迁移）
+- 默认值合并（支持自定义 `merge_fn`，用于版本迁移；`merge_fn` 会收到记录中保存的 schema 版本号，内建合并策略不使用该版本号）
 - 主槽同步修复（backup 生效后自动回拷）
 - 可插拔存储后端（NVS / 文件系统 / 原始 flash / 用户自定义）
 - 可选加密钩子（`encrypt` / `decrypt`）
@@ -45,7 +45,7 @@
 初始化时通过 `esp_config_manager_cfg_t` 传入 `default_config` 和 `default_size`。当主备都不可用时，组件会：
 
 1. 使用默认值生成运行时配置（可经过 `merge_fn`）
-2. 将该配置重新写回 primary 和 backup
+2. 将该配置重新写回 primary 和 backup（设置 `defaults_no_persist` 时跳过，例如避免在应用决定前覆盖旧加密方案写入的数据）
 
 若未提供 `merge_fn`，内建策略是“前缀覆盖”：
 
@@ -59,13 +59,16 @@
 `esp_config_manager_load()` 的回退策略如下：
 
 1. 先读 `primary`
-2. `primary` 缺失或 CRC/magic 失败时，尝试 `backup`
-3. 两者都无效时，回退 `defaults`
+2. `primary` 因任何原因不可用（缺失、CRC/magic 失败、存储读错误或解密错误）时，尝试 `backup`
+3. 两者都缺失或 CRC/magic 失败时，回退 `defaults`（并写回存储）
+4. 若某个槽位是其他错误（如 I/O 或解密失败），不会写入默认值，以免覆盖可能仍然有效的数据，并返回该错误
 
 当 `backup` 成功但 `primary` 失败时：
 
 - `info.primary_repair_scheduled` 会置位
 - 组件会在 `esp_config_manager_load()` 返回前完成主槽修复（`backup -> primary`）
+
+当 `primary` 有效而 `backup` 无效或内容不一致时，组件会在同一次加载中用 `primary` 重写 `backup`。
 
 可通过 `esp_config_load_info_t::source` 区分本次加载来源：
 
@@ -90,6 +93,13 @@
 - 原始分区 flash：`esp_config_storage_flash_ops`
 
 你可以为任意介质（如外部 EEPROM、远端 KV）实现自己的 `ops`，通过 `esp_config_storage_init()` 得到句柄，再传入 `esp_config_manager_cfg_t.storage`。
+
+## 线程安全
+
+- 同一句柄上的 `esp_config_manager_load()` 与 `esp_config_manager_save()` 由内部非递归互斥锁串行化。
+- `merge_fn`、加解密回调和存储 ops 都在持锁期间调用，不得在其中对同一句柄调用 `load`/`save`（会死锁）。
+- `esp_config_manager_deinit()` 不取锁，调用前须确保该句柄上没有正在进行或即将开始的 `load`/`save`。
+- 多个句柄共用同一 NVS key、文件路径或 flash 分区时，组件内部不做互斥，需由应用自行串行化。
 
 ## 加密支持
 
@@ -160,4 +170,4 @@ void init_and_use_config(void)
 
 更多用法（多配置组、FS/Flash 后端、加密钩子、自测流程）可参考示例：
 
-- `examples/simple/main/config_manager_example.c`
+- `examples/config_manager_example/main/config_manager_example.c`

@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased
+## v1.0.0-beta1
+
+### Bug Fixes
+
+- Set `repl_stopping` before a failed start destroys the console, so a concurrent static register does not touch it
 
 ### Changes
 
@@ -38,5 +42,5 @@
 - `esp_service_t` subclass backed by `esp_console` UART REPL
 - Extra static commands via `esp_cli_service_register_static_command()`
 - Dynamic `svc` / `tool` commands when `esp_cli_service_bind_manager()` is used with `esp_service_manager`
-- Auto-generated commands for every tool exposed by `esp_service_manager`
-- Argument parser with support for positional and flag-style options
+- Tools exposed by `esp_service_manager` are invoked through the generic `tool call <tool_name>` command
+- `tool call` arguments as `key=value` pairs (converted using the tool's `inputSchema`) or as a raw JSON object via `--json`

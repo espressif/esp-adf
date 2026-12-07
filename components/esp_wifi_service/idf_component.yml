@@ -16,7 +16,7 @@ dependencies:
     version: "*"
   espressif/esp_config_manager:
     require: public
-    version: "^0.5"
+    version: "~1.0.0-beta1"
     override_path: "../esp_config_manager"
   espressif/esp_service:
     require: public

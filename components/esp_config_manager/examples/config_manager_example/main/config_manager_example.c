@@ -27,9 +27,6 @@
 #include "esp_err.h"
 #include "esp_log.h"
 
-#include "freertos/FreeRTOS.h"
-#include "freertos/task.h"
-
 #include "nvs_flash.h"
 
 #include "esp_config_manager.h"
@@ -419,7 +416,7 @@ static esp_err_t run_selftests_audio(esp_config_manager_cfg_t *mgr_template, voi
         const size_t old_len = offsetof(example_audio_config_t, volume_level);
         example_audio_config_t oldimg;
         memcpy(&oldimg, &s_defaults_audio, sizeof(oldimg));
-        err = esp_config_manager_save(mgr, &oldimg, (int)old_len);
+        err = esp_config_manager_save(mgr, &oldimg, old_len);
         if (err == ESP_OK) {
             err = esp_config_manager_load(mgr, &cfg, &info);
         }
@@ -465,13 +462,14 @@ static esp_err_t run_selftests_short_group(int group_index, esp_config_manager_c
     memcpy(buf, d->defaults, d->default_size);
     uint32_t marker = 0xC0DE0000u ^ (uint32_t)group_index;
     memcpy(buf, &marker, sizeof(marker));
-    err = esp_config_manager_save(mgr, buf, (int)d->default_size);
+    esp_err_t save_err = esp_config_manager_save(mgr, buf, d->default_size);
     err = esp_config_manager_load(mgr, buf, &info);
     uint32_t readback = 0;
     memcpy(&readback, buf, sizeof(readback));
-    bool pass_rt = (err == ESP_OK && readback == marker && info.source == ESP_CONFIG_LOAD_SOURCE_PRIMARY);
+    bool pass_rt = (save_err == ESP_OK && err == ESP_OK && readback == marker
+                    && info.source == ESP_CONFIG_LOAD_SOURCE_PRIMARY);
     snprintf(tid, sizeof(tid), "%s.u32_roundtrip", pfx);
-    log_test_result(tid, pass_rt, esp_err_to_name(err));
+    log_test_result(tid, pass_rt, esp_err_to_name(save_err != ESP_OK ? save_err : err));
 
     esp_config_manager_deinit(mgr);
     return ESP_OK;
@@ -539,15 +537,15 @@ void app_main(void)
     ESP_ERROR_CHECK(esp_vfs_spiffs_register(&spiffs_cfg));
 #endif  /* EXAMPLE_CFG_STORAGE_BACKEND == EXAMPLE_STORAGE_FS */
 
+#if CFG_EX_RUN_SELFTEST
+    run_all_selftests();
+#else
     esp_config_crypto_ops_t crypto = {
         .encrypt = example_encrypt,
         .decrypt = example_decrypt,
         .ctx = NULL,
     };
 
-#if CFG_EX_RUN_SELFTEST
-    run_all_selftests();
-#else
     for (int g = 0; g < CFG_EX_NUM_GROUPS; g++) {
         esp_config_storage_t storage_h = NULL;
         ESP_ERROR_CHECK(open_group_storage(g, &storage_h));

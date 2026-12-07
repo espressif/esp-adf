@@ -1,7 +1,9 @@
 dependencies:
   espressif/esp_config_manager:
+    version: "~1.0.0-beta1"
     override_path: ../../../../esp_config_manager
   espressif/esp_cli_service:
+    version: "~1.0.0-beta1"
     override_path: ../../../../esp_cli_service
   espressif/esp_service:
     override_path: ../../../../esp_service

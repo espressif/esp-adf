@@ -5,13 +5,13 @@
 
 **Button Service** 是一个轻量级的 `esp_service_t` 封装层，负责将 `esp_board_manager` 按键设备与 ADF 事件系统打通。它自动发现所有类型为 `button` 的板级设备，为选定的事件集注册 `iot_button` 回调，并将按键动作以有类型的服务事件形式转发出去——无需手动维护设备名称列表。
 
-> **版本要求：** 需要 `espressif/esp_board_manager *`。
+> **版本要求：** 需要 `espressif/esp_board_manager >=0.6.1`。
 
 ## 主要特性
 
-- **零配置自动发现** — 遍历 `esp_board_manager` 中注册的所有 `ESP_BOARD_DEVICE_TYPE_BUTTON` 设备，同时支持 GPIO 按键和 ADC 多按键组
+- **零配置自动发现** — 遍历 `esp_board_manager` 中注册的所有 `ESP_BOARD_DEVICE_TYPE_BUTTON` 设备，同时支持 GPIO 按键和 ADC 多按键组。某个设备初始化失败时只打印警告并跳过，只要还有可用按键，create 就成功
 - **精细化事件注册** — 通过事件掩码（`event_mask`）精确选择要安装的 `iot_button` 回调，降低 CPU 开销
-- **生命周期感知转发** — 仅在服务运行期间发布事件；服务停止/暂停/进入低功耗时自动抑制转发，恢复运行/继续/退出低功耗时自动恢复
+- **生命周期感知转发** — 仅在服务处于运行状态且未进入低功耗时发布事件；停止/暂停与进入低功耗分别独立抑制转发，退出低功耗不会让已停止或已暂停的服务恢复转发，启动/继续也不会解除仍在生效的低功耗抑制
 - **类型化载荷** — 每个事件均携带包含板级设备标签的 `esp_button_service_payload_t`，便于多按键场景的分发处理
 - **标准服务接口** — 继承 `esp_service` 提供的 `esp_service_start`、`esp_service_stop`、`esp_service_event_subscribe` 等统一接口
 
@@ -92,13 +92,15 @@ void app_main(void)
 }
 ```
 
+> **处理函数运行上下文：** 事件由 `iot_button` 回调发布，运行在该库自己的分发任务中。回调模式的 `handler` 在同一上下文中同步调用，因此必须简短且绝不能阻塞（不要做 I/O、等待锁、播放提示音或大量打印）。不要在 handler 中调用 stop、pause、进入低功耗或 `esp_button_service_destroy()`。需要做较重的处理时，请使用队列模式订阅并在自己的任务中处理事件。
+
 ## 事件载荷
 
 每个 `ESP_BUTTON_SERVICE_EVT_*` 事件均携带一个堆分配的 `esp_button_service_payload_t`，所有订阅者接收后自动释放。
 
 ```c
 typedef struct {
-    const char *label;  /* 板级设备名，在进程生命周期内有效 */
+    const char *label;  /* 按键标签（设备名；adc_multi 时为 button_labels[i]），在进程生命周期内有效 */
 } esp_button_service_payload_t;
 ```
 
@@ -108,12 +110,13 @@ typedef struct {
 
 - **单 GPIO 按键** — 用于简单用户输入的按下/释放检测
 - **ADC 多按键组** — 单路 ADC 通道配多个电压挡位按键（如开发板上的音量加/减、播放/暂停）
-- **低功耗唤醒** — 系统退出低功耗模式后，服务自动恢复事件转发，无需应用层额外处理
+- **低功耗唤醒** — 系统退出低功耗模式后，处于运行状态的服务自动恢复事件转发，无需应用层额外处理
+- **共享按键** — destroy 会注销本服务注册的 `iot_button` 回调，再释放设备引用。该注销会清掉同一事件上的全部回调。stop 和 pause 只暂停转发，回调仍保持注册。引用计数降到零时按键对象才被删除
 
 ## 示例工程
 
 包含多按键（GPIO + ADC 组）及完整事件订阅流程的示例位于：
 
 ```
-components/esp_button_service/examples/esp_button_service_example
+components/esp_button_service/examples/button_svc_example
 ```

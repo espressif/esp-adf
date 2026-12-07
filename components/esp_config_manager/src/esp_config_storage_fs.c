@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <errno.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
@@ -23,17 +25,29 @@ static const char *fs_path_for_slot(const esp_config_storage_fs_t *c, esp_config
     return (slot == ESP_CONFIG_SLOT_PRIMARY) ? c->path_primary : c->path_backup;
 }
 
-static esp_err_t esp_config_storage_fs_read(void *ctx, esp_config_slot_t slot, uint8_t *buf, size_t *inout_len)
+static char *fs_tmp_path(const char *path)
 {
-    esp_config_storage_fs_t *c = (esp_config_storage_fs_t *)ctx;
-    ESP_RETURN_ON_FALSE(c && buf && inout_len, ESP_ERR_INVALID_ARG, TAG, "bad arg");
-    const char *path = fs_path_for_slot(c, slot);
-    ESP_RETURN_ON_FALSE(path, ESP_ERR_INVALID_ARG, TAG, "bad path");
+    const size_t plen = strlen(path);
+    char *tmp = (char *)heap_caps_calloc_prefer(
+        1, plen + FS_TMP_PATH_EXTRA_LEN, 2,
+        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_DEFAULT);
+    if (tmp) {
+        snprintf(tmp, plen + FS_TMP_PATH_EXTRA_LEN, "%s%s", path, FS_TMP_PATH_SUFFIX);
+    }
+    return tmp;
+}
 
+static esp_err_t fs_read_file(const char *path, uint8_t *buf, size_t *inout_len)
+{
     FILE *f = fopen(path, "rb");
     if (!f) {
         *inout_len = 0;
-        return ESP_ERR_NOT_FOUND;
+        if (errno == ENOENT) {
+            return ESP_ERR_NOT_FOUND;
+        }
+        /* EIO, EMFILE (max_files reached), ... : the file may exist, do not report it as missing */
+        ESP_LOGE(TAG, "open %s failed (errno %d)", path, errno);
+        return ESP_FAIL;
     }
 
     if (fseek(f, 0, SEEK_END) != 0) {
@@ -52,6 +66,7 @@ static esp_err_t esp_config_storage_fs_read(void *ctx, esp_config_slot_t slot, u
 
     if ((size_t)sz > *inout_len) {
         fclose(f);
+        *inout_len = (size_t)sz;
         return ESP_ERR_NO_MEM;
     }
 
@@ -64,6 +79,26 @@ static esp_err_t esp_config_storage_fs_read(void *ctx, esp_config_slot_t slot, u
     return ESP_OK;
 }
 
+static esp_err_t esp_config_storage_fs_read(void *ctx, esp_config_slot_t slot, uint8_t *buf, size_t *inout_len)
+{
+    esp_config_storage_fs_t *c = (esp_config_storage_fs_t *)ctx;
+    ESP_RETURN_ON_FALSE(c && buf && inout_len, ESP_ERR_INVALID_ARG, TAG, "bad arg");
+    const char *path = fs_path_for_slot(c, slot);
+    ESP_RETURN_ON_FALSE(path, ESP_ERR_INVALID_ARG, TAG, "bad path");
+
+    const size_t cap = *inout_len;
+    esp_err_t err = fs_read_file(path, buf, inout_len);
+    if (err == ESP_ERR_NOT_FOUND) {
+        /* A write whose final rename failed (or was interrupted) leaves the newest blob only in the tmp file */
+        char *tmp = fs_tmp_path(path);
+        ESP_RETURN_ON_FALSE(tmp, ESP_ERR_NO_MEM, TAG, "alloc tmp path");
+        *inout_len = cap;
+        err = fs_read_file(tmp, buf, inout_len);
+        heap_caps_free(tmp);
+    }
+    return err;
+}
+
 static esp_err_t esp_config_storage_fs_write(void *ctx, esp_config_slot_t slot, const uint8_t *buf, size_t len)
 {
     esp_config_storage_fs_t *c = (esp_config_storage_fs_t *)ctx;
@@ -71,12 +106,8 @@ static esp_err_t esp_config_storage_fs_write(void *ctx, esp_config_slot_t slot, 
     const char *path = fs_path_for_slot(c, slot);
     ESP_RETURN_ON_FALSE(path, ESP_ERR_INVALID_ARG, TAG, "bad path");
 
-    const size_t plen = strlen(path);
-    char *tmp = (char *)heap_caps_calloc_prefer(
-        1, plen + FS_TMP_PATH_EXTRA_LEN, 2,
-        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_DEFAULT);
+    char *tmp = fs_tmp_path(path);
     ESP_RETURN_ON_FALSE(tmp, ESP_ERR_NO_MEM, TAG, "alloc tmp path");
-    snprintf(tmp, plen + FS_TMP_PATH_EXTRA_LEN, "%s%s", path, FS_TMP_PATH_SUFFIX);
 
     FILE *f = fopen(tmp, "wb");
     if (!f) {
@@ -85,18 +116,23 @@ static esp_err_t esp_config_storage_fs_write(void *ctx, esp_config_slot_t slot, 
     }
     size_t w = fwrite(buf, 1, len, f);
     int fe = ferror(f);
-    fclose(f);
-    if (fe != 0 || w != len) {
+    /* Buffered tail data is flushed by fclose(): its failure (e.g. disk full) means a truncated tmp file */
+    int ce = fclose(f);
+    if (fe != 0 || ce != 0 || w != len) {
         (void)unlink(tmp);
         heap_caps_free(tmp);
         return ESP_FAIL;
     }
 
-    (void)unlink(path);
+    /* POSIX / LittleFS rename replaces the target atomically; FATFS and SPIFFS refuse an existing target */
     if (rename(tmp, path) != 0) {
-        (void)unlink(tmp);
-        heap_caps_free(tmp);
-        return ESP_FAIL;
+        (void)unlink(path);
+        if (rename(tmp, path) != 0) {
+            /* Keep tmp: it now holds the only copy of this slot and read() falls back to it */
+            ESP_LOGE(TAG, "rename to %s failed (errno %d), blob kept in tmp file", path, errno);
+            heap_caps_free(tmp);
+            return ESP_FAIL;
+        }
     }
     heap_caps_free(tmp);
     return ESP_OK;
@@ -109,10 +145,25 @@ static esp_err_t esp_config_storage_fs_erase(void *ctx, esp_config_slot_t slot)
     const char *path = fs_path_for_slot(c, slot);
     ESP_RETURN_ON_FALSE(path, ESP_ERR_INVALID_ARG, TAG, "bad path");
 
-    if (unlink(path) != 0) {
-        return ESP_ERR_NOT_FOUND;
+    /* Also drop a tmp file left by a failed rename, otherwise read() would still return it */
+    char *tmp = fs_tmp_path(path);
+    ESP_RETURN_ON_FALSE(tmp, ESP_ERR_NO_MEM, TAG, "alloc tmp path");
+    const char *files[2] = {path, tmp};
+    bool removed = false;
+    esp_err_t err = ESP_OK;
+    for (int i = 0; i < 2; i++) {
+        if (unlink(files[i]) == 0) {
+            removed = true;
+        } else if (errno != ENOENT) {
+            ESP_LOGE(TAG, "unlink %s failed (errno %d)", files[i], errno);
+            err = ESP_FAIL;
+        }
     }
-    return ESP_OK;
+    heap_caps_free(tmp);
+    if (err != ESP_OK) {
+        return err;
+    }
+    return removed ? ESP_OK : ESP_ERR_NOT_FOUND;
 }
 
 const esp_config_storage_ops_t esp_config_storage_fs_ops = {
@@ -124,7 +175,10 @@ const esp_config_storage_ops_t esp_config_storage_fs_ops = {
 esp_err_t esp_config_storage_init_fs(const esp_config_storage_fs_t *fs_ctx, esp_config_storage_t *out_handle)
 {
     ESP_RETURN_ON_FALSE(fs_ctx && out_handle, ESP_ERR_INVALID_ARG, TAG, "arg");
-    ESP_RETURN_ON_FALSE(fs_ctx->path_primary && fs_ctx->path_backup, ESP_ERR_INVALID_ARG, TAG, "Invalid filesystem configuration");
+    ESP_RETURN_ON_FALSE(fs_ctx->path_primary && fs_ctx->path_backup, ESP_ERR_INVALID_ARG, TAG,
+                        "Invalid filesystem configuration");
+    ESP_RETURN_ON_FALSE(strcmp(fs_ctx->path_primary, fs_ctx->path_backup) != 0, ESP_ERR_INVALID_ARG, TAG,
+                        "primary and backup paths must differ");
 
     return esp_config_storage_init(&esp_config_storage_fs_ops, (void *)fs_ctx, out_handle);
 }

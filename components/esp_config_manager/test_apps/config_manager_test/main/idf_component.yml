@@ -2,5 +2,5 @@ description: esp_config_manager unit tests
 
 dependencies:
   espressif/esp_config_manager:
-    version: "*"
+    version: "~1.0.0-beta1"
     override_path: "../../../"

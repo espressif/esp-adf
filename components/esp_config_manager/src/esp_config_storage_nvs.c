@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <stdbool.h>
 #include <string.h>
 #include "esp_check.h"
 #include "esp_err.h"
@@ -44,6 +45,11 @@ static esp_err_t esp_config_storage_nvs_read(void *ctx, esp_config_slot_t slot, 
     if (err == ESP_ERR_NVS_NOT_FOUND) {
         *inout_len = 0;
         return ESP_ERR_NOT_FOUND;
+    }
+    if (err == ESP_ERR_NVS_INVALID_LENGTH && want > *inout_len) {
+        /* nvs_get_blob() reports the stored size when the buffer is too small */
+        *inout_len = want;
+        return ESP_ERR_NO_MEM;
     }
     ESP_RETURN_ON_ERROR(err, TAG, "get_blob");
     *inout_len = want;
@@ -99,10 +105,22 @@ const esp_config_storage_ops_t esp_config_storage_nvs_ops = {
     .erase = esp_config_storage_nvs_erase,
 };
 
+static bool nvs_name_valid(const char *name)
+{
+    const size_t n = strlen(name);
+    return n > 0 && n < NVS_KEY_NAME_MAX_SIZE;
+}
+
 esp_err_t esp_config_storage_init_nvs(const esp_config_storage_nvs_t *nvs_ctx, esp_config_storage_t *out_handle)
 {
     ESP_RETURN_ON_FALSE(nvs_ctx && out_handle, ESP_ERR_INVALID_ARG, TAG, "arg");
-    ESP_RETURN_ON_FALSE(nvs_ctx->nvs_namespace && nvs_ctx->key_primary && nvs_ctx->key_backup, ESP_ERR_INVALID_ARG, TAG, "nvs strings");
+    ESP_RETURN_ON_FALSE(nvs_ctx->nvs_namespace && nvs_ctx->key_primary && nvs_ctx->key_backup,
+                        ESP_ERR_INVALID_ARG, TAG, "nvs strings");
+    ESP_RETURN_ON_FALSE(nvs_name_valid(nvs_ctx->nvs_namespace) && nvs_name_valid(nvs_ctx->key_primary)
+                        && nvs_name_valid(nvs_ctx->key_backup), ESP_ERR_INVALID_ARG, TAG,
+                        "nvs namespace/key must be 1..%d chars", NVS_KEY_NAME_MAX_SIZE - 1);
+    ESP_RETURN_ON_FALSE(strcmp(nvs_ctx->key_primary, nvs_ctx->key_backup) != 0, ESP_ERR_INVALID_ARG, TAG,
+                        "primary and backup keys must differ");
 
     return esp_config_storage_init(&esp_config_storage_nvs_ops, (void *)nvs_ctx, out_handle);
 }

@@ -13,8 +13,9 @@ Feature List
 
 - Primary/backup dual-slot storage: each configuration group maintains two copies, ``ESP_CONFIG_SLOT_PRIMARY`` and ``ESP_CONFIG_SLOT_BACKUP``
 - Record header verification: \ ``magic`` / ``schema_version`` / ``payload_len`` / ``crc32``\ ; if any of these checks fails during loading, the slot is deemed invalid
-- Automatic load fallback: if primary fails, backup is tried; if both fail, it falls back to default values
-- Primary slot repair on sync: when backup takes effect, it is automatically copied back to primary, with no extra calls required
+- Automatic load fallback: any primary failure (missing, corrupt, storage read, or decrypt) tries the backup. Defaults are used only when both slots are missing or corrupt. Any other error is returned and the stored blobs are left unchanged
+- Backup repair: when primary is valid but backup is missing, corrupt, or holds a different record, backup is rewritten from primary during that load
+- Primary slot repair: when backup is the copy that loads, it is copied back to primary, with no extra calls required
 - Default value merging: a built-in "prefix overwrite" strategy is provided, and a custom ``merge_fn`` is also supported for version migration
 - Pluggable storage backends: three built-in adapters for NVS, filesystem (SPIFFS/FATFS/LittleFS, etc.), and raw flash partitions are provided, and a custom ``esp_config_storage_ops_t`` can also be implemented
 - Optional encryption hooks: \ ``encrypt`` / ``decrypt`` callbacks; data is stored in plaintext when not configured
@@ -37,18 +38,20 @@ Load Fallback and Primary Slot Repair
    .. mermaid::
 
       flowchart TD
-          start[load] --> primary{primary check}
-          primary -- pass --> done[return primary data]
-          primary -- fail --> backup{backup check}
-          backup -- pass --> repair[copy backup to primary] --> done2[return backup data]
-          backup -- fail --> defaults[merge defaults and write back to both slots] --> done3[return default values]
+          start[load] --> primary{primary usable?}
+          primary -- yes --> sync[repair backup if it differs] --> done[return primary]
+          primary -- no --> backup{backup usable?}
+          backup -- yes --> repair[copy backup to primary] --> done2[return backup]
+          backup -- no --> kind{both missing or corrupt?}
+          kind -- yes --> defaults[merge defaults, write unless defaults_no_persist] --> done3[return defaults]
+          kind -- no --> err[return error, leave storage unchanged]
 
-When both primary and backup are invalid, the component generates the runtime configuration from default values (optionally processed through ``merge_fn``\ ) and writes it back to both slots, so that the next load can hit primary directly.
+When primary is usable, load still checks backup and rewrites it from primary when backup is missing, unreadable, or holds a different record. When backup is the copy that loads, it is copied back to primary. Defaults are merged only when both slots are missing (``ESP_ERR_NOT_FOUND``) or corrupt (``ESP_ERR_INVALID_CRC``). They are written to both slots unless ``defaults_no_persist`` is set, which keeps the old blobs until the next explicit save. If either slot failed with another error (I/O, decrypt, or out of memory), that error is returned and the slots are not overwritten.
 
 Default Value Merging
 ^^^^^^^^^^^^^^^^^^^^^^
 
-When ``merge_fn`` is not provided, the built-in strategy is "prefix overwrite": the output buffer is first filled with ``default_config``\ , and then overwritten with the first ``min(loaded_len, default_size)`` bytes of the loaded payload. This means that newly added trailing fields in the structure retain their default values when the old data is shorter than the new structure; however, if the old and new ``sizeof`` are the same, padding bytes in the old data will also overwrite the new fields as-is. It is recommended to use a ``packed`` layout for persisted structures, or to provide a custom ``merge_fn`` for explicit migration.
+When ``merge_fn`` is not provided, the built-in strategy is "prefix overwrite": the output buffer is first filled with ``default_config``\ , and then overwritten with the first ``min(loaded_len, default_size)`` bytes of the loaded payload. This means that newly added trailing fields in the structure retain their default values when the old data is shorter than the new structure; however, if the old and new ``sizeof`` are the same, padding bytes in the old data will also overwrite the new fields as-is. A custom ``merge_fn`` receives the schema version stored in the record and can branch on it; the built-in merge ignores that version. It is recommended to use a ``packed`` layout for persisted structures, or to provide a custom ``merge_fn`` for explicit migration.
 
 .. code:: c
 
@@ -97,7 +100,7 @@ The underlying persistence is described by :cpp:type:`esp_config_storage_ops_t`,
 Encryption Support
 ^^^^^^^^^^^^^^^^^^^
 
-Inject ``encrypt`` / ``decrypt`` callbacks through :cpp:type:`esp_config_crypto_ops_t`: when saving, the record header and payload are packed first and then encrypted before being written; when loading, decryption is performed first, followed by record header/CRC verification. Data is stored in plaintext when ``crypto`` is not configured; \ ``crypto_extra_size`` indicates the number of extra bytes the ciphertext occupies relative to the plaintext record, as determined by the encryption algorithm, and must be set to ``0`` when encryption is not used.
+Inject ``encrypt`` / ``decrypt`` callbacks through :cpp:type:`esp_config_crypto_ops_t`: when saving, the record header and payload are packed first and then encrypted before being written; when loading, decryption is performed first, followed by record header/CRC verification. Set both callbacks, or neither. If authentication fails, ``decrypt`` should return ``ESP_ERR_INVALID_CRC`` so the slot is treated as corrupt. Data is stored in plaintext when ``crypto`` is not configured; \ ``crypto_extra_size`` indicates the number of extra bytes the ciphertext occupies relative to the plaintext record, as determined by the encryption algorithm, and must be set to ``0`` when encryption is not used.
 
 Application Examples
 ---------------------
@@ -109,7 +112,7 @@ FAQ
 
 **Q1: If both primary and backup are corrupted, will the configuration be lost?**
 
-No, it will not be silently lost. The component regenerates the configuration from default values and writes it back to both slots, so that subsequent loads will hit primary normally. The caller can check :cpp:type:`esp_config_load_info_t::source` to determine whether this load took the default-value path, and decide accordingly whether additional prompts or re-guiding the user through configuration are needed.
+No, it will not be silently lost. When both slots are missing or corrupt, the component regenerates the configuration from default values. Unless ``defaults_no_persist`` is set, it writes that image back to both slots, so that subsequent loads will hit primary normally. The caller can check :cpp:type:`esp_config_load_info_t::source` to determine whether this load took the default-value path. If persisting the defaults fails, ``config_out`` still holds them and the function returns the persist error. A storage or decrypt error is different: load returns that error and does not replace the stored blobs.
 
 API Reference
 --------------

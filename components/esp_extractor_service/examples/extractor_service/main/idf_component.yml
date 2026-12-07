@@ -17,7 +17,7 @@ dependencies:
     override_path: "../../../../esp_wifi_service"
   espressif/esp_config_manager:
     require: public
-    version: "~0.5"
+    version: "~1.0.0-beta1"
     override_path: "../../../../esp_config_manager"
   espressif/esp_board_manager:
     require: public
@@ -32,4 +32,4 @@ dependencies:
   esp_cli_service:
     require: public
     override_path: "../../../../esp_cli_service"
-    version: "~0.5"
+    version: "~1.0.0-beta1"

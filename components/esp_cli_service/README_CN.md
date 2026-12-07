@@ -35,6 +35,13 @@ UART 终端
 
 调用 `esp_service_start()` 后，REPL 任务被创建，所有待注册的静态命令随即注册到 `esp_console`。绑定 `esp_service_manager`（通过 `esp_cli_service_bind_manager()` 或在配置中设置）后，动态 `svc` 和 `tool` 命令即可使用。
 
+### 使用须知
+
+- **每个进程只能有一个 REPL** — `esp_console` 的命令表、行缓冲和控制台驱动都是进程级全局状态。同一时间只能启动一个 CLI 服务实例，启动第二个会返回 `ESP_ERR_INVALID_STATE`。CLI 服务运行期间，应用不得自行创建 `esp_console` REPL，也不得在控制台 UART 上安装驱动。
+- **不要在命令中停止或销毁 CLI** — 命令处理函数（静态命令、`svc`、`tool call` 的处理函数）运行在 REPL 任务中，该任务无法停止自身。对 CLI 自身执行 `svc stop` 会被拒绝；在 REPL 任务中调用停止（`esp_service_stop()`、manager 批量停止）或 `esp_cli_service_destroy()` 会返回 `ESP_ERR_INVALID_STATE`。
+- **运行期注册** — `esp_console` 命令表本身无锁。本组件的注册接口与 REPL 启动/停止串行化：REPL 正在停止时注册的命令只会入队，在下次启动时注册。
+- **仅用于调试** — 控制台没有鉴权。串口上的任何人都可以执行 `sys_reboot`、`svc` 生命周期命令并看到 `tool` 结果，行编辑器还会保留最近的输入，包括密码。量产固件应关闭 CLI。
+
 ## 配置说明
 
 ### esp_cli_service_config_t
@@ -116,6 +123,10 @@ tool call <tool_name> --json '<json_string>'
 ```
 
 `tool call` 根据工具的 `inputSchema` 将 `key=value` 键值对序列化为 JSON 对象，支持 `string`、`integer`、`number`、`boolean` 类型。对于复杂 Schema 或不受原生支持的字段类型，使用 `--json` 传入原始 JSON 参数对象。
+
+`esp_console` 只把双引号当作引号，因此 `--json` 之后的各个参数会用单个空格重新拼接，并去掉一对外层单引号，例如 `tool call player_service_set_volume --json '{"volume": 75}'`。紧跟在空格后面的双引号会被 `esp_console` 当作引号起始并吞掉，因此请写成 `{"a":1,"b":"x y"}` 而不是 `{"a": 1, "b": "x y"}`，或把这类双引号转义为 `\"`。连续多个空格会合并为一个。
+
+输入限制：行编辑器会把超过 `max_cmdline_length - 1` 个字符的输入截断，`esp_console` 每行最多保留 31 个参数。参数个数达到上限时，后面的参数已被丢弃，`tool call` 会拒绝执行。
 
 ## 典型应用场景
 

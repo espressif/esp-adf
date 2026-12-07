@@ -36,7 +36,7 @@ dependencies:
 
   espressif/esp_cli_service:
     require: public
-    version: "~0.5"
+    version: "~1.0.0-beta1"
     override_path: "../../../../components/esp_cli_service"
 
   espressif/esp_wifi_service:
@@ -46,7 +46,7 @@ dependencies:
 
   espressif/esp_config_manager:
     require: public
-    version: "~0.5"
+    version: "~1.0.0-beta1"
     override_path: "../../../../components/esp_config_manager"
 
   espressif/media_lib_sal:

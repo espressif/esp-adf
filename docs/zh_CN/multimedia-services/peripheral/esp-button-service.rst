@@ -13,7 +13,7 @@ ESP Button Service
 
 - 零配置自动发现：遍历 ``esp_board_manager`` 中登记的所有 ``ESP_BOARD_DEVICE_TYPE_BUTTON`` 设备，同时支持单路 GPIO 按键和 ADC 多按键组
 - 精细化事件注册：通过位掩码 ``event_mask`` 精确选择要安装的 ``iot_button`` 回调，减少不必要的开销
-- 生命周期感知转发：只在服务处于运行状态时发布事件；服务停止、暂停或进入低功耗时自动抑制转发，恢复时自动继续
+- 生命周期感知转发：只在服务处于运行且未进入低功耗时发布事件。停止、暂停和进入低功耗各自抑制转发，因此退出低功耗不会恢复已停止或已暂停的服务，启动或恢复也不会覆盖仍在生效的低功耗状态
 - 类型化载荷：每个事件携带包含板级设备标签的 ``esp_button_service_payload_t``\ ，便于多按键场景的分发处理
 - 继承 :doc:`/multimedia-services/service-infra/esp-service` 提供的标准生命周期与事件订阅接口，无需额外学习新的调用方式
 
@@ -23,7 +23,7 @@ ESP Button Service
 自动发现与事件转发
 ^^^^^^^^^^^^^^^^^^^^^^
 
-:cpp:func:`esp_button_service_create` 扫描 ``esp_board_manager`` 的设备注册表，初始化每个按键设备，并按 ``cfg->event_mask`` 注册所选的 ``iot_button`` 回调；调用 :cpp:func:`esp_service_start` 后，每次按键动作都会通过服务的事件总线发布，所有订阅者均可响应。
+:cpp:func:`esp_button_service_create` 扫描 ``esp_board_manager`` 的设备注册表，初始化每个按键设备，并按 ``cfg->event_mask`` 注册所选的 ``iot_button`` 回调。某个设备失败时只打印警告并跳过，只要还有可用按键，create 就成功。调用 :cpp:func:`esp_service_start` 后，每次按键动作都会通过服务的事件总线发布，所有订阅者均可响应。destroy 会注销本服务注册的 ``iot_button`` 回调，等已经进入的回调返回后，再释放设备引用。该注销会清掉同一事件上的全部回调。stop 和 pause 只暂停转发，回调仍保持注册。引用计数降到零时按键对象才被删除。
 
 .. only:: html
 

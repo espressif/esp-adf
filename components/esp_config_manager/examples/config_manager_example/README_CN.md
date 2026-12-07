@@ -30,7 +30,7 @@
 
 ### 默认 IDF 分支
 
-本例程支持 ESP-IDF release/v5.5 及以后的分支，ADF 仓库默认使用 ESP-IDF release/v5.5 分支。
+本例程支持 ESP-IDF release/v5.4 及以后的分支，ADF 仓库默认使用 ESP-IDF release/v5.5 分支。
 
 ## 编译和下载
 
@@ -46,7 +46,7 @@
 进入本例程工程目录：
 
 ```
-cd $ADF_PATH/components/esp_config_manager/examples/simple
+cd $ADF_PATH/components/esp_config_manager/examples/config_manager_example
 ```
 
 ### 项目配置
@@ -65,10 +65,10 @@ cd $ADF_PATH/components/esp_config_manager/examples/simple
 
 `sdkconfig.defaults` 已启用自定义分区表，可满足 SPIFFS 和 raw flash 存储演示所需的分区配置。
 
-如需运行较完整的自测流程，可在 `main/config_manager_example.c` 中设置：
+例程默认运行自测流程（CI 的 pytest 检查的就是该流程），自测每次启动都会擦除配置存储。如需运行简短的持久化演示，可在 `main/config_manager_example.c` 中设置：
 
 ```c
-#define CFG_EX_RUN_SELFTEST  1
+#define CFG_EX_RUN_SELFTEST  0
 ```
 
 ### 编译与烧录
@@ -91,13 +91,15 @@ idf.py -p PORT flash monitor
 
 ### 功能和用法
 
-烧录后例程会自动运行。首次启动时，各配置组会从默认值加载并写入存储；后续启动时会优先从 primary 存储槽读取，并在上次保存值的基础上继续变化。
+烧录后例程会自动运行。默认 `CFG_EX_RUN_SELFTEST 1` 时，每次启动都会擦除存储并运行自测，数值不会跨启动保留。
+
+简短演示模式（`CFG_EX_RUN_SELFTEST 0`）下，首次启动时各配置组会从默认值加载并写入存储；后续启动时会优先从 primary 存储槽读取，并在上次保存值的基础上继续变化。
 
 默认 NVS 存储方式会保留已保存数据。如需重新观察首次启动的默认值恢复流程，可在烧录前执行 `idf.py erase-flash`。
 
 ### 日志输出
 
-以下日志片段展示默认 NVS 存储方式下的普通演示流程：
+以下日志片段展示默认 NVS 存储方式下的简短演示流程（`CFG_EX_RUN_SELFTEST 0`）：
 
 ```c
 I (325) CFG_MANAGER_EXAMPLE: Storage backend: NVS (3 config groups)

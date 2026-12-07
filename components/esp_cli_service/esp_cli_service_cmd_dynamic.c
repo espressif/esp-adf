@@ -129,6 +129,26 @@ static bool prop_needs_json_fallback(cJSON *prop)
     return true;
 }
 
+/* Enforce the schema's inclusive "minimum"/"maximum" bounds for integer and number fields. */
+static esp_err_t check_schema_range(cJSON *prop_def,
+                                    const char *key,
+                                    double value,
+                                    char *errbuf,
+                                    size_t errbuf_size)
+{
+    cJSON *min_item = cJSON_GetObjectItemCaseSensitive(prop_def, "minimum");
+    if (cJSON_IsNumber(min_item) && value < min_item->valuedouble) {
+        snprintf(errbuf, errbuf_size, "Field '%s' must be >= %g", key, min_item->valuedouble);
+        return ESP_ERR_INVALID_ARG;
+    }
+    cJSON *max_item = cJSON_GetObjectItemCaseSensitive(prop_def, "maximum");
+    if (cJSON_IsNumber(max_item) && value > max_item->valuedouble) {
+        snprintf(errbuf, errbuf_size, "Field '%s' must be <= %g", key, max_item->valuedouble);
+        return ESP_ERR_INVALID_ARG;
+    }
+    return ESP_OK;
+}
+
 static esp_err_t add_typed_arg(cJSON *args_obj,
                                const char *key,
                                const char *value,
@@ -150,7 +170,10 @@ static esp_err_t add_typed_arg(cJSON *args_obj,
     if (strcmp(type, "integer") == 0) {
         long long i64 = 0;
         if (cli_parse_i64(value, &i64) != ESP_OK) {
-            snprintf(errbuf, errbuf_size, "Field '%s' expects integer", key);
+            snprintf(errbuf, errbuf_size, "Field '%s' expects decimal integer", key);
+            return ESP_ERR_INVALID_ARG;
+        }
+        if (check_schema_range(prop_def, key, (double)i64, errbuf, errbuf_size) != ESP_OK) {
             return ESP_ERR_INVALID_ARG;
         }
         if (!cJSON_AddNumberToObject(args_obj, key, (double)i64)) {
@@ -163,7 +186,10 @@ static esp_err_t add_typed_arg(cJSON *args_obj,
     if (strcmp(type, "number") == 0) {
         double number = 0.0;
         if (cli_parse_double(value, &number) != ESP_OK) {
-            snprintf(errbuf, errbuf_size, "Field '%s' expects number", key);
+            snprintf(errbuf, errbuf_size, "Field '%s' expects finite decimal number", key);
+            return ESP_ERR_INVALID_ARG;
+        }
+        if (check_schema_range(prop_def, key, number, errbuf, errbuf_size) != ESP_OK) {
             return ESP_ERR_INVALID_ARG;
         }
         if (!cJSON_AddNumberToObject(args_obj, key, number)) {
@@ -424,6 +450,11 @@ static int svc_handle_lifecycle(esp_cli_service_t *svc, const char *op, const ch
     if (strcmp(op, "start") == 0) {
         ret = esp_service_start(target);
     } else if (strcmp(op, "stop") == 0) {
+        if (target == &svc->base) {
+            /* The command runs on the REPL task; stopping the REPL from there cannot complete. */
+            printf("svc stop %s: refused, cannot stop the CLI from its own console\n", name);
+            return 1;
+        }
         ret = esp_service_stop(target);
     } else if (strcmp(op, "pause") == 0) {
         ret = esp_service_pause(target);
@@ -494,6 +525,41 @@ static void tool_print_usage(void)
     printf("  tool info <tool_name>\n");
     printf("  tool call <tool_name> [key=value ...]\n");
     printf("  tool call <tool_name> --json '<json>'\n");
+    printf("    e.g. tool call player_service_set_volume --json '{\"volume\":75}'\n");
+    printf("    (no space before a double quote inside <json>, or escape it as \\\")\n");
+}
+
+/* esp_console_split_argv() only treats double quotes as quoting, so a JSON argument typed as
+ * '{"k": 1}' arrives as several tokens that still carry the single quotes. Re-join the tokens
+ * with single spaces and drop one pair of enclosing single quotes. */
+static char *join_json_args(int argc, char **argv, int start_idx)
+{
+    size_t len = 0;
+    for (int i = start_idx; i < argc; i++) {
+        len += strlen(argv[i]) + 1;
+    }
+
+    char *buf = adf_malloc(len + 1);
+    if (buf == NULL) {
+        return NULL;
+    }
+
+    size_t pos = 0;
+    for (int i = start_idx; i < argc; i++) {
+        size_t tok_len = strlen(argv[i]);
+        if (i > start_idx) {
+            buf[pos++] = ' ';
+        }
+        memcpy(buf + pos, argv[i], tok_len);
+        pos += tok_len;
+    }
+    buf[pos] = '\0';
+
+    if (pos >= 2 && buf[0] == '\'' && buf[pos - 1] == '\'') {
+        memmove(buf, buf + 1, pos - 2);
+        buf[pos - 2] = '\0';
+    }
+    return buf;
 }
 
 static int tool_handle_list(esp_cli_service_t *svc)
@@ -578,6 +644,13 @@ static int tool_handle_call(esp_cli_service_t *svc, int argc, char **argv)
         tool_print_usage();
         return 1;
     }
+    if (argc >= CLI_MAX_CMDLINE_ARGS - 1) {
+        /* esp_console_split_argv() stops at this count without an error; the rest of the line
+         * was dropped, so do not run the tool with partial arguments. */
+        printf("tool call: too many arguments (max %d tokens), input may be truncated\n",
+               CLI_MAX_CMDLINE_ARGS - 2);
+        return 1;
+    }
 
     esp_service_manager_t *mgr = NULL;
     esp_err_t err = cli_manager_get(svc, &mgr);
@@ -615,26 +688,28 @@ static int tool_handle_call(esp_cli_service_t *svc, int argc, char **argv)
     char errbuf[CLI_TOOL_ERRBUF_MAX] = {0};
 
     if (argc >= 4 && strcmp(argv[3], "--json") == 0) {
-        if (argc != 5) {
-            printf("tool call: '--json' requires exactly one JSON argument\n");
+        if (argc < 5) {
+            printf("tool call: '--json' requires a JSON argument\n");
             esp_service_manager_free_cloned_tools(tools, count);
             return 1;
         }
 
-        cJSON *parsed = cJSON_Parse(argv[4]);
-        if (parsed == NULL) {
-            printf("tool call: invalid JSON for --json\n");
-            esp_service_manager_free_cloned_tools(tools, count);
-            return 1;
-        }
-        cJSON_Delete(parsed);
-
-        args_json = adf_strdup(argv[4]);
+        args_json = join_json_args(argc, argv, 4);
         if (args_json == NULL) {
             printf("tool call: no memory for args\n");
             esp_service_manager_free_cloned_tools(tools, count);
             return 1;
         }
+
+        cJSON *parsed = cJSON_Parse(args_json);
+        if (parsed == NULL || !cJSON_IsObject(parsed)) {
+            cJSON_Delete(parsed);
+            printf("tool call: --json expects a JSON object\n");
+            adf_free(args_json);
+            esp_service_manager_free_cloned_tools(tools, count);
+            return 1;
+        }
+        cJSON_Delete(parsed);
     } else {
         ret = build_args_json_from_kv(tool, argc, argv, 3, &args_json, errbuf, sizeof(errbuf));
         if (ret != ESP_OK) {
@@ -653,7 +728,9 @@ static int tool_handle_call(esp_cli_service_t *svc, int argc, char **argv)
         return 1;
     }
 
-    ret = esp_service_manager_invoke_tool(mgr, tool_name, args_json, result, CLI_TOOL_RESULT_MAX);
+    /* The handler is not required to NUL-terminate; reserve the last byte for it. */
+    ret = esp_service_manager_invoke_tool(mgr, tool_name, args_json, result, CLI_TOOL_RESULT_MAX - 1);
+    result[CLI_TOOL_RESULT_MAX - 1] = '\0';
     adf_free(args_json);
     esp_service_manager_free_cloned_tools(tools, count);
 
@@ -721,13 +798,6 @@ esp_err_t cli_register_core_commands(esp_cli_service_t *svc)
         .func_w_context = cmd_svc_dispatch,
         .context = svc,
     };
-
-    esp_err_t ret = esp_console_cmd_register(&svc_cmd);
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "Register core commands failed: register 'svc', %s", esp_err_to_name(ret));
-        return ret;
-    }
-
     const esp_console_cmd_t tool_cmd = {
         .command = "tool",
         .help = "Dynamic tool management: list/info/call",
@@ -735,9 +805,20 @@ esp_err_t cli_register_core_commands(esp_cli_service_t *svc)
         .context = svc,
     };
 
-    ret = esp_console_cmd_register(&tool_cmd);
+    /* Same mutex as add_static_command_internal(). esp_console's command list has no lock of
+     * its own, so every registration path in this component must hold svc->lock. */
+    esp_err_t ret = cli_lock_take(svc);
     if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "Register core commands failed: register 'tool', %s", esp_err_to_name(ret));
+        return ret;
+    }
+
+    ret = esp_console_cmd_register(&svc_cmd);
+    if (ret == ESP_OK) {
+        ret = esp_console_cmd_register(&tool_cmd);
+    }
+    cli_lock_give(svc);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Register core commands failed: %s", esp_err_to_name(ret));
     }
     return ret;
 }
