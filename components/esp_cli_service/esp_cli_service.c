@@ -21,6 +21,9 @@
 #define CLI_LOCK_TIMEOUT_MS          1000
 #define CLI_STDIN_DRAIN_SETTLE_MS    100
 #define CLI_STDIN_DRAIN_CHUNK_BYTES  32
+#define CLI_STDIN_DRAIN_MAX_BYTES    1024
+/* Name esp_console gives its REPL task (esp_console_repl_chip.c). */
+#define CLI_REPL_TASK_NAME           "console_repl"
 
 /* After zero-init defaults are applied in esp_cli_service_create. */
 #define ESP_CLI_SERVICE_MAX_CMDLINE_LENGTH_MIN  32U
@@ -156,14 +159,55 @@ static void cli_drain_console_input(void)
         return;
     }
 
+    /* Bounded so a peer that keeps sending data cannot stall esp_service_start(). */
     char buf[CLI_STDIN_DRAIN_CHUNK_BYTES];
-    while (read(fd, buf, sizeof(buf)) > 0) {
+    size_t drained = 0;
+    while (drained < CLI_STDIN_DRAIN_MAX_BYTES) {
+        ssize_t n = read(fd, buf, sizeof(buf));
+        if (n <= 0) {
+            break;
+        }
+        drained += (size_t)n;
     }
 
     (void)fcntl(fd, F_SETFL, flags);
 }
 
-static esp_err_t cli_set_repl_state(esp_cli_service_t *svc, esp_console_repl_t *repl, bool repl_starting)
+/* esp_console keeps its command table, line buffer and console driver in process-wide state, so
+ * only one esp_cli_service instance may own a REPL at a time. */
+/* Process-wide claim. A boolean, not the instance pointer: destroy must not leave a
+ * freed address that a later allocation can reuse and mistake for the owner. */
+static bool s_repl_claimed = false;
+static portMUX_TYPE s_repl_owner_mux = portMUX_INITIALIZER_UNLOCKED;
+
+static bool cli_repl_owner_claim(esp_cli_service_t *svc)
+{
+    bool claimed = false;
+    taskENTER_CRITICAL(&s_repl_owner_mux);
+    if (!s_repl_claimed || svc->owns_repl) {
+        s_repl_claimed = true;
+        svc->owns_repl = true;
+        claimed = true;
+    }
+    taskEXIT_CRITICAL(&s_repl_owner_mux);
+    return claimed;
+}
+
+static void cli_repl_owner_release(esp_cli_service_t *svc)
+{
+    taskENTER_CRITICAL(&s_repl_owner_mux);
+    if (svc->owns_repl) {
+        svc->owns_repl = false;
+        s_repl_claimed = false;
+    }
+    taskEXIT_CRITICAL(&s_repl_owner_mux);
+}
+
+/* Update REPL state under the lock. Clearing the REPL also forgets its task and marks every stored
+ * static command as unregistered, in the same critical section, so a concurrent register call
+ * either sees the live REPL or only queues its command. */
+static esp_err_t cli_set_repl_state(esp_cli_service_t *svc, esp_console_repl_t *repl,
+                                    TaskHandle_t repl_task, bool repl_starting)
 {
     if (svc == NULL || svc->lock == NULL) {
         return ESP_ERR_INVALID_ARG;
@@ -175,28 +219,67 @@ static esp_err_t cli_set_repl_state(esp_cli_service_t *svc, esp_console_repl_t *
     }
 
     svc->repl = repl;
+    svc->repl_task = (repl != NULL) ? repl_task : NULL;
     svc->repl_starting = repl_starting;
+    svc->repl_stopping = false;
+    if (repl == NULL) {
+        size_t count = adf_vec_size(&svc->static_cmds);
+        for (size_t i = 0; i < count; i++) {
+            static_cmd_entry_t *entry = ADF_VEC_AT(static_cmd_entry_t, &svc->static_cmds, i);
+            entry->registered = false;
+        }
+    }
     xSemaphoreGive(svc->lock);
     return ESP_OK;
 }
 
-static void cli_mark_static_commands_registered(esp_cli_service_t *svc, bool registered)
+/* esp_console_stop_repl() waits for the REPL task to leave its loop, so it must never run on the
+ * REPL task itself (i.e. from a command handler); that would block forever. */
+static bool cli_in_repl_task_locked(const esp_cli_service_t *svc)
 {
-    if (svc == NULL || svc->lock == NULL) {
-        return;
-    }
+    return svc->repl_task != NULL && svc->repl_task == xTaskGetCurrentTaskHandle();
+}
 
-    if (xSemaphoreTake(svc->lock, portMAX_DELAY) != pdTRUE) {
-        ESP_LOGE(TAG, "Static command flags update failed: mutex take");
-        return;
+/* esp_console_stop_repl() marks the REPL deinitialized before steps that can fail, so a second
+ * stop cannot succeed on UART or older IDF backends. Always clear local tracking and drop the
+ * process-wide claim so teardown can finish. The claim is not a pointer to this object. */
+static void cli_finish_repl(esp_cli_service_t *svc, esp_console_repl_t *repl)
+{
+    if (repl != NULL) {
+        esp_err_t ret = esp_console_stop_repl(repl);
+        if (ret != ESP_OK) {
+            ESP_LOGW(TAG, "esp_console_stop_repl returned %s; local REPL state cleared",
+                     esp_err_to_name(ret));
+        }
     }
+    (void)cli_set_repl_state(svc, NULL, NULL, false);
+    cli_repl_owner_release(svc);
+}
 
-    size_t count = adf_vec_size(&svc->static_cmds);
-    for (size_t i = 0; i < count; i++) {
-        static_cmd_entry_t *entry = ADF_VEC_AT(static_cmd_entry_t, &svc->static_cmds, i);
-        entry->registered = registered;
+/* Claim the running REPL for teardown. Returns ESP_OK with *out_repl == NULL if nothing runs. */
+static esp_err_t cli_begin_stop(esp_cli_service_t *svc, esp_console_repl_t **out_repl)
+{
+    *out_repl = NULL;
+    esp_err_t ret = cli_lock_take(svc);
+    if (ret != ESP_OK) {
+        return ret;
     }
-    xSemaphoreGive(svc->lock);
+    if (svc->repl_starting || svc->repl_stopping) {
+        cli_lock_give(svc);
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (svc->repl == NULL) {
+        cli_lock_give(svc);
+        return ESP_OK;
+    }
+    if (cli_in_repl_task_locked(svc)) {
+        cli_lock_give(svc);
+        return ESP_ERR_INVALID_STATE;
+    }
+    svc->repl_stopping = true;
+    *out_repl = svc->repl;
+    cli_lock_give(svc);
+    return ESP_OK;
 }
 
 static esp_err_t cli_on_start(esp_service_t *base)
@@ -207,15 +290,21 @@ static esp_err_t cli_on_start(esp_service_t *base)
         ESP_LOGE(TAG, "Start failed: mutex timeout");
         return ret;
     }
-    if (svc->repl != NULL || svc->repl_starting) {
+    if (svc->repl != NULL || svc->repl_starting || svc->repl_stopping) {
         cli_lock_give(svc);
         ESP_LOGE(TAG, "Start failed: REPL already started");
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (!cli_repl_owner_claim(svc)) {
+        cli_lock_give(svc);
         return ESP_ERR_INVALID_STATE;
     }
     svc->repl_starting = true;
     cli_lock_give(svc);
 
     esp_console_repl_t *repl = NULL;
+    /* max_cmdline_args is left at the IDF default (CLI_MAX_CMDLINE_ARGS); tool call rejects
+     * lines that reach that limit instead of running with silently dropped arguments. */
     esp_console_repl_config_t repl_cfg = ESP_CONSOLE_REPL_CONFIG_DEFAULT();
     repl_cfg.prompt = svc->prompt ? svc->prompt : "cli>";
     repl_cfg.max_cmdline_length = svc->max_cmdline_length;
@@ -233,16 +322,25 @@ static esp_err_t cli_on_start(esp_service_t *base)
     esp_console_dev_usb_cdc_config_t cdc_cfg = ESP_CONSOLE_DEV_CDC_CONFIG_DEFAULT();
     ret = esp_console_new_repl_usb_cdc(&cdc_cfg, &repl_cfg, &repl);
 #else
-    (void)cli_set_repl_state(svc, NULL, false);
+    (void)cli_set_repl_state(svc, NULL, NULL, false);
+    cli_repl_owner_release(svc);
     ESP_LOGE(TAG, "Start failed: no supported REPL backend enabled in sdkconfig");
     return ESP_ERR_NOT_SUPPORTED;
 #endif  /* CONFIG_ESP_CONSOLE_UART_DEFAULT || CONFIG_ESP_CONSOLE_UART_CUSTOM */
 
     if (ret != ESP_OK) {
-        (void)cli_set_repl_state(svc, NULL, false);
+        (void)cli_set_repl_state(svc, NULL, NULL, false);
+        cli_repl_owner_release(svc);
         ESP_LOGE(TAG, "Start failed: %s", esp_err_to_name(ret));
         return ret;
     }
+
+    /* Publish the REPL while still marked as starting: stop requests are rejected until start
+     * completes, and static commands registered from other tasks from now on go straight to
+     * esp_console under the lock, so a single registration pass below is enough. The REPL task
+     * is looked up by the name esp_console gives it; the singleton above makes it unique. */
+    TaskHandle_t repl_task = xTaskGetHandle(CLI_REPL_TASK_NAME);
+    (void)cli_set_repl_state(svc, repl, repl_task, true);
 
     vTaskDelay(pdMS_TO_TICKS(CLI_STDIN_DRAIN_SETTLE_MS));
     cli_drain_console_input();
@@ -268,23 +366,19 @@ static esp_err_t cli_on_start(esp_service_t *base)
         goto cleanup;
     }
 
-    (void)cli_set_repl_state(svc, repl, false);
-
-    ret = cli_register_static_commands(svc);
-    if (ret != ESP_OK) {
-        fail_op = "register pending static commands";
-        goto cleanup;
-    }
+    (void)cli_set_repl_state(svc, repl, repl_task, false);
 
     ESP_LOGI(TAG, "Start 'esp_cli_service': REPL running");
     return ESP_OK;
 
 cleanup:
-    if (repl != NULL) {
-        (void)esp_console_stop_repl(repl);
+    /* Mark the stop before esp_console_stop_repl(). A timed lock can fail and leave the flag
+     * clear, and a concurrent static register would then touch the console being destroyed. */
+    if (xSemaphoreTake(svc->lock, portMAX_DELAY) == pdTRUE) {
+        svc->repl_stopping = true;
+        xSemaphoreGive(svc->lock);
     }
-    (void)cli_set_repl_state(svc, NULL, false);
-    cli_mark_static_commands_registered(svc, false);
+    cli_finish_repl(svc, repl);
     ESP_LOGE(TAG, "Start failed: %s, %s", fail_op, esp_err_to_name(ret));
     return ret;
 }
@@ -292,19 +386,13 @@ cleanup:
 static esp_err_t cli_on_stop(esp_service_t *base)
 {
     esp_cli_service_t *svc = (esp_cli_service_t *)base;
-    if (svc->repl == NULL) {
-        return ESP_OK;
+    esp_console_repl_t *repl = NULL;
+    esp_err_t ret = cli_begin_stop(svc, &repl);
+    if (ret != ESP_OK || repl == NULL) {
+        return ret;
     }
 
-    /* esp_console_stop_repl() sets CONSOLE_REPL_STATE_DEINIT before steps that can
-     * fail, so a second stop call cannot succeed on UART or older IDF backends.
-     * Log the error, clear local REPL tracking, and return ESP_OK so teardown can finish. */
-    esp_err_t ret = esp_console_stop_repl(svc->repl);
-    if (ret != ESP_OK) {
-        ESP_LOGW(TAG, "Stop 'esp_cli_service': esp_console_stop_repl returned %s", esp_err_to_name(ret));
-    }
-    (void)cli_set_repl_state(svc, NULL, false);
-    cli_mark_static_commands_registered(svc, false);
+    cli_finish_repl(svc, repl);
     ESP_LOGI(TAG, "Stop 'esp_cli_service': REPL stopped");
     return ESP_OK;
 }
@@ -353,6 +441,9 @@ int cli_tracked_index_by_name_locked(const esp_cli_service_t *svc, const char *n
 
 esp_err_t esp_cli_service_create(const esp_cli_service_config_t *cfg, esp_cli_service_t **out)
 {
+    if (out != NULL) {
+        *out = NULL;
+    }
     if (cfg == NULL || out == NULL) {
         ESP_LOGE(TAG, "Create failed: cfg or out is NULL");
         return ESP_ERR_INVALID_ARG;
@@ -386,8 +477,6 @@ esp_err_t esp_cli_service_create(const esp_cli_service_config_t *cfg, esp_cli_se
         ESP_LOGE(TAG, "Create failed: task_prio out of range (%lu)", (unsigned long)task_prio);
         return ESP_ERR_INVALID_ARG;
     }
-
-    *out = NULL;
 
     esp_cli_service_t *svc = adf_calloc(1, sizeof(*svc));
     if (svc == NULL) {
@@ -462,12 +551,22 @@ esp_err_t esp_cli_service_destroy(esp_cli_service_t *svc)
         return ESP_ERR_INVALID_ARG;
     }
 
+    if (svc->lock != NULL && xSemaphoreTake(svc->lock, portMAX_DELAY) == pdTRUE) {
+        bool in_repl_task = cli_in_repl_task_locked(svc);
+        xSemaphoreGive(svc->lock);
+        if (in_repl_task) {
+            /* Stopping the REPL from its own task would block forever and then free the
+             * context of the command that is still executing. */
+            return ESP_ERR_INVALID_STATE;
+        }
+    }
+
     esp_err_t ret = esp_service_deinit(&svc->base);
     if (ret != ESP_OK) {
         ESP_LOGW(TAG, "Destroy 'esp_cli_service': esp_service_deinit returned %s", esp_err_to_name(ret));
         return ret;
     }
-
+    cli_repl_owner_release(svc);
     adf_free(svc);
     return ESP_OK;
 }
@@ -530,6 +629,7 @@ esp_err_t esp_cli_service_track_service(esp_cli_service_t *svc, esp_service_t *s
         tracked_service_entry_t *entry = ADF_VEC_AT(tracked_service_entry_t, &svc->tracked, (size_t)idx);
         adf_free(entry->category);
         entry->category = category_copy;
+        /* Borrowed pointer; see the lifetime contract of esp_cli_service_track_service(). */
         entry->service = service;
         adf_free(name_copy);
         cli_lock_give(svc);

@@ -12,6 +12,10 @@ Introduction
 
     Requires ESP-IDF >= 5.4.
 
+.. note::
+
+    The CLI is an unauthenticated debug shell. It can reboot the chip, control services, and print tool results, and the line editor keeps recent input, including passwords. Disable it in production firmware.
+
 Feature List
 ------------
 

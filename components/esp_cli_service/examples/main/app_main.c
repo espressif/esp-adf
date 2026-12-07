@@ -5,6 +5,7 @@
  * See LICENSE file for details.
  */
 
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -490,12 +491,20 @@ static esp_err_t demo_wifi_tool_invoke(esp_service_t *service,
         const char *gw = (cJSON_IsString(gateway) && gateway->valuestring) ? gateway->valuestring : "192.168.1.1";
         const char *nm = (cJSON_IsString(netmask) && netmask->valuestring) ? netmask->valuestring : "255.255.255.0";
         esp_err_t ret = demo_wifi_publish_got_ip(svc, ip->valuestring, gw, nm);
-        cJSON_Delete(root);
         if (ret != ESP_OK) {
+            cJSON_Delete(root);
             return ret;
         }
-        snprintf(result, result_size, "{\"event\":\"GOT_IP\",\"ip\":\"%s\"}", ip->valuestring);
-        return ESP_OK;
+        /* Build the result with cJSON so user-supplied strings are escaped, and before
+         * deleting root, which owns ip->valuestring. */
+        cJSON *out = cJSON_CreateObject();
+        bool ok = out != NULL &&
+                  cJSON_AddStringToObject(out, "event", "GOT_IP") != NULL &&
+                  cJSON_AddStringToObject(out, "ip", ip->valuestring) != NULL &&
+                  cJSON_PrintPreallocated(out, result, (int)result_size, false);
+        cJSON_Delete(out);
+        cJSON_Delete(root);
+        return ok ? ESP_OK : ESP_FAIL;
     }
 
     if (strcmp(tool->name, "wifi_service_simulate_disconnect") == 0) {

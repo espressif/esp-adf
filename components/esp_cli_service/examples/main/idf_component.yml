@@ -1,0 +1,6 @@
+dependencies:
+  espressif/esp_cli_service:
+    version: "*"
+    override_path: "../../"
+  espressif/cjson:
+    version: "^1.7"

@@ -7,11 +7,12 @@ issues: "https://github.com/espressif/esp-adf/issues"
 tags:
   - "cli_service"
   - "console"
-  - "gmf"
   - "esp_service"
   - "adf"
 
 dependencies:
+  idf:
+    version: ">=5.4.0"
   espressif/esp_service:
     require: public
     version: "~1.0.0-beta1"

@@ -35,6 +35,13 @@ UART terminal
 
 On `esp_service_start()` the REPL task is spawned and all pending static commands are registered with `esp_console`. `svc` commands work as long as services are tracked (or a manager is bound as fallback). `tool` commands require a manager bound via `esp_cli_service_bind_manager()` or `esp_cli_service_config_t::manager`.
 
+### Usage Notes
+
+- **One REPL per process** — `esp_console` keeps its command table, line buffer and console driver in process-wide state. Only one CLI service instance can be started at a time; starting a second one fails with `ESP_ERR_INVALID_STATE`. The application must not create its own `esp_console` REPL or install a driver on the console UART while a CLI service runs.
+- **Do not stop or destroy the CLI from a command** — command handlers (static commands, `svc`, `tool call` handlers) run on the REPL task, which cannot stop itself. `svc stop` on the CLI itself is refused, and stopping (`esp_service_stop()`, manager batch stop) or `esp_cli_service_destroy()` called from the REPL task return `ESP_ERR_INVALID_STATE`.
+- **Runtime registration** — the `esp_console` command table itself has no lock. Registration through this component is serialized against REPL start/stop: commands registered while the REPL is being stopped are queued and registered on the next start.
+- **Debug shell only** — the console is not authenticated. `sys_reboot`, `svc` lifecycle commands, and `tool` results are available to anyone on the serial port, and the line editor keeps recent input, including passwords. Disable the CLI in production firmware.
+
 ## Configuration
 
 ### esp_cli_service_config_t
@@ -116,6 +123,10 @@ tool call <tool_name> --json '<json_string>'
 ```
 
 `tool call` serializes `key=value` pairs into a JSON object according to the tool's `inputSchema` (supports `string`, `integer`, `number`, `boolean`). Use `--json` to pass a raw JSON argument object when the schema is complex or the field type is not natively supported.
+
+`esp_console` only treats double quotes as quoting characters, so the tokens after `--json` are re-joined with single spaces and one pair of enclosing single quotes is removed, for example `tool call player_service_set_volume --json '{"volume": 75}'`. A double quote directly after a space would start an `esp_console` quoted argument and be consumed, so write `{"a":1,"b":"x y"}` rather than `{"a": 1, "b": "x y"}`, or escape such quotes as `\"`. Runs of spaces collapse to a single space.
+
+Input limits: the line editor cuts a line off at `max_cmdline_length - 1` characters, and `esp_console` keeps at most 31 tokens per line. `tool call` refuses to run when a line reaches the token limit, because the remaining arguments were dropped.
 
 ## Typical Scenarios
 

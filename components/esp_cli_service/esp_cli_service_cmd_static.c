@@ -101,6 +101,17 @@ static int static_cmd_index_by_name_locked(const esp_cli_service_t *svc, const c
     return -1;
 }
 
+static bool static_cmd_name_is_reserved(const char *name)
+{
+    static const char *const reserved[] = {"svc", "tool", "help"};
+    for (size_t i = 0; i < (sizeof(reserved) / sizeof(reserved[0])); i++) {
+        if (strcmp(name, reserved[i]) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static esp_err_t add_static_command_internal(esp_cli_service_t *svc,
                                              const esp_console_cmd_t *cmd,
                                              bool log_error)
@@ -132,11 +143,14 @@ static esp_err_t add_static_command_internal(esp_cli_service_t *svc,
         return ret;
     }
 
-    if (static_cmd_index_by_name_locked(svc, entry.command) >= 0) {
+    /* esp_console silently replaces a same-named command and may keep both handlers, so names
+     * used by the CLI itself (core commands) or by esp_console (help) are reserved. */
+    if (static_cmd_name_is_reserved(entry.command) ||
+        static_cmd_index_by_name_locked(svc, entry.command) >= 0) {
         cli_lock_give(svc);
         cli_free_static_cmd_entry(&entry);
         if (log_error) {
-            ESP_LOGE(TAG, "Register static command '%s' failed: duplicate name",
+            ESP_LOGE(TAG, "Register static command '%s' failed: duplicate or reserved name",
                      cmd->command ? cmd->command : "<null>");
         }
         return ESP_ERR_INVALID_STATE;
@@ -154,7 +168,10 @@ static esp_err_t add_static_command_internal(esp_cli_service_t *svc,
         return ret;
     }
 
-    if (svc->repl != NULL && !svc->repl_starting) {
+    /* svc->repl is published under this lock as soon as esp_console is initialized and cleared
+     * only after esp_console_stop_repl() has returned; while a stop is in flight the command is
+     * just queued so it cannot race esp_console_deinit() freeing the command list. */
+    if (svc->repl != NULL && !svc->repl_stopping) {
         size_t new_idx = adf_vec_size(&svc->static_cmds) - 1;
         static_cmd_entry_t *stored = ADF_VEC_AT(static_cmd_entry_t, &svc->static_cmds, new_idx);
         ret = esp_console_cmd_register(&stored->cmd);
