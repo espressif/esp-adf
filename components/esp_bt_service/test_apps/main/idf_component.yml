@@ -1,0 +1,6 @@
+dependencies:
+  idf: ">=5.5"
+  espressif/esp_bt_service:
+    require: public
+    version: "~1.0.0-beta1"
+    override_path: "../.."

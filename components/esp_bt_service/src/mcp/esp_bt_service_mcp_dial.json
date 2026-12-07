@@ -1,0 +1,15 @@
+[
+  {
+    "name": "esp_bt_service_audio_dial",
+    "description": "Place a phone call through the connected phone; the call arrives as AUDIO_CALL_STATE events. Ask the user for the number before calling",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "number": {
+          "type": "string",
+          "description": "Number to dial; omitted redials the last number"
+        }
+      }
+    }
+  }
+]

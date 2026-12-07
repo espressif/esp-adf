@@ -1,0 +1,38 @@
+menu "BT Audio Source Example"
+
+    config BT_SOURCE_EXAMPLE_DEVICE_NAME
+        string "Bluetooth device name"
+        default "ESP_BT_Source"
+        help
+            Name advertised for this audio source / initiator / broadcaster.
+
+    config BT_SOURCE_EXAMPLE_DISCOVERY_MS
+        int "Discovery run time in ms"
+        default 5000
+        range 1280 61440
+        help
+            How long the example searches for sink/acceptor peers after start.
+
+    config BT_SOURCE_EXAMPLE_LE_AUDIO
+        bool "Enable LE Audio TMAP Initiator or Broadcast Source"
+        depends on BT_AUDIO && BT_ISO && BT_TMAP
+        default y
+        help
+            Initialize LE Audio alongside Classic Source on dual-mode builds, or
+            standalone on NimBLE builds.
+
+    choice BT_SOURCE_EXAMPLE_LE_ROLE
+        prompt "LE Audio sender role"
+        depends on BT_SOURCE_EXAMPLE_LE_AUDIO
+        default BT_SOURCE_EXAMPLE_LE_UNICAST
+        help
+            Select whether LE Audio runs as Unicast Initiator (UMS) or
+            Broadcast Source (BMS).
+
+        config BT_SOURCE_EXAMPLE_LE_UNICAST
+            bool "Unicast Initiator: UMS (connects to earbuds/headsets)"
+        config BT_SOURCE_EXAMPLE_LE_BROADCAST
+            bool "Broadcast Source: BMS (Auracast dual-BIS stereo broadcast)"
+    endchoice
+
+endmenu

@@ -1,0 +1,16 @@
+# SPDX-FileCopyrightText: 2026 Espressif Systems (Shanghai) CO., LTD
+# SPDX-License-Identifier: LicenseRef-Espressif-Modified-MIT
+
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+CONFIG_ESPTOOLPY_FLASHSIZE="16MB"
+CONFIG_SPIRAM_MODE_OCT=y
+CONFIG_SPIRAM_SPEED_80M=y
+
+# ESP32-S3 has no Classic Bluetooth. Build the LE-only host so the service links;
+# the cases that drive the real stack are compiled out.
+# CONFIG_BT_CLASSIC_ENABLED is not set
+CONFIG_BT_BLE_ENABLED=y
+CONFIG_BTDM_CTRL_MODE_BLE_ONLY=y
+# CONFIG_BTDM_CTRL_MODE_BTDM is not set
+# CONFIG_BTDM_CTRL_MODE_BR_EDR_ONLY is not set

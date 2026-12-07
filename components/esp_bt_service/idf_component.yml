@@ -1,0 +1,55 @@
+version: "1.0.0-beta1"
+description: >-
+  Bluetooth service on the ADF service framework: one service that owns the
+  Bluetooth host and runs the Bluetooth modules of a product. The audio module
+  wraps esp_bt_audio (A2DP, HFP and LE Audio), the optional PAN module wraps
+  esp_bt_pan. Lifecycle management, events and media streams included.
+url: https://github.com/espressif/esp-adf/tree/master/components/esp_bt_service
+documentation: "https://github.com/espressif/esp-adf/blob/master/components/esp_bt_service/README.md"
+issues: "https://github.com/espressif/esp-adf/issues"
+
+tags:
+  - "bt_service"
+  - "esp_service"
+  - "bluetooth"
+  - "gmf"
+  - "adf"
+
+dependencies:
+  idf: ">=5.5"
+  espressif/esp_service:
+    require: public
+    version: "~1.0.0-beta1"
+    override_path: "../esp_service"
+  espressif/esp_media_service:
+    require: public
+    version: "~1.0.0-beta1"
+    override_path: "../esp_media_service"
+  espressif/esp_bt_hub:
+    require: public
+    version: "~0.1.1"
+    override_path: "../esp_bt_hub"
+  espressif/esp_bt_audio:
+    require: public
+    version: "~1.3"
+  espressif/cjson:
+    require: private
+    version: "*"
+  espressif/esp_audio_codec:
+    require: private
+    version: "~2.6"
+  espressif/esp_audio_effects:
+    require: private
+    version: "~1.4"
+  espressif/esp_bt_pan:
+    require: public
+    version: "~1.0.0-beta1"
+    override_path: "../esp_bt_pan"
+    rules:
+      - if: "target in [esp32, esp32s31]"
+      - if: "idf_version >= 6.2"
+
+examples:
+  - path: "./examples/bt_audio_sink"
+  - path: "./examples/bt_audio_source"
+  - path: "./examples/bt_pan"
