@@ -3,6 +3,6 @@
 # menuconfig must enable the devices your board uses (e.g. CONFIG_ESP_BOARD_DEV_BUTTON_SUPPORT).
 dependencies:
   espressif/esp_button_service:
-    version: "~0.5"
+    version: "~1.0.0-beta1"
     override_path: "../../../"
   espressif/esp_board_manager: ">=0.6.1"
