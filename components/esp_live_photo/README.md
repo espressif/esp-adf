@@ -93,7 +93,8 @@ A Live Photo file is handled as a **container type** in **`esp_muxer`** (create 
 For the **JPEG cover** specifically, use:
 
 - **`esp_live_photo_muxer_set_cover_jpeg`** — set the cover image while muxing
-- **`esp_live_photo_extractor_read_cover_frame`** — read the cover as a standalone image frame
+- **`esp_live_photo_extractor_read_cover_frame`** — take the cover already loaded at parse.
+  The buffer is released on the next media-frame read or on close if the caller has not taken it
 
 For end-to-end usage, see the [live_photo_capture](examples/live_photo_capture/README.md) example.
 

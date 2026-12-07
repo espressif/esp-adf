@@ -40,7 +40,8 @@ typedef struct {
     live_photo_capture_stage_t  stage;
     esp_capture_video_info_t    video_info;
     uint8_t                    *best_frame;
-    int                         best_frame_size;
+    int                         best_frame_size;  /* Valid bytes of saved best frame */
+    int                         best_frame_cap;   /* Allocated size of best frame buffer */
     uint32_t                    cur_pts;
     uint32_t                    best_frame_pts;
     uint32_t                    best_frame_score;
@@ -259,17 +260,6 @@ static uint32_t stage_src_calc_score(live_photo_capture_stage_src_t *stage_src)
 static esp_capture_err_t stage_src_store_best_frame(esp_capture_video_src_if_t *src, esp_capture_stream_frame_t *frame)
 {
     live_photo_capture_stage_src_t *stage_src = (live_photo_capture_stage_src_t *)src;
-    if (stage_src->best_frame == NULL || frame->size > stage_src->best_frame_size) {
-        uint8_t *new_buf = heap_caps_aligned_alloc(64, frame->size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-        if (new_buf == NULL) {
-            return ESP_CAPTURE_ERR_NO_MEM;
-        }
-        if (stage_src->best_frame) {
-            free(stage_src->best_frame);
-        }
-        stage_src->best_frame = new_buf;
-        stage_src->best_frame_size = frame->size;
-    }
     uint32_t score = 0;
     if (stage_src->metadata_fd >= 0 || stage_src->camera_stats_supported) {
         score = stage_src_calc_score(stage_src);
@@ -277,14 +267,33 @@ static esp_capture_err_t stage_src_store_best_frame(esp_capture_video_src_if_t *
             stage_src->best_frame_score = score;
         }
     }
-    // Store half if all score same
-    if (score > stage_src->best_frame_score ||
-        (stage_src->best_frame_pts == 0 && stage_src->cur_pts >= LIVE_PHOTO_DURATION_MS / 2)) {
-        memcpy(stage_src->best_frame, frame->data, frame->size);
-        stage_src->best_frame_size = frame->size;
-        stage_src->best_frame_pts = stage_src->cur_pts;
-        stage_src->best_frame_score = score;
+    // Copy only a frame that becomes the cover. A larger frame that loses this check is ignored.
+    // Store half duration if every score is the same.
+    if (score <= stage_src->best_frame_score &&
+        (stage_src->best_frame_pts != 0 || stage_src->cur_pts < LIVE_PHOTO_DURATION_MS / 2)) {
+        return ESP_CAPTURE_ERR_OK;
     }
+    // Release the previous buffer before allocating so the peak is one frame, not two
+    if (stage_src->best_frame == NULL || frame->size > stage_src->best_frame_cap) {
+        if (stage_src->best_frame) {
+            free(stage_src->best_frame);
+            stage_src->best_frame = NULL;
+            stage_src->best_frame_cap = 0;
+            stage_src->best_frame_size = 0;
+            stage_src->best_frame_pts = 0;
+            stage_src->best_frame_score = 0;
+        }
+        uint8_t *new_buf = heap_caps_aligned_alloc(64, frame->size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (new_buf == NULL) {
+            return ESP_CAPTURE_ERR_NO_MEM;
+        }
+        stage_src->best_frame = new_buf;
+        stage_src->best_frame_cap = frame->size;
+    }
+    memcpy(stage_src->best_frame, frame->data, frame->size);
+    stage_src->best_frame_size = frame->size;
+    stage_src->best_frame_pts = stage_src->cur_pts;
+    stage_src->best_frame_score = score;
     return ESP_CAPTURE_ERR_OK;
 }
 
@@ -391,7 +400,7 @@ int live_photo_capture_sys_create(void)
     esp_codec_dev_handle_t record_handle = NULL;
     dev_audio_codec_handles_t *codec_handle = NULL;
     esp_err_t ret = esp_board_device_get_handle(ESP_BOARD_DEVICE_NAME_AUDIO_ADC, (void **)&codec_handle);
-    if (ret == ESP_OK) {
+    if (ret == ESP_OK && codec_handle) {
         record_handle = codec_handle->codec_dev;
     }
     if (record_handle) {
@@ -577,36 +586,50 @@ int live_photo_capture_start(void)
                 .jpeg_len = frame.size,
                 .jpeg_pts = frame.pts,
             };
-            (void)esp_live_photo_muxer_set_cover_jpeg(live_capture.muxer, &cover_info);
+            esp_muxer_err_t cover_ret = esp_live_photo_muxer_set_cover_jpeg(live_capture.muxer, &cover_info);
             (void)esp_capture_sink_release_frame(sink_cover, &frame);
-            cover_size = frame.size;
+            if (cover_ret != ESP_MUXER_ERR_OK) {
+                ESP_LOGE(TAG, "Failed to set cover JPEG ret:%d", (int)cover_ret);
+            } else {
+                cover_size = frame.size;
+            }
             break;
         }
         vTaskDelay(pdMS_TO_TICKS(50));
         cur_time = (uint32_t)(esp_timer_get_time() / 1000);
     }
     (void)esp_capture_stop(live_capture.capture);
+    if (cover_size == 0) {
+        ESP_LOGE(TAG, "No cover JPEG captured");
+        return -1;
+    }
     ESP_LOGI(TAG, "Cover size: %d", cover_size);
     return 0;
 }
 
 int live_photo_capture_stop(void)
 {
+    int ret = 0;
     if (live_capture.capture) {
         (void)esp_capture_stop(live_capture.capture);
     }
     if (live_capture.muxer) {
-        (void)esp_muxer_close(live_capture.muxer);
+        esp_muxer_err_t close_ret = esp_muxer_close(live_capture.muxer);
         live_capture.muxer = NULL;
+        if (close_ret != ESP_MUXER_ERR_OK) {
+            ESP_LOGE(TAG, "Failed to finalize live photo ret:%d", (int)close_ret);
+            ret = -1;
+        }
     }
     if (live_capture.stage_src.best_frame) {
         free(live_capture.stage_src.best_frame);
         live_capture.stage_src.best_frame = NULL;
         live_capture.stage_src.best_frame_size = 0;
+        live_capture.stage_src.best_frame_cap = 0;
         live_capture.stage_src.best_frame_pts = 0;
         live_capture.stage_src.best_frame_score = 0;
     }
-    return 0;
+    return ret;
 }
 
 int live_photo_capture(char *file_path)
@@ -625,7 +648,10 @@ int live_photo_capture(char *file_path)
         if (ret != 0) {
             ESP_LOGE(TAG, "Failed to run live photo capture");
         }
-        (void)live_photo_capture_stop();
+        int stop_ret = live_photo_capture_stop();
+        if (ret == 0) {
+            ret = stop_ret;
+        }
     }
 
     (void)live_photo_capture_sys_destroy();
