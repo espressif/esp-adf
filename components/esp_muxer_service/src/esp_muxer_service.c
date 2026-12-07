@@ -6,6 +6,7 @@
  */
 
 #include <errno.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
@@ -24,6 +25,8 @@ static const char *TAG = "MUXER_SVC";
 #define FAKE_STORAGE_DIR_PREFIX  "/fake"
 #define STORAGE_DIR_MAX_DEPTH    2
 #define MUXER_EXIT_TIMEOUT_MS    3000
+#define MUXER_STREAM_WRITE_POLL_MS  20
+#define MUXER_ACQUIRE_RETRY_MS      10
 
 typedef union {
     ts_muxer_config_t   ts_cfg;
@@ -171,9 +174,21 @@ static const char *muxer_extension(esp_muxer_type_t type)
     }
 }
 
+/* Extension dot inside the last path component, NULL if none; a leading dot (hidden file) is not an extension */
+static const char *path_extension(const char *path)
+{
+    if (path == NULL) {
+        return NULL;
+    }
+    const char *name = strrchr(path, '/');
+    name = name != NULL ? name + 1 : path;
+    const char *dot = strrchr(name, '.');
+    return (dot != NULL && dot > name) ? dot : NULL;
+}
+
 static esp_muxer_type_t muxer_type_from_extension(const char *url, bool *recognized)
 {
-    const char *dot = url == NULL ? NULL : strrchr(url, '.');
+    const char *dot = path_extension(url);
     if (recognized != NULL) {
         *recognized = true;
     }
@@ -208,6 +223,18 @@ static esp_muxer_type_t muxer_type_from_extension(const char *url, bool *recogni
         *recognized = false;
     }
     return ESP_MUXER_TYPE_TS;
+}
+
+/* With storage enabled, a recognized storage URL extension decides the container type, whatever the call order */
+static esp_muxer_type_t muxer_resolve_type(const char *storage_url, esp_muxer_service_mode_t mode,
+                                           esp_muxer_type_t fallback)
+{
+    if (storage_url == NULL || mode == ESP_MUXER_SERVICE_MODE_STREAMING_ONLY) {
+        return fallback;
+    }
+    bool recognized = false;
+    esp_muxer_type_t url_type = muxer_type_from_extension(storage_url, &recognized);
+    return recognized ? url_type : fallback;
 }
 
 static void muxer_get_media_thread_cfg(const esp_muxer_service_t *service, media_lib_thread_cfg_t *out_cfg)
@@ -278,10 +305,25 @@ static int streaming_data_cb(esp_muxer_data_info_t *data, void *ctx)
         return -1;
     }
     void *buffer = NULL;
-    int ret = esp_gmf_data_queue_acquire_write(service->stream_queue, &buffer, (int)data->size,
-                                               ESP_GMF_DATA_QUEUE_WAIT_FOREVER);
-    if (ret != 0 || buffer == NULL) {
-        return -1;
+    /* While the worker runs, stop / upstream abort must unblock a full queue.
+     * After it has exited, esp_muxer_close() still flushes the container tail.
+     * A full queue then drops that tail instead of failing the file close. */
+    while (true) {
+        if (service->task_running && (service->task_stop || service->src_aborted)) {
+            return -1;
+        }
+        int ret = esp_gmf_data_queue_acquire_write(service->stream_queue, &buffer, (int)data->size,
+                                                   MUXER_STREAM_WRITE_POLL_MS);
+        if (ret == 0 && buffer != NULL) {
+            break;
+        }
+        if (ret != ESP_GMF_IO_TIMEOUT) {
+            return service->task_running ? -1 : 0;
+        }
+        if (!service->task_running) {
+            ESP_LOGW(TAG, "Drop streaming tail; queue full during close");
+            return 0;
+        }
     }
     memcpy(buffer, data->data, data->size);
     return esp_gmf_data_queue_release_write(service->stream_queue, (int)data->size) == 0 ? 0 : -1;
@@ -301,8 +343,9 @@ static int storage_url_pattern(esp_muxer_slice_info_t *info, void *ctx)
         if (info->slice_index == 0) {
             return snprintf(info->file_path, info->len, "%s", base) < info->len ? 0 : -1;
         }
-        const char *dot = strrchr(base, '.');
-        if (dot != NULL && dot > base) {
+        /* Only a dot in the file name is an extension: "/sdcard/v1.0/clip" must not become "/sdcard/v1_1.0/clip" */
+        const char *dot = path_extension(base);
+        if (dot != NULL) {
             int prefix_len = dot - base;
             return snprintf(info->file_path, info->len, "%.*s_%d%s", prefix_len, base,
                             info->slice_index, dot)
@@ -340,6 +383,52 @@ static bool streaming_enabled(const esp_muxer_service_t *service)
            service->mode == ESP_MUXER_SERVICE_MODE_BOTH;
 }
 
+/* Only TS and FLV deliver a live byte stream. MP4 rewrites its header, and the other types do not stream */
+static bool muxer_type_supports_streaming(esp_muxer_type_t muxer_type)
+{
+    return muxer_type == ESP_MUXER_TYPE_TS || muxer_type == ESP_MUXER_TYPE_FLV;
+}
+
+/* Unpublish the stream queue, wake its reader and wait until no reader still uses it, then free it */
+static void destroy_stream_queue(esp_muxer_service_t *service)
+{
+    taskENTER_CRITICAL(&service->stream_mux);
+    esp_gmf_data_queue_t *stream_q = service->stream_queue;
+    service->stream_queue = NULL;
+    taskEXIT_CRITICAL(&service->stream_mux);
+    if (stream_q == NULL) {
+        return;
+    }
+    /* Makes a blocked acquire return and waits until a held block is released */
+    esp_gmf_data_queue_wakeup(stream_q);
+    int waited_ms = 0;
+    bool logged = false;
+    while (true) {
+        taskENTER_CRITICAL(&service->stream_mux);
+        bool busy = service->stream_busy;
+        taskEXIT_CRITICAL(&service->stream_mux);
+        if (!busy) {
+            break;
+        }
+        media_lib_thread_sleep(MUXER_ACQUIRE_RETRY_MS);
+        waited_ms += MUXER_ACQUIRE_RETRY_MS;
+        if (!logged && waited_ms >= MUXER_EXIT_TIMEOUT_MS) {
+            ESP_LOGW(TAG, "Streaming reader still busy after %d ms", MUXER_EXIT_TIMEOUT_MS);
+            logged = true;
+        }
+    }
+    esp_gmf_data_queue_destroy(stream_q);
+}
+
+static esp_err_t reject_muxer_track(muxer_service_track_state_t *state, const char *reason)
+{
+    if (!state->rejected) {
+        ESP_LOGW(TAG, "Skip track: %s", reason);
+        state->rejected = true;
+    }
+    return ESP_ERR_NOT_SUPPORTED;
+}
+
 static esp_err_t add_muxer_track(esp_muxer_service_t *service, const esp_media_track_info_t *info)
 {
     if (service->muxer == NULL || info == NULL) {
@@ -349,14 +438,20 @@ static esp_err_t add_muxer_track(esp_muxer_service_t *service, const esp_media_t
     if (state == NULL || state->active) {
         return ESP_OK;
     }
+    if (state->rejected) {
+        return ESP_ERR_NOT_SUPPORTED;
+    }
     if (info->type == ESP_MEDIA_TRACK_TYPE_AUDIO) {
+        /* No codec specific info in esp_media_track_info_t: the muxer relies on in-band headers */
         esp_muxer_audio_stream_info_t audio = {
             .codec = to_muxer_audio_codec(info->info.audio.codec),
             .channel = info->info.audio.channel,
             .bits_per_sample = info->info.audio.bits_per_sample,
             .sample_rate = info->info.audio.sample_rate,
         };
-        ESP_RETURN_ON_FALSE(audio.codec != ESP_MUXER_ADEC_NONE, ESP_ERR_NOT_SUPPORTED, TAG, "audio codec");
+        if (audio.codec == ESP_MUXER_ADEC_NONE) {
+            return reject_muxer_track(state, "audio codec");
+        }
         ESP_RETURN_ON_ERROR(muxer_err_to_esp(esp_muxer_add_audio_stream(service->muxer, &audio,
                                                                         &state->stream_index)),
                             TAG, "add audio stream");
@@ -367,52 +462,62 @@ static esp_err_t add_muxer_track(esp_muxer_service_t *service, const esp_media_t
             .height = info->info.video.height,
             .fps = (uint8_t)info->info.video.fps,
         };
-        ESP_RETURN_ON_FALSE(video.codec != ESP_MUXER_VDEC_NONE, ESP_ERR_NOT_SUPPORTED, TAG, "video codec");
+        if (video.codec == ESP_MUXER_VDEC_NONE) {
+            return reject_muxer_track(state, "video codec");
+        }
+        if (video.fps != info->info.video.fps) {
+            return reject_muxer_track(state, "fps does not fit uint8_t");
+        }
         ESP_RETURN_ON_ERROR(muxer_err_to_esp(esp_muxer_add_video_stream(service->muxer, &video,
                                                                         &state->stream_index)),
                             TAG, "add video stream");
     }
-    state->track_id = info->id;
     state->active = true;
     return ESP_OK;
 }
 
-static void clear_muxer_track(esp_muxer_service_t *service, const esp_media_track_info_t *info)
-{
-    muxer_service_track_state_t *state = info ? track_state(service, info->type) : NULL;
-    if (state != NULL && (!state->active || state->track_id == info->id)) {
-        memset(state, 0, sizeof(*state));
-    }
-}
-
 static void provider_event_handler(esp_media_provider_event_t event, const esp_media_track_info_t *info, void *ctx)
 {
+    (void)info;
     esp_muxer_service_t *service = (esp_muxer_service_t *)ctx;
     if (service == NULL) {
         return;
     }
     if (event == ESP_MEDIA_PROVIDER_EVENT_TRACKS_ABORT) {
-        service->task_stop = true;
-        return;
+        /* Source waits for our held frame. The worker leaves once it sees this flag. */
+        service->src_aborted = true;
     }
-    if (event == ESP_MEDIA_PROVIDER_EVENT_TRACK_REMOVED) {
-        clear_muxer_track(service, info);
-        return;
-    }
-    if ((event == ESP_MEDIA_PROVIDER_EVENT_TRACK_ADDED || event == ESP_MEDIA_PROVIDER_EVENT_TRACK_UPDATED) &&
-        service->muxer != NULL && info != NULL) {
-        (void)add_muxer_track(service, info);
-    }
+    /* TRACK_ADDED is applied by the worker before the first packet. Update and remove are not applied. */
 }
 
 static esp_err_t configure_muxer_tracks(esp_muxer_service_t *service)
 {
     uint16_t track_num = 0;
     ESP_RETURN_ON_ERROR(esp_media_provider_get_track_num(&service->provider, &track_num), TAG, "track num");
+    bool any_active = false;
+    bool any_rejected = false;
     for (uint16_t i = 0; i < track_num; i++) {
         esp_media_track_info_t info = {0};
-        ESP_RETURN_ON_ERROR(esp_media_provider_get_track_info(&service->provider, i, &info), TAG, "track info");
-        ESP_RETURN_ON_ERROR(add_muxer_track(service, &info), TAG, "add track");
+        esp_err_t ret = esp_media_provider_get_track_info(&service->provider, i, &info);
+        if (ret != ESP_OK) {
+            ESP_LOGW(TAG, "Skip track %u: %s", (unsigned)i, esp_err_to_name(ret));
+            any_rejected = true;
+            continue;
+        }
+        ret = add_muxer_track(service, &info);
+        if (ret != ESP_OK) {
+            any_rejected = true;
+            continue;
+        }
+        muxer_service_track_state_t *state = track_state(service, info.type);
+        if (state != NULL && state->active) {
+            any_active = true;
+        }
+    }
+    /* No tracks yet is fine: a source may publish them before the first packet.
+     * Every published track was rejected, so there is nothing to mux. */
+    if (!any_active && any_rejected) {
+        return ESP_ERR_NOT_SUPPORTED;
     }
     return ESP_OK;
 }
@@ -422,12 +527,18 @@ static esp_err_t open_muxer(esp_muxer_service_t *service)
     if (storage_enabled(service) && !storage_configured(service)) {
         return ESP_ERR_INVALID_STATE;
     }
+    /* set_storage_url() may switch the type after setup, so check again here */
+    ESP_RETURN_ON_FALSE(!streaming_enabled(service) || muxer_type_supports_streaming(service->muxer_type),
+                        ESP_ERR_NOT_SUPPORTED, TAG, "muxer type %d cannot stream", (int)service->muxer_type);
     bool queue_created = false;
     if (streaming_enabled(service) && service->stream_queue == NULL) {
         uint32_t cache_size = service->streaming_cache_size > 0 ? service->streaming_cache_size :
                                                                 ESP_MUXER_SERVICE_DEFAULT_QUEUE_SIZE;
-        service->stream_queue = esp_gmf_data_queue_create(cache_size);
-        ESP_RETURN_ON_FALSE(service->stream_queue != NULL, ESP_ERR_NO_MEM, TAG, "stream queue");
+        esp_gmf_data_queue_t *stream_q = esp_gmf_data_queue_create(cache_size);
+        ESP_RETURN_ON_FALSE(stream_q != NULL, ESP_ERR_NO_MEM, TAG, "stream queue");
+        taskENTER_CRITICAL(&service->stream_mux);
+        service->stream_queue = stream_q;
+        taskEXIT_CRITICAL(&service->stream_mux);
         queue_created = true;
     }
 
@@ -466,20 +577,50 @@ static esp_err_t open_muxer(esp_muxer_service_t *service)
     return ESP_OK;
 
 cleanup_queue:
-    if (queue_created && service->stream_queue != NULL) {
-        esp_gmf_data_queue_destroy(service->stream_queue);
-        service->stream_queue = NULL;
+    if (queue_created) {
+        destroy_stream_queue(service);
     }
     return ret;
 }
 
+/* Map a 64-bit source timestamp to the muxer's 32-bit ms timeline, relative to the run's first frame */
+static uint32_t muxer_rebase_ts(const esp_muxer_service_t *service, int64_t ts)
+{
+    int64_t rel = ts - service->pts_base;
+    if (rel <= 0) {
+        return 0;
+    }
+    return rel > (int64_t)UINT32_MAX ? UINT32_MAX : (uint32_t)rel;
+}
+
 static esp_err_t add_frame_packet(esp_muxer_service_t *service, const esp_media_frame_t *frame)
 {
-    muxer_service_track_state_t *state = track_state(service, frame->type);
-    if (state == NULL || !state->active || service->muxer == NULL) {
-        return ESP_ERR_NOT_SUPPORTED;
+    /* add_*_stream must finish before the first add_*_packet. Query tracks published since open. */
+    if (!service->pts_base_set) {
+        esp_err_t added = configure_muxer_tracks(service);
+        if (added != ESP_OK) {
+            return added;
+        }
     }
-    uint32_t pts = frame->pts < 0 ? 0 : (uint32_t)frame->pts;
+    muxer_service_track_state_t *state = track_state(service, frame->type);
+    /* No stream for this type, or it arrived after the first packet. Leave opened streams unchanged. */
+    if (state == NULL || !state->active) {
+        if (state != NULL && service->pts_base_set && !state->drop_logged) {
+            ESP_LOGW(TAG, "Drop %s frames; the stream was not added before the first packet",
+                     frame->type == ESP_MEDIA_TRACK_TYPE_AUDIO ? "audio" : "video");
+            state->drop_logged = true;
+        }
+        return ESP_OK;
+    }
+    if (service->muxer == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    /* Absolute source time bases would wrap or slice early on the 32-bit muxer pts, so rebase per run */
+    if (!service->pts_base_set) {
+        service->pts_base = frame->pts < 0 ? 0 : frame->pts;
+        service->pts_base_set = true;
+    }
+    uint32_t pts = muxer_rebase_ts(service, frame->pts);
     if (frame->type == ESP_MEDIA_TRACK_TYPE_AUDIO) {
         esp_muxer_audio_packet_t packet = {
             .data = frame->data,
@@ -492,7 +633,7 @@ static esp_err_t add_frame_packet(esp_muxer_service_t *service, const esp_media_
         .data = frame->data,
         .len = (int)frame->size,
         .pts = pts,
-        .dts = frame->dts < 0 ? pts : (uint32_t)frame->dts,
+        .dts = frame->dts < 0 ? pts : muxer_rebase_ts(service, frame->dts),
         .key_frame = (frame->flags & ESP_MEDIA_FRAME_FLAG_KEY) != 0,
     };
     return muxer_err_to_esp(esp_muxer_add_video_packet(service->muxer, state->stream_index, &packet));
@@ -501,10 +642,17 @@ static esp_err_t add_frame_packet(esp_muxer_service_t *service, const esp_media_
 static void muxer_task(void *arg)
 {
     esp_muxer_service_t *service = (esp_muxer_service_t *)arg;
-    while (!service->task_stop) {
+    /* task_running was set by muxer_on_start before the thread was created */
+    /* src_aborted stays set until the next start. Clearing it here would hide the abort. */
+    while (!service->task_stop && !service->src_aborted) {
         esp_media_frame_t frame = {0};
         esp_err_t ret = esp_media_provider_acquire_frame(&service->provider, &frame, 20);
         if (ret != ESP_OK) {
+            if (service->src_aborted || service->task_stop) {
+                break;
+            }
+            /* No frame yet: back off so a low-priority task can run */
+            media_lib_thread_sleep(MUXER_ACQUIRE_RETRY_MS);
             continue;
         }
         if (!service->task_stop && frame.size > 0 && frame.data != NULL &&
@@ -552,25 +700,27 @@ static esp_err_t muxer_set_provider_impl(esp_muxer_service_t *service, esp_media
 static esp_err_t muxer_on_start(esp_service_t *base)
 {
     esp_muxer_service_t *service = (esp_muxer_service_t *)base;
-    if (service->provider.ops == NULL) {
-        return ESP_OK;
-    }
+    /* A sink without a linked source can never produce output; report it instead of a silent RUNNING */
+    ESP_RETURN_ON_FALSE(service->provider.ops != NULL, ESP_ERR_INVALID_STATE, TAG, "no source linked");
+    /* Streams already published are added here. Later ones are added until the first packet. */
     memset(service->tracks, 0, sizeof(service->tracks));
     ESP_RETURN_ON_ERROR(open_muxer(service), TAG, "open");
 
     media_lib_thread_cfg_t task_cfg = {0};
     muxer_get_media_thread_cfg(service, &task_cfg);
     service->task_stop = false;
+    service->src_aborted = false;
+    service->pts_base_set = false;
+    service->pts_base = 0;
+    /* Mark running before the worker is scheduled so a stop that wins the race still waits for its exit */
     service->task_running = true;
     if (media_lib_thread_create(&service->task, ESP_MUXER_SCHED_TASK, muxer_task, service,
                                 task_cfg.stack_size, task_cfg.priority, task_cfg.core_id) != ESP_OK) {
         service->task_running = false;
+        service->task = NULL;
         esp_muxer_close(service->muxer);
         service->muxer = NULL;
-        if (service->stream_queue != NULL) {
-            esp_gmf_data_queue_destroy(service->stream_queue);
-            service->stream_queue = NULL;
-        }
+        destroy_stream_queue(service);
         return ESP_FAIL;
     }
     return ESP_OK;
@@ -580,11 +730,12 @@ static esp_err_t muxer_on_stop(esp_service_t *base)
 {
     esp_muxer_service_t *service = (esp_muxer_service_t *)base;
     service->task_stop = true;
-    if (service->provider.ops != NULL) {
-        esp_media_provider_abort(&service->provider);
-    }
+    /* Wake a streaming write first: provider abort waits until the worker releases its held frame */
     if (service->stream_queue != NULL) {
         esp_gmf_data_queue_wakeup(service->stream_queue);
+    }
+    if (service->provider.ops != NULL) {
+        esp_media_provider_abort(&service->provider);
     }
     if (service->task != NULL) {
         for (int remaining = MUXER_EXIT_TIMEOUT_MS; service->task_running; remaining -= 10) {
@@ -600,11 +751,7 @@ static esp_err_t muxer_on_stop(esp_service_t *base)
         esp_muxer_close(service->muxer);
         service->muxer = NULL;
     }
-    if (service->stream_queue != NULL) {
-        esp_gmf_data_queue_t *stream_q = service->stream_queue;
-        service->stream_queue = NULL;
-        esp_gmf_data_queue_destroy(stream_q);
-    }
+    destroy_stream_queue(service);
     return ESP_OK;
 }
 
@@ -614,10 +761,7 @@ static esp_err_t muxer_on_deinit(esp_service_t *base)
     if (service->provider.ops != NULL) {
         esp_media_provider_set_event_cb(&service->provider, NULL, NULL);
     }
-    if (service->stream_queue != NULL) {
-        esp_gmf_data_queue_destroy(service->stream_queue);
-        service->stream_queue = NULL;
-    }
+    destroy_stream_queue(service);
     if (service->storage_dir != NULL) {
         free(service->storage_dir);
         service->storage_dir = NULL;
@@ -674,6 +818,8 @@ esp_err_t esp_muxer_service_create(const esp_muxer_service_cfg_t *cfg,
 
     service->muxer_type = ESP_MUXER_TYPE_TS;
     service->mode = ESP_MUXER_SERVICE_MODE_STORAGE_ONLY;
+    portMUX_TYPE unlocked_mux = portMUX_INITIALIZER_UNLOCKED;
+    service->stream_mux = unlocked_mux;
 
     esp_media_service_config_t media_cfg = ESP_MEDIA_SERVICE_CONFIG_DEFAULT();
     media_cfg.name = cfg->name ? cfg->name : ESP_MUXER_SERVICE_NAME;
@@ -695,7 +841,15 @@ esp_err_t esp_muxer_service_setup(esp_muxer_service_t *service, const esp_muxer_
     ESP_RETURN_ON_FALSE(muxer_is_stopped(service), ESP_ERR_INVALID_STATE, TAG, "bad state");
     ESP_RETURN_ON_FALSE(muxer_config_size(setup->muxer_type) > 0, ESP_ERR_NOT_SUPPORTED, TAG, "muxer type");
     ESP_RETURN_ON_FALSE(setup->mode <= ESP_MUXER_SERVICE_MODE_BOTH, ESP_ERR_INVALID_ARG, TAG, "mode");
-    ESP_RETURN_ON_ERROR(ensure_storage_dir(setup->storage_dir), TAG, "storage dir");
+    /* A storage URL set earlier keeps deciding the type, so a later setup cannot put TS data in a ".mp4" file */
+    esp_muxer_type_t muxer_type = muxer_resolve_type(service->storage_url, setup->mode, setup->muxer_type);
+    ESP_RETURN_ON_FALSE(setup->mode == ESP_MUXER_SERVICE_MODE_STORAGE_ONLY ||
+                        muxer_type_supports_streaming(muxer_type),
+                        ESP_ERR_NOT_SUPPORTED, TAG, "muxer type cannot stream");
+    if (setup->mode != ESP_MUXER_SERVICE_MODE_STREAMING_ONLY) {
+        /* Streaming only never writes files, so do not create directories for it */
+        ESP_RETURN_ON_ERROR(ensure_storage_dir(setup->storage_dir), TAG, "storage dir");
+    }
 
     char *storage_dir = muxer_strdup_or_null(setup->storage_dir);
     if (setup->storage_dir != NULL && storage_dir == NULL) {
@@ -704,32 +858,50 @@ esp_err_t esp_muxer_service_setup(esp_muxer_service_t *service, const esp_muxer_
 
     free(service->storage_dir);
     service->storage_dir = storage_dir;
-    service->muxer_type = setup->muxer_type;
+    service->muxer_type = muxer_type;
     service->slice_duration = setup->slice_duration;
     service->ram_cache_size = setup->ram_cache_size;
     service->streaming_cache_size = setup->streaming_cache_size;
     service->mode = setup->mode;
-    if (!streaming_enabled(service) && service->stream_queue != NULL) {
-        esp_gmf_data_queue_destroy(service->stream_queue);
-        service->stream_queue = NULL;
+    if (!streaming_enabled(service)) {
+        destroy_stream_queue(service);
     }
     return ESP_OK;
 }
 
 esp_err_t esp_muxer_service_set_storage_url(esp_muxer_service_t *service, const char *url)
 {
-    ESP_RETURN_ON_FALSE(service != NULL && url != NULL, ESP_ERR_INVALID_ARG, TAG, "invalid arg");
+    ESP_RETURN_ON_FALSE(service != NULL, ESP_ERR_INVALID_ARG, TAG, "invalid arg");
     ESP_RETURN_ON_FALSE(muxer_is_stopped(service), ESP_ERR_INVALID_STATE, TAG, "bad state");
+    if (url == NULL) {
+        /* Clear the URL so storage_dir is used again; the current muxer_type is kept */
+        free(service->storage_url);
+        service->storage_url = NULL;
+        return ESP_OK;
+    }
     char *copy = strdup(url);
     ESP_RETURN_ON_FALSE(copy != NULL, ESP_ERR_NO_MEM, TAG, "no mem");
-    bool recognized = false;
-    esp_muxer_type_t muxer_type = muxer_type_from_extension(url, &recognized);
     free(service->storage_url);
     service->storage_url = copy;
-    if (recognized) {
-        service->muxer_type = muxer_type;
-    }
+    service->muxer_type = muxer_resolve_type(copy, service->mode, service->muxer_type);
     return ESP_OK;
+}
+
+/* Leave the reader section; consume drops the block, otherwise it stays in the queue for the next acquire */
+static esp_err_t stream_reader_finish(esp_muxer_service_t *service, bool consume)
+{
+    /* Use the queue the block came from: stop may already have unpublished stream_queue and waits for this release */
+    taskENTER_CRITICAL(&service->stream_mux);
+    esp_gmf_data_queue_t *stream_q = service->stream_held_q;
+    taskEXIT_CRITICAL(&service->stream_mux);
+    ESP_RETURN_ON_FALSE(stream_q != NULL, ESP_ERR_INVALID_STATE, TAG, "no acquired data");
+    /* stream_busy is still set, so stop keeps the queue alive until the flags are cleared below */
+    int ret = consume ? esp_gmf_data_queue_release_read(stream_q) : esp_gmf_data_queue_peek_release(stream_q);
+    taskENTER_CRITICAL(&service->stream_mux);
+    service->stream_held_q = NULL;
+    service->stream_busy = false;
+    taskEXIT_CRITICAL(&service->stream_mux);
+    return ret == 0 ? ESP_OK : ESP_FAIL;
 }
 
 esp_err_t esp_muxer_service_acquire_streaming_data(esp_muxer_service_t *service, const uint8_t **out_data,
@@ -737,12 +909,23 @@ esp_err_t esp_muxer_service_acquire_streaming_data(esp_muxer_service_t *service,
 {
     ESP_RETURN_ON_FALSE(service != NULL && out_data != NULL && out_size != NULL, ESP_ERR_INVALID_ARG,
                         TAG, "invalid arg");
-    ESP_RETURN_ON_FALSE(streaming_enabled(service) && service->stream_queue != NULL, ESP_ERR_INVALID_STATE,
-                        TAG, "no stream queue");
+    /* Mark the reader busy so stop cannot free the queue while it is used here */
+    taskENTER_CRITICAL(&service->stream_mux);
+    esp_gmf_data_queue_t *stream_q = streaming_enabled(service) ? service->stream_queue : NULL;
+    bool busy = service->stream_busy;
+    if (stream_q != NULL && !busy) {
+        service->stream_busy = true;
+    }
+    taskEXIT_CRITICAL(&service->stream_mux);
+    ESP_RETURN_ON_FALSE(stream_q != NULL, ESP_ERR_INVALID_STATE, TAG, "no stream queue");
+    ESP_RETURN_ON_FALSE(!busy, ESP_ERR_INVALID_STATE, TAG, "previous data not released");
     void *buffer = NULL;
     int size = 0;
-    int ret = esp_gmf_data_queue_acquire_read(service->stream_queue, &buffer, &size,
-                                              muxer_queue_timeout_ms(timeout_ms));
+    int ret = esp_gmf_data_queue_acquire_read(stream_q, &buffer, &size, muxer_queue_timeout_ms(timeout_ms));
+    taskENTER_CRITICAL(&service->stream_mux);
+    service->stream_held_q = ret == 0 ? stream_q : NULL;
+    service->stream_busy = ret == 0;
+    taskEXIT_CRITICAL(&service->stream_mux);
     if (ret != 0) {
         RET_FOR(ret == ESP_GMF_IO_TIMEOUT ? ESP_ERR_TIMEOUT : ESP_ERR_INVALID_STATE,
                 "acquire streaming data failed");
@@ -763,7 +946,8 @@ esp_err_t esp_muxer_service_read_streaming_data(esp_muxer_service_t *service, ui
         RET_FOR(ret, "acquire streaming data failed ret %d", ret);
     }
     if (*inout_size < size) {
-        esp_muxer_service_release_streaming_data(service);
+        /* Drop the read lock but keep the block so a retry with a larger buffer gets the same data */
+        stream_reader_finish(service, false);
         *inout_size = size;
         RET_FOR(ESP_ERR_INVALID_SIZE, "buffer too small need:%u", (unsigned)size);
     }
@@ -771,12 +955,11 @@ esp_err_t esp_muxer_service_read_streaming_data(esp_muxer_service_t *service, ui
         memcpy(buffer, data, size);
     }
     *inout_size = size;
-    return esp_muxer_service_release_streaming_data(service);
+    return stream_reader_finish(service, true);
 }
 
 esp_err_t esp_muxer_service_release_streaming_data(esp_muxer_service_t *service)
 {
-    ESP_RETURN_ON_FALSE(service != NULL && service->stream_queue != NULL, ESP_ERR_INVALID_ARG,
-                        TAG, "invalid arg");
-    return esp_gmf_data_queue_release_read(service->stream_queue) == 0 ? ESP_OK : ESP_FAIL;
+    ESP_RETURN_ON_FALSE(service != NULL, ESP_ERR_INVALID_ARG, TAG, "invalid arg");
+    return stream_reader_finish(service, true);
 }

@@ -135,7 +135,7 @@ simple av 8000 storage
 
 ## MCP 操作指南
 
-本例程可通过 UART MCP 暴露 muxer 配置/控制、dummy 源 start/stop 以及媒体 link/unlink。封装字节不会经过 MCP，始终在 C 侧通过 `esp_media_service_link()` 传递。
+本例程可通过 UART MCP 暴露 muxer 配置/控制、dummy 源 start/stop 以及媒体 link/unlink。封装字节不会经过 MCP，始终在 C 侧通过 `esp_media_service_link()` 传递。streaming 模式下，`main/muxer_mcp.c` 中的后台任务会读取并丢弃封装字节，避免 streaming 队列被写满；实际产品中请替换为自己的消费者。
 
 ### 1. 启用组件 MCP 选项
 

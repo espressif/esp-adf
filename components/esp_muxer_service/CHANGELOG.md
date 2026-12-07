@@ -1,10 +1,25 @@
 # Changelog
 
-## Unreleased
+## v1.0.0-beta1
+
+### Bugfix
+
+- Rejected non-integer MCP numeric fields
+- Logged a streaming reader that stays busy past 3 seconds and kept waiting for release
+- Close still flushes the streaming tail after the worker exits, and a full queue drops that tail instead of failing the file close
+- One unsupported track is skipped so the other tracks are still added and muxed
 
 ### Changes
 
-- Update manual deinit/free guidance and the example to free only after `ESP_OK`
+- Required `esp_muxer` `>=1.2.2`, where audio `sample_rate` is `uint32_t`
+- Documented `set_storage_url()`, the 5-minute slice default, and that streams are added only before the first packet
+- Free the service only after `esp_media_service_deinit()` returns `ESP_OK`
+- Added storage and streaming unit tests
+
+### Breaking changes
+
+- `STREAMING_ONLY` and `BOTH` accept only TS and FLV
+- A stream can be added after start only before the first packet. Later tracks are not added, and their frames are not written. Stream update and remove are not applied
 
 ## v0.5.0~1
 

@@ -14,7 +14,7 @@
 - **用服务拼应用，而不是写 muxer 内部逻辑。** 创建 muxer、`setup()` 容器与模式、`esp_media_service_link()` 源、先启动 muxer 再启动源。录制、直播封装或两者兼有，都是同一套短调用。
 - **任意源即插即用。** 可链接 [`esp_audio_capture_service`](../esp_audio_capture_service/README.md)、[`esp_video_capture_service`](../esp_video_capture_service/README.md)、[`esp_extractor_service`](../esp_extractor_service/README.md)、dummy 源或其他 `esp_media_service` SRC。帧在进程内传递，应用无需拷贝或重新打时间戳。
 - **落盘只需路径，不必自己写文件。** 设置 `storage_dir` 或 `set_storage_url()`。服务可从已知扩展名推断容器、自动创建目录（最大深度 2），并可按时长切片。
-- **直播封装不必再搭一条管线。** `STREAMING_ONLY` 或 `BOTH` 通过 `acquire` / `read` / `release` 给出封装后的容器字节（不是 `esp_media_frame_t`），适用于 TS / FLV 等支持流式的类型。
+- **直播封装不必再搭一条管线。** `STREAMING_ONLY` 或 `BOTH` 通过 `acquire` / `read` / `release` 给出封装后的容器字节（不是 `esp_media_frame_t`）。只有 TS 和 FLV 支持流式。
 - **一种模式切换覆盖产品形态。** `STORAGE_ONLY` / `STREAMING_ONLY` / `BOTH` 共用同一 setup 结构，不必为“录像”和“推流”写两套代码。
 - **固件可以很小。** `esp_muxer_register_default()` 只会拉入 menuconfig **ESP_Muxer Configuration** 中仍启用的容器。关掉不用的类型即可减小 Flash（见 [优化体积](#优化体积)）。
 
@@ -40,8 +40,8 @@ flowchart LR
 简要规则：
 
 - muxer 不会作为媒体源。输出的是容器包，不是 `esp_media_frame_t`
-- start 前链接已能产出基本 AAC / H264（或其他已映射编解码）的源
-- **先启动 muxer 再启动源**，避免丢掉开头若干帧
+- 链接产出基本 AAC / H264（或其他已映射编解码）的源。它可以在 muxer 启动后再发布轨道，但每一路流都必须在第一帧之前发布
+- **先启动 muxer 再启动源**。流尚未加入时到达的帧不会写入
 - 流式 API 仅在 start 之后的 `STREAMING_ONLY` 或 `BOTH` 模式下有效
 
 ## 调用顺序
@@ -116,12 +116,14 @@ if (esp_media_service_deinit(ESP_SERVICE_BASE(muxer)) == ESP_OK) {
 | --- | --- |
 | `muxer_type` | 容器类型（默认 `ESP_MUXER_TYPE_TS`） |
 | `storage_dir` | 切片文件目录；`NULL` 且未设 URL 时关闭存储 |
-| `slice_duration` | 切片时长（ms）；`0` 使用 muxer 默认值 |
+| `slice_duration` | 切片时长（ms）；`0` 表示 5 分钟 |
 | `ram_cache_size` | 文件写 RAM 缓存；`0` 使用默认值 |
 | `streaming_cache_size` | 流式队列缓存；`0` 使用默认值 |
 | `mode` | `STORAGE_ONLY` / `STREAMING_ONLY` / `BOTH` |
 
-`esp_muxer_service_set_storage_url()` 会覆盖下一份文件路径，并在可识别时根据扩展名改写 `muxer_type`（例如 `.mp4`、`.ts`、`.flv`）。
+`esp_muxer_service_set_storage_url()` 优先于 `storage_dir`，并在用 `NULL` 清除之前为每一次会话的每一片命名：第一片直接使用该 URL，第 N 片在文件名扩展名前插入 `_N`。启用存储时，文件名里可识别的扩展名（例如 `.mp4`、`.ts`、`.flv`）决定 `muxer_type`，并且优先于之后的 `esp_muxer_service_setup()`。仅在服务停止时可调用。
+
+未设置 URL 时，文件名为 `muxed_<slice>.<ext>`，每次 start 切片序号都从 0 开始，因此下一次录制会覆盖上一次的文件。若要保留每段录音，先停止服务，再在下次 start 前用新路径调用 `esp_muxer_service_set_storage_url()`（例如 `/sdcard/muxed/clip-2.ts`）。`STREAMING_ONLY` 模式下忽略 URL，也不会创建 `storage_dir`。
 
 ## 运行时操作
 
@@ -140,7 +142,7 @@ esp_muxer_service_read_streaming_data(muxer, buffer, &inout_size, timeout_ms);
 - 服务名：创建时 `name` 的前缀（默认 `esp_muxer_service`；例程 MCP 使用 `esp_muxer_service_mcp`）
 - 线程名：`ESP_MUXER_SCHED_TASK`（`muxer_sink`）
 
-默认工作线程：栈 6144、优先级 10、无核绑定。用 `strncmp(..., ESP_MUXER_SERVICE_NAME, ...)` 匹配 `service_name`，默认实例和带 `_mcp` 后缀的实例共用同一套 `muxer_sink` 配置。
+默认工作线程：栈 6144、优先级 10、固定在核 0。工作线程始终绑核：调度器 `core_id` 小于 0（无亲和性）时映射到核 0。用 `strncmp(..., ESP_MUXER_SERVICE_NAME, ...)` 匹配 `service_name`，默认实例和带 `_mcp` 后缀的实例共用同一套 `muxer_sink` 配置。
 
 ## 优化体积
 
@@ -178,8 +180,11 @@ Component config → ESP_Muxer Configuration
 ## 注意事项
 
 - 运行中调用 setup / `set_storage_url` 会返回 `ESP_ERR_INVALID_STATE`
+- 未链接源时 start 返回 `ESP_ERR_INVALID_STATE`
 - 仅存储模式下，流式读接口会失败
-- 并非所有容器都支持流式；`STREAMING_ONLY` / `BOTH` 请使用 TS / FLV 等支持流式的类型
+- 只有 TS 和 FLV 支持流式。`STREAMING_ONLY` / `BOTH` 使用其他类型（包括 MP4）时，setup 和 start 返回 `ESP_ERR_NOT_SUPPORTED`
+- 所有 `add_*_stream` 必须在第一包 `add_*_packet` 之前完成。start 之后、写入任何包之前发布的轨道仍会加入。第一包之后出现的轨道不会加入，其帧也不写入。不支持修改或删除已加入的流：先停止，改源后再启动。源丢掉的轨道不再写帧
+- 读缓冲区过小返回 `ESP_ERR_INVALID_SIZE` 并保留该块，供下次读取；未 acquire 就 release 返回 `ESP_ERR_INVALID_STATE`
 - 不要把封装后的容器字节喂给 RTMP/RTSP sink，那些服务消费的是基本帧。录制与直播推流应对**同一源**分别链接
 - stop / deinit 前必须释放已获取的流式缓冲区
 - 文件存储需要已挂载的文件系统（通常通过 `esp_board_manager` 挂载 SD）

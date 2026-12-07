@@ -127,10 +127,11 @@ static bool json_get_optional_uint32(const cJSON *root, const char *name, uint32
     if (!cJSON_IsNumber(item) || !out_value) {
         return false;
     }
-    if (item->valuedouble < 0 || item->valuedouble > UINT32_MAX) {
+    double value = item->valuedouble;
+    if (value < 0 || value > (double)UINT32_MAX || value != (double)(uint32_t)value) {
         return false;
     }
-    *out_value = (uint32_t)item->valuedouble;
+    *out_value = (uint32_t)value;
     return true;
 }
 

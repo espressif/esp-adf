@@ -15,5 +15,3 @@ idf_component_register(
     PRIV_INCLUDE_DIRS "private_inc"
     EMBED_FILES ${embed_files}
 )
-
-idf_component_optional_requires(PRIVATE json)
