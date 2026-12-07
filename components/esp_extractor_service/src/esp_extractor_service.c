@@ -1281,17 +1281,27 @@ esp_err_t esp_extractor_service_seek(esp_extractor_service_t *service, uint32_t 
         atomic_fetch_sub(&service->seek_claims, 1);
         return ESP_ERR_INVALID_STATE;
     }
-    esp_err_t ret = extractor_cmd_send(service, EXTRACTOR_CMD_SEEK, position_ms, false);
-    if (ret != ESP_OK) {
-        atomic_fetch_sub(&service->seek_claims, 1);
-        return ret;
-    }
-    /* Drop data already extracted. Waits until a held frame is released, so a consumer
-     * blocked on the output buffer sees the abort. The task clears it after the seek. */
+    /* Abort before the command is queued. The worker runs a queued seek immediately, and
+     * clear_abort is a no-op until write_abort has finished. Aborting afterwards would
+     * leave the new position aborted with no further seek to clear it. */
     if (service->mngr != NULL) {
         (void)esp_media_track_write_abort(service->mngr);
     }
     extractor_abort_read(service);
+    esp_err_t ret = extractor_cmd_send(service, EXTRACTOR_CMD_SEEK, position_ms, false);
+    if (ret != ESP_OK) {
+        /* Nothing queued will clear this abort. Stop may already own it. */
+        if (!extractor_cmd_pending(service) && !atomic_load(&service->task_stop) &&
+            service->mngr != NULL && service->abort_lock != NULL) {
+            xSemaphoreTake(service->abort_lock, portMAX_DELAY);
+            if (!service->task_stop) {
+                (void)esp_media_track_clear_abort(service->mngr);
+            }
+            xSemaphoreGive(service->abort_lock);
+        }
+        atomic_fetch_sub(&service->seek_claims, 1);
+        return ret;
+    }
     bool open = atomic_load(&service->seek_open);
     bool stopping = atomic_load(&service->task_stop);
     /* Drop the claim only after the queue is drained. Exit waits on seek_claims before it

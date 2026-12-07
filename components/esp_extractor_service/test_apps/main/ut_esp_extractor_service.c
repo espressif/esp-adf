@@ -704,3 +704,53 @@ TEST_CASE("extractor service auto loop seeks without a track eos", "[esp_extract
     ut_destroy_src(svc, true);
     free(wav);
 }
+
+typedef struct {
+    esp_extractor_service_t *svc;
+    volatile esp_err_t       seek_ret;
+    volatile uint32_t        done;
+} ut_low_seek_arg_t;
+
+static void ut_low_seek_task(void *arg)
+{
+    ut_low_seek_arg_t *ctx = (ut_low_seek_arg_t *)arg;
+    ctx->seek_ret = esp_extractor_service_seek(ctx->svc, 0);
+    ctx->done = 1;
+    vTaskDelete(NULL);
+}
+
+TEST_CASE("extractor service seek from a lower priority task still yields frames", "[esp_extractor_service]")
+{
+    uint8_t *wav = calloc(1, LONG_WAV_SIZE);
+    TEST_ASSERT_NOT_NULL(wav);
+    make_wav(wav, LONG_WAV_SIZE, LONG_WAV_DATA_BYTES);
+    esp_extractor_service_t *svc = ut_create_memory_src(wav, LONG_WAV_SIZE, true);
+    TEST_ESP_OK(esp_extractor_service_set_auto_loop(svc, false));
+    TEST_ESP_OK(esp_service_start(ESP_SERVICE_BASE(svc)));
+
+    esp_media_provider_t provider = {0};
+    TEST_ESP_OK(esp_media_service_get_provider(ESP_SERVICE_BASE(svc), ESP_MEDIA_DEFAULT_STREAM, &provider));
+    esp_media_frame_t frame = {0};
+    TEST_ESP_OK(esp_media_provider_acquire_frame(&provider, &frame, 2000));
+    TEST_ESP_OK(esp_media_provider_release_frame(&provider, &frame));
+
+    uint32_t base_done = s_ut_events.seek_done;
+    ut_low_seek_arg_t seek_arg = {
+        .svc = svc,
+        .seek_ret = ESP_FAIL,
+        .done = 0,
+    };
+    /* Below extractor_src so the worker can run between abort and the queued seek. */
+    TEST_ASSERT_EQUAL(pdPASS, xTaskCreate(ut_low_seek_task, "ut_seek", 4096, &seek_arg, 1, NULL));
+    TEST_ASSERT_TRUE(ut_wait_count(&seek_arg.done, 1, 3000));
+    TEST_ESP_OK(seek_arg.seek_ret);
+    TEST_ASSERT_TRUE(ut_wait_count(&s_ut_events.seek_done, base_done + 1, 2000));
+
+    esp_err_t acq = esp_media_provider_acquire_frame(&provider, &frame, 2000);
+    TEST_ASSERT_EQUAL(ESP_OK, acq);
+    TEST_ESP_OK(esp_media_provider_release_frame(&provider, &frame));
+
+    TEST_ESP_OK(esp_service_stop(ESP_SERVICE_BASE(svc)));
+    ut_destroy_src(svc, true);
+    free(wav);
+}
