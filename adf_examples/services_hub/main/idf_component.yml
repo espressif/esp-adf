@@ -9,8 +9,10 @@ dependencies:
   espressif/adf_event_hub:
     override_path: "../../../components/adf_event_hub"
   espressif/esp_button_service:
+    version: "~1.0.0-beta1"
     override_path: "../../../components/esp_button_service"
   espressif/esp_cli_service:
+    version: "~1.0.0-beta1"
     override_path: "../../../components/esp_cli_service"
   espressif/esp_ota_service:
     override_path: "../../../components/esp_ota_service"

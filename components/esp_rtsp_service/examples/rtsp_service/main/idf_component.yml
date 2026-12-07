@@ -29,4 +29,4 @@ dependencies:
   esp_cli_service:
     require: public
     override_path: "../../../../esp_cli_service"
-    version: "~0.5"
+    version: "~1.0.0-beta1"
