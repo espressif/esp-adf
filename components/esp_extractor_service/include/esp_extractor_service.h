@@ -50,15 +50,17 @@ typedef enum {
     ESP_EXTRACTOR_SERVICE_EVENT_SEEK_DONE  = 101,  /*!< Seek completed successfully */
     ESP_EXTRACTOR_SERVICE_EVENT_SEEK_ERROR = 102,  /*!< Seek failed */
     ESP_EXTRACTOR_SERVICE_EVENT_EOS        = 103,  /*!< End of stream (once per play-through) */
+    ESP_EXTRACTOR_SERVICE_EVENT_ERROR      = 104,  /*!< Extractor task ended on an open / parse / read error;
+                                                        the service stays RUNNING until stopped */
 } esp_extractor_service_event_t;
 
 /**
  * @brief  Payload published with extractor service events
  */
 typedef struct {
-    uint32_t   position_ms;  /*!< Requested seek position in milliseconds; 0 for EOS */
+    uint32_t   position_ms;  /*!< Requested seek position in milliseconds; 0 for EOS / ERROR */
     uint32_t   loop_count;   /*!< Completed play-throughs after this EOS (1-based) */
-    esp_err_t  err;          /*!< ESP_OK on SEEK_DONE / EOS; error code on SEEK_ERROR */
+    esp_err_t  err;          /*!< ESP_OK on SEEK_DONE / EOS; error code on SEEK_ERROR / ERROR */
 } esp_extractor_service_event_payload_t;
 
 /**

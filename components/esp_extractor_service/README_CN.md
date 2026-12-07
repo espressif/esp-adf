@@ -94,12 +94,12 @@ HLS 直播或点播使用同一套 API：在 `esp_hls_extractor_register()` 之�
 
 | 字段 | 说明 |
 | --- | --- |
-| `name` | 服务名；`NULL` 使用 `esp_extractor_service` |
+| `name` | 服务名；`NULL` 使用 `ESP_EXTRACTOR_SERVICE_NAME`（`"extractor_service"`） |
 | `pool` | 可选、已注册 file/http IO 的 GMF pool；`NULL` 且 Kconfig 允许时创建内部 pool |
 
 ## 运行时操作
 
-以下接口均要求处于 INITIALIZED（已 stop）状态：
+以下源与流设置接口要求处于 INITIALIZED（已 stop）状态：
 
 ```c
 esp_extractor_service_set_extract_mask(extractor, ESP_EXTRACT_MASK_AV);
@@ -109,6 +109,15 @@ esp_extractor_service_set_src_data(extractor, buf, size);
 ```
 
 由所有者任务调用 `esp_media_service_deinit()`，仅在返回 `ESP_OK` 后 free。失败保留句柄供重试。销毁前停止外部调用和 MCP 分发，并断开媒体连接；不要在回调内调用。
+
+## Seek、自动循环、暂停与事件
+
+- `esp_extractor_service_seek(extractor, position_ms)` 要求 RUNNING 且 extractor 任务仍在运行。它先中止已经取出的数据（会等到持有的帧被释放），然后由任务执行 seek、清除 abort，并发布 `ESP_EXTRACTOR_SERVICE_EVENT_SEEK_DONE` 或 `ESP_EXTRACTOR_SERVICE_EVENT_SEEK_ERROR`。不要在仍持有帧的线程上调用。未开启自动循环而到达 EOS 或出错后，seek 返回 `ESP_ERR_INVALID_STATE`，需 stop 后重新 start。
+- 本服务在 seek 和 stop 时都不调用 `esp_gmf_io_abort`。`esp_extractor_seek` 会自行中止正在进行的读，并复用 extractor 的输入缓存；服务层再 abort 一次会丢掉这块缓存。HLS 只发送 `ESP_EXTRACTOR_CTRL_TYPE_SET_HLS_READ_ABORT`，让工作线程离开读循环后执行这次 seek。
+- `esp_extractor_service_set_auto_loop(extractor, true)` 可在 INITIALIZED 或 RUNNING 状态调用。到达 EOS 时任务发布 `ESP_EXTRACTOR_SERVICE_EVENT_EOS`，在给帧打上 EOS 之前 seek 到 0 并继续。未开启时向所有 track 写入 EOS，任务结束。若此时已有 seek 在队列中，先执行 seek，再写 track EOS。
+- `esp_service_pause()` / `esp_service_resume()` 停止 / 恢复读取输入；已排队的帧仍可获取。
+- 任务因打开、解析或读取失败而结束时发布 `ESP_EXTRACTOR_SERVICE_EVENT_ERROR`（错误码见 `esp_extractor_service_event_payload_t` 的 `err`），服务保持 RUNNING，直到应用 stop。
+- `read_frame` 每次返回一帧。extractor 上报的每一路音频和视频都会发布，包括首次解析之后才出现的流。
 
 ## 调度
 
@@ -127,6 +136,7 @@ esp_extractor_service_set_src_data(extractor, buf, size);
 - `set_src_data` 不拷贝缓冲区，stop 前须保持有效。
 - 开启 HLS Kconfig 时需调用 `esp_hls_extractor_register()`。
 - 文件用例需要已挂载的文件系统（通常通过 `esp_board_manager` 挂载 SD）；HTTP / HLS 用例需要网络。
+- stop 和 seek 都会等待所有从 provider 获取的帧被释放。在持有帧的线程上调用前必须先释放。阻塞在输出缓冲上的消费者会看到这次 abort。
 - stop / destroy 前必须释放所有已获取帧。
 - 由所有者任务调用 `esp_media_service_deinit()`，仅在返回 `ESP_OK` 后 free。失败保留句柄供重试。销毁前停止外部调用和 MCP 分发，并断开媒体连接；不要在回调内调用。
 
@@ -138,7 +148,10 @@ esp_extractor_service_set_src_data(extractor, buf, size);
 
 当 `CONFIG_ESP_EXTRACTOR_SERVICE_MCP_ENABLE=y` 时：
 
-- 工具：`set_extract_mask`、`set_out_pool_size`、`set_url`、`start`、`stop`
+- 工具：`esp_extractor_service_set_extract_mask`、`esp_extractor_service_set_out_pool_size`、`esp_extractor_service_set_url`、`esp_extractor_service_start`、`esp_extractor_service_stop`（seek 与 auto loop 仅提供 C API）
+- `esp_extractor_service_tool_invoke()` 对非 `esp_extractor_service_create()` 创建的服务返回 `ESP_ERR_INVALID_ARG`
+- `out_pool_size` 必须是 0 .. `ESP_EXTRACTOR_SERVICE_MAX_POOL_SIZE`（8 MiB）范围内的整数
+- 信任边界：`set_url` 允许 MCP 客户端打开设备可访问的任意文件路径或 URL，仅向可信客户端开放这些工具
 - link / dummy-sink 统计仍属于 `esp_media_service` MCP；媒体帧不会经过 MCP
 
 ## 技术支持
