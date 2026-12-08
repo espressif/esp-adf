@@ -166,7 +166,8 @@ static void simple_task(void *arg)
     esp_err_t ret = ESP_ERR_INVALID_ARG;
 
     ESP_LOGI(TAG, "async simple %s start duration_ms=%" PRIu32 " url=%s mask=0x%x",
-             job->case_name, job->duration_ms, url ? url : "(default)", job->stream_mask);
+             job->case_name, job->duration_ms,
+             url ? "(set)" : "(default)", job->stream_mask);
 
     if (strcmp(job->case_name, "pusher") == 0) {
         ret = simple_rtsp_pusher(job->duration_ms, url, job->stream_mask);

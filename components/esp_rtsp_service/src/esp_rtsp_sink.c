@@ -28,9 +28,17 @@ static void set_track_info(rtsp_send_state_t *state, const esp_media_track_info_
     }
     if (info->type == ESP_MEDIA_TRACK_TYPE_AUDIO) {
         state->audio_info = *info;
-        if (rtsp_to_audio_codec(info->info.audio.codec) == RTSP_INVALID_CODEC) {
+        rtsp_payload_codec_t codec = rtsp_to_audio_codec(info->info.audio.codec);
+        if (codec == RTSP_INVALID_CODEC) {
             ESP_LOGW(TAG, "Unsupported audio codec: %x", info->info.audio.codec);
             return;
+        }
+        if ((codec == RTSP_ACODEC_G711A || codec == RTSP_ACODEC_G711U) &&
+            ((info->info.audio.sample_rate != 0 && info->info.audio.sample_rate != 8000) ||
+             info->info.audio.channel > 1)) {
+            /* RTP static payload types 0/8 are defined as 8 kHz mono */
+            ESP_LOGW(TAG, "G711 track is %u Hz/%u ch; RTSP peers expect 8000 Hz mono",
+                     (unsigned)info->info.audio.sample_rate, (unsigned)info->info.audio.channel);
         }
         state->audio_info_set = true;
     } else if (info->type == ESP_MEDIA_TRACK_TYPE_VIDEO) {
@@ -48,9 +56,12 @@ esp_err_t rtsp_sender_apply_tracks(esp_rtsp_service_t *service)
     rtsp_send_state_t *state = rtsp_send_state(service);
     state->audio_info_set = false;
     state->video_info_set = false;
+    /* Tracks are sampled once here: the session SDP is fixed for its lifetime and
+     * the provider cannot be relinked while running, so a session without media
+     * would never stream. Fail the start instead of running empty. */
     if (state->provider.ops == NULL) {
-        ESP_LOGW(TAG, "No provider linked; audio/video pending until tracks exist");
-        return ESP_OK;
+        ESP_LOGE(TAG, "No provider linked; link a source with tracks before start");
+        return ESP_ERR_INVALID_STATE;
     }
 
     uint16_t track_num = 0;
@@ -59,9 +70,8 @@ esp_err_t rtsp_sender_apply_tracks(esp_rtsp_service_t *service)
         return ret;
     }
     if (track_num == 0) {
-        /* Dynamic track support is not implemented yet. */
-        ESP_LOGW(TAG, "No tracks in provider at start; A/V enable pending");
-        return ESP_OK;
+        ESP_LOGE(TAG, "No tracks in provider at start; start after the source has added its tracks");
+        return ESP_ERR_INVALID_STATE;
     }
 
     for (uint16_t i = 0; i < track_num; i++) {
@@ -71,7 +81,8 @@ esp_err_t rtsp_sender_apply_tracks(esp_rtsp_service_t *service)
         }
     }
     if (!state->audio_info_set && !state->video_info_set) {
-        ESP_LOGW(TAG, "Provider has tracks but none are audio/video");
+        ESP_LOGE(TAG, "Provider has no supported audio/video track (AAC/G711/H264/MJPEG)");
+        return ESP_ERR_NOT_SUPPORTED;
     }
     return ESP_OK;
 }
@@ -188,7 +199,7 @@ esp_err_t rtsp_sender_fill_config(esp_rtsp_service_t *service, esp_rtsp_mode_t m
     rtsp_get_media_thread_cfg(service, thread_name, &thread_cfg);
 
     memset(video_info, 0, sizeof(*video_info));
-    video_info->vcodec = ESP_MEDIA_CODEC_MJPEG;
+    video_info->vcodec = RTSP_VCODEC_MJPEG;
     if (state->video_info_set) {
         video_info->len = rtsp_setup_vid_frame_size(&service->setup);
         video_info->vcodec = rtsp_to_video_codec(state->video_info.info.video.codec);
@@ -283,13 +294,19 @@ esp_err_t rtsp_sink_on_start(esp_rtsp_service_t *service)
 
 esp_err_t rtsp_sink_on_stop(esp_rtsp_service_t *service)
 {
+    /* Abort only after a session exists. A failed start leaves handle NULL and must
+     * not mark the upstream track manager aborted. */
+    esp_err_t ret = ESP_OK;
     rtsp_send_state_t *state = rtsp_send_state(service);
-    if (state->provider.ops != NULL) {
-        esp_media_provider_abort(&state->provider);
-    }
     if (state->handle != NULL) {
-        esp_rtsp_client_stop(state->handle);
+        if (state->provider.ops != NULL) {
+            (void)esp_media_provider_abort(&state->provider);
+        }
+        int stop_ret = esp_rtsp_client_stop(state->handle);
         state->handle = NULL;
+        if (stop_ret != ESP_OK) {
+            ret = (esp_err_t)stop_ret;
+        }
     }
-    return ESP_OK;
+    return ret;
 }

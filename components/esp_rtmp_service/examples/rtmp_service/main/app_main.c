@@ -37,6 +37,8 @@ static esp_wifi_service_profile_mgr_t s_wifi_profiles;
 static esp_wifi_service_t *s_wifi_service;
 static volatile bool s_simple_busy;
 
+static esp_err_t wifi_connect(const char *ssid, const char *password);
+
 static esp_err_t init_nvs(void)
 {
     esp_err_t ret = nvs_flash_init();
@@ -76,19 +78,33 @@ static esp_err_t init_wifi(void)
     ESP_RETURN_ON_ERROR(esp_wifi_service_create(&wifi_cfg, &s_wifi_service), TAG, "wifi create");
     ESP_RETURN_ON_ERROR(esp_service_start(ESP_SERVICE_BASE(s_wifi_service)), TAG, "wifi start");
 
-    ESP_LOGI(TAG, "Connecting WiFi ssid:%s", RTMP_WIFI_SSID);
-    esp_err_t ret = esp_wifi_service_request_connect(s_wifi_service,
-                                                     (char *)RTMP_WIFI_SSID,
-                                                     (char *)RTMP_WIFI_PASSWORD,
-                                                     10,
-                                                     RTMP_WIFI_WAIT_SEC);
+    (void)wifi_connect(RTMP_WIFI_SSID, RTMP_WIFI_PASSWORD);
+    return ESP_OK;
+}
+
+static esp_err_t wifi_connect(const char *ssid, const char *password)
+{
+    if (s_wifi_service == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    char ssid_buf[33];
+    char pass_buf[65];
+    snprintf(ssid_buf, sizeof(ssid_buf), "%s", ssid ? ssid : "");
+    snprintf(pass_buf, sizeof(pass_buf), "%s", password ? password : "");
+    if (ssid_buf[0] == '\0') {
+        ESP_LOGW(TAG, "WiFi SSID is empty");
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    ESP_LOGI(TAG, "Connecting WiFi ssid:%s", ssid_buf);
+    esp_err_t ret = esp_wifi_service_request_connect(s_wifi_service, ssid_buf, pass_buf, 10, RTMP_WIFI_WAIT_SEC);
     if (ret != ESP_OK) {
         ESP_LOGW(TAG, "WiFi connect failed (%s); remote push/pull/server access may fail",
                  esp_err_to_name(ret));
     } else {
         ESP_LOGI(TAG, "WiFi connected");
     }
-    return ESP_OK;
+    return ret;
 }
 
 static void parse_simple_args(int argc, char **argv, uint32_t default_ms,
@@ -194,6 +210,32 @@ static int simple_command(int argc, char **argv)
     return 0;
 }
 
+static int wifi_command(int argc, char **argv)
+{
+    const char *ssid = RTMP_WIFI_SSID;
+    const char *password = RTMP_WIFI_PASSWORD;
+    if (argc >= 2 && argv[1][0] != '\0') {
+        ssid = argv[1];
+    }
+    if (argc >= 3) {
+        password = argv[2];
+        if (strcmp(password, "-") == 0) {
+            password = "";
+        }
+    }
+    if (argc > 3) {
+        printf("Usage: wifi [ssid] [password]\n");
+        printf("  omit args to use menuconfig defaults; password '-' for open AP\n");
+        return 1;
+    }
+    esp_err_t ret = wifi_connect(ssid, password);
+    if (ret != ESP_OK) {
+        printf("wifi connect failed: %s\n", esp_err_to_name(ret));
+        return 1;
+    }
+    return 0;
+}
+
 static int assert_command(int argc, char **argv)
 {
     (void)argc;
@@ -220,6 +262,11 @@ static esp_err_t start_console(void)
             .func = simple_command,
         },
         {
+            .command = "wifi",
+            .help = "Config and reconnect Wi-Fi: wifi [ssid] [password] (defaults from menuconfig; '-' for open AP)",
+            .func = wifi_command,
+        },
+        {
             .command = "assert",
             .help = "Force LoadProhibited fault (*(int*)0=0) to probe hang / watchdog behavior",
             .func = assert_command,
@@ -244,5 +291,5 @@ void app_main(void)
     ESP_ERROR_CHECK(start_console());
     ESP_LOGI(TAG, "RTMP service example is ready");
     ESP_LOGI(TAG, "RTMP_SERVICE_EXAMPLE_READY");
-    ESP_LOGI(TAG, "Type 'simple ...' or 'assert'");
+    ESP_LOGI(TAG, "Type 'simple ...', 'wifi ...', or 'assert'");
 }

@@ -117,6 +117,9 @@ typedef struct {
     size_t  cache_size;        /*!< Global interleaved cache size, 0 uses default */
     size_t  audio_cache_size;  /*!< Per-audio track cache when global cache off, 0 uses default */
     size_t  video_cache_size;  /*!< Per-video track cache when global cache off, 0 uses default */
+    bool    trust_key_frame;  /*!< Applied on every setup (false is not "leave unchanged").
+                                    false: MJPEG is a key frame and an H.264 IDR NAL is a key frame.
+                                    true: use only the key_frame flag from the source */
 } esp_rtmp_service_src_setup_t;
 
 /**
@@ -132,7 +135,9 @@ typedef struct {
         esp_rtmp_service_src_setup_t     src;     /*!< Source role setup */
     };
     union {
-        media_lib_tls_cfg_t         client;  /*!< SRC/SINK RTMPS client TLS */
+        media_lib_tls_cfg_t         client;  /*!< SRC/SINK RTMPS client TLS. With no CA and no
+                                                  crt_bundle_attach, an rtmps:// URL uses
+                                                  esp_crt_bundle_attach when the bundle is enabled */
         media_lib_tls_server_cfg_t  server;  /*!< SERVER RTMPS TLS */
     } ssl_cfg;                               /*!< RTMPS TLS configuration. Any certificate, key, or password
                                                   pointer is borrowed. If a key is provided, its buffer must
@@ -149,6 +154,10 @@ typedef struct {
  *         Recommended flow:
  *         create -> setup / set_url -> optional link -> start -> stop
  *         -> unlink -> esp_media_service_deinit() -> free() only after ESP_OK.
+ *         A SINK must be linked to a source before start, otherwise start
+ *         fails with ESP_ERR_INVALID_STATE. Add the upstream tracks before
+ *         starting the sink so connect sees them. Track parameters then stay
+ *         fixed until stop.
  *
  * @param[in]   cfg          Create configuration (name + role)
  * @param[out]  out_service  Receives the created service handle

@@ -5,7 +5,12 @@
  * See LICENSE file for details.
  */
 
+#include <stdbool.h>
+
+#include "esp_log.h"
 #include "esp_rtmp_service_priv.h"
+
+static const char *TAG = "RTMP_SERVER";
 
 static int server_new_connect_cb(void *ctx)
 {
@@ -25,13 +30,16 @@ esp_err_t rtmp_server_on_start(esp_rtmp_service_t *service)
 {
     media_lib_thread_cfg_t thread_cfg = {0};
     rtmp_get_media_thread_cfg(service, ESP_RTMP_SERVICE_SERVER_TASK_NAME, &thread_cfg);
+    /* TLS follows the URL. A certificate without rtmps:// is not used, and that is not logged:
+     * the useful warning is on the client, when no certificate is set and the bundle is used. */
+    bool secure = rtmp_url_is_secure(service->url);
     rtmp_server_cfg_t server_cfg = {
         .chunk_size = service->chunk_size == 0 ? RTMP_DEFAULT_CHUNK_SIZE : service->chunk_size,
         .app_name = service->server.app_name ? service->server.app_name : ESP_RTMP_SERVICE_DEFAULT_APP_NAME,
         .port = service->server.port == 0 ? ESP_RTMP_SERVICE_DEFAULT_PORT : service->server.port,
         .max_clients = service->server.max_clients,
         .thread_cfg = thread_cfg,
-        .ssl_cfg = rtmp_url_is_secure(service->url) ? &service->ssl_cfg.server : NULL,
+        .ssl_cfg = secure ? &service->ssl_cfg.server : NULL,
         .ctx = service,
     };
     service->server.handle = esp_rtmp_server_open(&server_cfg);

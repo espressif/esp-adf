@@ -16,6 +16,7 @@
 #include "esp_rtmp_service_err.h"
 #include "esp_rtmp_service_mcp.h"
 #include "esp_rtmp_service_ops.h"
+#include "esp_rtmp_service_priv.h"
 #include "esp_service.h"
 
 static const char *TAG = "RTMP_MCP";
@@ -113,7 +114,8 @@ static bool json_get_optional_string(const cJSON *root, const char *name, const 
     return true;
 }
 
-static bool json_get_optional_uint32(const cJSON *root, const char *name, uint32_t default_value, uint32_t *out_value)
+static bool json_get_optional_uint32(const cJSON *root, const char *name, uint32_t default_value,
+                                     uint32_t max_value, uint32_t *out_value)
 {
     const cJSON *item = cJSON_GetObjectItemCaseSensitive(root, name);
     if (!item) {
@@ -122,10 +124,15 @@ static bool json_get_optional_uint32(const cJSON *root, const char *name, uint32
         }
         return true;
     }
-    if (!cJSON_IsNumber(item) || !out_value || item->valuedouble < 0 || item->valuedouble > UINT32_MAX) {
+    /* Reject negative, out of range for the target field, and non-integer values */
+    if (!cJSON_IsNumber(item) || !out_value || !(item->valuedouble >= 0) || item->valuedouble > max_value) {
         return false;
     }
-    *out_value = (uint32_t)item->valuedouble;
+    uint32_t value = (uint32_t)item->valuedouble;
+    if ((double)value != item->valuedouble) {
+        return false;
+    }
+    *out_value = value;
     return true;
 }
 
@@ -145,23 +152,28 @@ static esp_err_t tool_setup(esp_rtmp_service_t *rtmp, const char *args, char *re
     uint32_t audio_cache = 0;
     uint32_t video_cache = 0;
     const char *app_name = NULL;
-    if (!json_get_optional_uint32(root, "chunk_size", 0, &chunk_size) ||
-        !json_get_optional_uint32(root, "port", 0, &port) ||
-        !json_get_optional_uint32(root, "max_clients", 0, &max_clients) ||
-        !json_get_optional_uint32(root, "cache_size", 0, &cache_size) ||
-        !json_get_optional_uint32(root, "audio_cache_size", 0, &audio_cache) ||
-        !json_get_optional_uint32(root, "video_cache_size", 0, &video_cache) ||
+    if (!json_get_optional_uint32(root, "chunk_size", 0, UINT32_MAX, &chunk_size) ||
+        !json_get_optional_uint32(root, "port", 0, UINT16_MAX, &port) ||
+        !json_get_optional_uint32(root, "max_clients", 0, UINT8_MAX, &max_clients) ||
+        !json_get_optional_uint32(root, "cache_size", 0, UINT32_MAX, &cache_size) ||
+        !json_get_optional_uint32(root, "audio_cache_size", 0, UINT32_MAX, &audio_cache) ||
+        !json_get_optional_uint32(root, "video_cache_size", 0, UINT32_MAX, &video_cache) ||
         !json_get_optional_string(root, "app_name", &app_name)) {
         cJSON_Delete(root);
         return ESP_ERR_INVALID_ARG;
     }
     setup.chunk_size = chunk_size;
-    setup.server.port = (uint16_t)port;
-    setup.server.app_name = (app_name && app_name[0] != '\0') ? app_name : NULL;
-    setup.server.max_clients = (uint8_t)max_clients;
-    setup.src.cache_size = cache_size;
-    setup.src.audio_cache_size = audio_cache;
-    setup.src.video_cache_size = video_cache;
+    /* server and src share a union: fill only the member of the current role,
+     * fields of other roles are ignored as documented in the schema */
+    if (rtmp->role == ESP_RTMP_SERVICE_ROLE_SERVER) {
+        setup.server.port = (uint16_t)port;
+        setup.server.app_name = (app_name && app_name[0] != '\0') ? app_name : NULL;
+        setup.server.max_clients = (uint8_t)max_clients;
+    } else if (rtmp->role == ESP_RTMP_SERVICE_ROLE_SRC) {
+        setup.src.cache_size = cache_size;
+        setup.src.audio_cache_size = audio_cache;
+        setup.src.video_cache_size = video_cache;
+    }
 
     esp_err_t op_ret = esp_rtmp_service_setup(rtmp, &setup);
     ret = finish_op(result, result_size, "esp_rtmp_service_setup", op_ret);

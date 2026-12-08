@@ -36,7 +36,7 @@ flowchart LR
 
 - SINK 与 SERVER 消费基本音视频帧，不接收容器字节流
 - SRC 输出基本帧供链接的 sink 使用
-- 先启动消费端 sink，再启动生产端 source
+- 先启动消费端 sink，再启动生产端 source；例外：若上游 source 在运行中才创建轨道（例如 RTSP SRC 在 DESCRIBE 之后），RTSP SINK 或 SERVER 需在上游轨道就绪后再启动
 - SERVER 当前仅服务一个远端拉流端
 - RTSP 推流目标必须支持 `ANNOUNCE`、`SETUP` 与 `RECORD`
 
@@ -90,7 +90,7 @@ esp_rtsp_service_cfg_t cfg = ESP_RTSP_SERVICE_CFG_DEFAULT(ESP_RTSP_SERVICE_ROLE_
 esp_rtsp_service_t *rtsp = NULL;
 ESP_ERROR_CHECK(esp_rtsp_service_create(&cfg, &rtsp));
 ESP_ERROR_CHECK(esp_rtsp_service_set_url(rtsp, "rtsp://0.0.0.0:554/live"));
-ESP_ERROR_CHECK(esp_rtsp_service_set_ip(rtsp, "192.168.1.10"));  /* 可选；未设置则为 0.0.0.0 */
+ESP_ERROR_CHECK(esp_rtsp_service_set_ip(rtsp, "192.168.1.10"));  /* 可选 */
 ESP_ERROR_CHECK(esp_media_service_link(ESP_SERVICE_BASE(src), ESP_MEDIA_DEFAULT_STREAM,
                                        ESP_SERVICE_BASE(rtsp), ESP_MEDIA_DEFAULT_STREAM));
 ESP_ERROR_CHECK(esp_service_start(ESP_SERVICE_BASE(rtsp)));
@@ -103,7 +103,7 @@ ESP_ERROR_CHECK(esp_service_start(ESP_SERVICE_BASE(src)));
 
 `esp_rtsp_service_setup()` 用于配置服务器端口、客户端传输方式、SRC 轨道偏好、接收缓存大小以及 RTP 帧缓冲（`aud_frame_size` / `vid_frame_size`）。这些大小为 0 时使用默认值（音频 4 KB，视频 64 KB）。SINK 与 SERVER 在启动时从链接的 provider 获取启用轨道及编解码信息。
 
-启动前必须调用 `esp_rtsp_service_set_url()`。本地 IP 用 `esp_rtsp_service_set_ip()` 设置，不会从 URL 解析；未设置时协议栈使用 `0.0.0.0`。本地服务器通常使用 `rtsp://0.0.0.0:554/live`；setup 端口为零时使用 554。
+启动前必须调用 `esp_rtsp_service_set_url()`。本地 IP 用 `esp_rtsp_service_set_ip()` 设置，不会从 URL 解析；未设置时 SINK 与 SERVER 传入 `0.0.0.0`，SRC 不传地址，由协议栈使用自己的默认值。本地服务器通常使用 `rtsp://0.0.0.0:554/live`；setup 端口为零时使用 554。SRC 的音频与视频缓存在 0 替换为默认值之后，两者之和不能超过 `INT32_MAX`。
 
 ## 调度器
 
@@ -113,7 +113,7 @@ ESP_ERROR_CHECK(esp_service_start(ESP_SERVICE_BASE(src)));
 | SRC | `ESP_RTSP_SERVICE_SRC_TASK_NAME` | `rtsp_src` |
 | SERVER | `ESP_RTSP_SERVICE_SERVER_TASK_NAME` | `rtsp_server` |
 
-在 `esp_service_scheduler_set_cb()` 中匹配 create 时的 `name` 和工作线程名。
+在 `esp_service_scheduler_set_cb()` 中匹配 create 时的 `name` 和工作线程名。`stack_size` 与 `priority` 会生效；RTSP 协议栈没有核绑定选项，`core_id` 会被忽略。
 
 ## 配置项
 
@@ -127,8 +127,10 @@ ESP_ERROR_CHECK(esp_service_start(ESP_SERVICE_BASE(src)));
 
 ## 注意事项
 
-- `setup`、`set_url` 与 `set_ip` 要求服务处于停止状态
-- 启动 SINK 或 SERVER 前先链接 provider，确保轨道信息可用
+- `setup`、`set_url` 与 `set_ip` 要求服务处于停止状态；启动失败进入 `ERROR` 后也可调用，再次启动前需先调用 `esp_service_stop()` 回到 `INITIALIZED`
+- 未实现暂停/恢复：`esp_service_pause()` 只改变基类状态，RTSP 会话仍在收发，请改用 stop/start
+- RTSP 服务运行期间，对其调用 `esp_media_service_link()` 或 `esp_media_service_unlink()` 会返回 `ESP_ERR_INVALID_STATE`，请先停止该服务
+- SINK 与 SERVER 仅在启动时读取一次已链接 provider 的轨道：未链接 provider 或尚无轨道时，`esp_service_start()` 返回 `ESP_ERR_INVALID_STATE`；没有 AAC、G.711、H.264 或 MJPEG 轨道时返回 `ESP_ERR_NOT_SUPPORTED`
 - 销毁时先停止生产端，再停止对应的消费服务
 - 由所有者任务调用 `esp_media_service_deinit()`，仅在返回 `ESP_OK` 后 free。失败保留句柄供重试。销毁前停止外部调用和 MCP 分发，并断开媒体连接；不要在回调内调用。
 

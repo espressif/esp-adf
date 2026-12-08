@@ -7,10 +7,14 @@
       "properties": {
         "chunk_size": {
           "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295,
           "description": "RTMP chunk size; 0 keeps previous/default"
         },
         "port": {
           "type": "integer",
+          "minimum": 0,
+          "maximum": 65535,
           "description": "SERVER listen port; 0 keeps previous/default"
         },
         "app_name": {
@@ -19,18 +23,26 @@
         },
         "max_clients": {
           "type": "integer",
+          "minimum": 0,
+          "maximum": 255,
           "description": "SERVER max clients; 0 keeps previous/default"
         },
         "cache_size": {
           "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295,
           "description": "SRC global interleaved cache size"
         },
         "audio_cache_size": {
           "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295,
           "description": "SRC per-audio cache size"
         },
         "video_cache_size": {
           "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295,
           "description": "SRC per-video cache size"
         }
       }

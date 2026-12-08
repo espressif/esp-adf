@@ -96,11 +96,13 @@ typedef struct {
  * @brief  Optional stream/session setup before start
  *
  *         SINK/SERVER: audio/video enable and codecs come from linked provider
- *         tracks at start (not from this struct). SRC uses audio_enable /
- *         video_enable as client play preferences.
+ *         tracks at start (not from this struct); start fails with
+ *         ESP_ERR_INVALID_STATE if no provider is linked or it has no tracks yet,
+ *         and with ESP_ERR_NOT_SUPPORTED if no track uses a supported codec.
+ *         SRC uses audio_enable / video_enable as client play preferences.
  */
 typedef struct {
-    uint16_t              local_port;        /*!< SERVER local port, 0 uses default */
+    uint16_t              local_port;        /*!< SERVER listen port (the URL port is ignored), 0 uses default */
     esp_rtsp_transport_t  transport;         /*!< Client transport for SRC/SINK (and SERVER default) */
     bool                  audio_enable;      /*!< SRC: request audio */
     bool                  video_enable;      /*!< SRC: request video */
@@ -116,6 +118,8 @@ typedef struct {
  *         Recommended flow:
  *         create -> setup / set_url / set_ip -> optional link -> start -> stop
  *         -> unlink -> esp_media_service_deinit() -> free() only after ESP_OK.
+ *         esp_media_service_link() / esp_media_service_unlink() involving this
+ *         service return ESP_ERR_INVALID_STATE while it is running.
  *
  * @param[in]   cfg          Create configuration (name + role)
  * @param[out]  out_service  Receives the created service handle

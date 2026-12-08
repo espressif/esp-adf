@@ -35,6 +35,7 @@ extern "C" {
 #define RTSP_DEFAULT_ALIGNMENT        (64)
 #define RTSP_DEFAULT_VID_FPS          (15)
 #define RTSP_INVALID_CODEC            ((rtsp_payload_codec_t)-1)
+#define RTSP_UNKNOWN_FOURCC           ((esp_media_codec_fourcc_t)0)  /*!< rtsp_from_codec() result for unknown codecs */
 
 static inline int rtsp_setup_aud_frame_size(const esp_rtsp_service_setup_t *setup)
 {
@@ -69,9 +70,9 @@ typedef struct {
 /**
  * @brief  SRC (client play) receive path
  *
- *         Writes received RTP payloads into a track manager. PTS is estimated
- *         from audio frame duration / video fps when known, otherwise from
- *         elapsed `esp_timer_get_time()` since start.
+ *         Writes received RTP payloads into a track manager. The RTSP client
+ *         does not report PTS yet, so frames use the system clock as a
+ *         temporary PTS. See src_session_ms().
  */
 typedef struct {
     esp_rtsp_handle_t       handle;                   /*!< Active `esp_rtsp` play-client handle, NULL when stopped */
@@ -80,11 +81,7 @@ typedef struct {
     bool                    need_global_cache;        /*!< Interleaved A/V cache requested by the sink */
     uint32_t                audio_cache_size;         /*!< Per-audio-track cache size in bytes */
     uint32_t                video_cache_size;         /*!< Per-video-track / global cache size in bytes */
-    uint32_t                audio_pts;                /*!< Next estimated audio PTS in milliseconds */
-    uint32_t                video_pts;                /*!< Next estimated video PTS in milliseconds */
-    uint32_t                audio_frame_duration_ms;  /*!< Audio frame duration in ms; 0 uses wall clock */
-    uint32_t                video_frame_duration_ms;  /*!< Video frame duration in ms; 0 uses wall clock */
-    int64_t                 start_time_us;            /*!< `esp_timer_get_time()` captured at SRC start */
+    int64_t                 start_time_us;            /*!< Temporary PTS origin: `esp_timer_get_time()` at PLAY */
 } rtsp_src_state_t;
 
 /**
@@ -94,7 +91,7 @@ struct esp_rtsp_service {
     esp_media_service_t      media;       /*!< Embedded media-service base */
     esp_rtsp_service_role_t  role;        /*!< SERVER, SRC (puller), or SINK (pusher) */
     char                    *url;         /*!< Heap-copied RTSP URL, NULL until `set_url` */
-    char                    *local_addr;  /*!< From set_ip; NULL means 0.0.0.0 at start */
+    char                    *local_addr;  /*!< From set_ip; NULL: SINK/SERVER use 0.0.0.0, SRC passes NULL */
     esp_rtsp_service_setup_t setup;       /*!< Port, transport, SRC flags, cache and frame sizes */
     union {
         rtsp_send_state_t sink;  /*!< ROLE_SINK and ROLE_SERVER send state */
@@ -103,6 +100,7 @@ struct esp_rtsp_service {
 };
 
 char *rtsp_strdup_or_null(const char *str);
+bool rtsp_service_is_instance(const esp_service_t *service);
 void rtsp_get_media_thread_cfg(const esp_rtsp_service_t *service, const char *thread_name,
                                media_lib_thread_cfg_t *out_cfg);
 esp_err_t rtsp_service_publish_state(esp_rtsp_service_t *service, esp_rtsp_state_t state);

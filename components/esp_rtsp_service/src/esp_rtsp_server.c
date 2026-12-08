@@ -22,13 +22,19 @@ esp_err_t rtsp_server_on_start(esp_rtsp_service_t *service)
 
 esp_err_t rtsp_server_on_stop(esp_rtsp_service_t *service)
 {
+    /* Abort only after a session exists. A failed start leaves handle NULL and must
+     * not mark the upstream track manager aborted. */
+    esp_err_t ret = ESP_OK;
     rtsp_send_state_t *state = rtsp_send_state(service);
-    if (state->provider.ops != NULL) {
-        esp_media_provider_abort(&state->provider);
-    }
     if (state->handle != NULL) {
-        esp_rtsp_server_stop(state->handle);
+        if (state->provider.ops != NULL) {
+            (void)esp_media_provider_abort(&state->provider);
+        }
+        int stop_ret = esp_rtsp_server_stop(state->handle);
         state->handle = NULL;
+        if (stop_ret != ESP_OK) {
+            ret = (esp_err_t)stop_ret;
+        }
     }
-    return ESP_OK;
+    return ret;
 }

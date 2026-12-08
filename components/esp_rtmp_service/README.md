@@ -40,7 +40,7 @@ Short rules:
 
 - SINK and SRC speak elementary frames, not FLV file bytes
 - SERVER has no `esp_media_service_link` data path
-- Start sinks before sources
+- The SINK connects at start and uses the tracks that already exist. Add those tracks first, then start the SINK, then start the source task. A puller starts the RTMP source first, then the downstream sink, so the track queues exist before the sink reads. Stop in the reverse order
 - Do not pipe `esp_muxer_service` streaming bytes into RTMP; muxer and RTMP should share the same elementary source
 
 ## Call Sequence
@@ -83,6 +83,8 @@ ESP_ERROR_CHECK(esp_rtmp_service_setup(rtmp, &setup));
 ESP_ERROR_CHECK(esp_rtmp_service_set_url(rtmp, "rtmp://192.168.1.10/live/stream0"));
 ESP_ERROR_CHECK(esp_media_service_link(ESP_SERVICE_BASE(rtmp), ESP_MEDIA_DEFAULT_STREAM,
                                        ESP_SERVICE_BASE(sink), ESP_MEDIA_DEFAULT_STREAM));
+ESP_ERROR_CHECK(esp_service_start(ESP_SERVICE_BASE(rtmp)));
+ESP_ERROR_CHECK(esp_service_start(ESP_SERVICE_BASE(sink)));
 ```
 
 ### Server
@@ -132,7 +134,17 @@ The payload is `esp_rtmp_service_event_payload_t`. Base lifecycle transitions co
 ## Points Of Attention
 
 - Setup and `set_url` require the service to be stopped
+- A SINK must be linked to a source before start; starting an unlinked SINK fails with `ESP_ERR_INVALID_STATE`. Add the upstream tracks before starting the SINK. Connect uses those tracks and does not wait for a later one
+- After the sink has sent a frame, an upstream track abort ends the push thread. Call stop before starting it again
+- A push send error other than `ESP_ERR_NO_MEM` or `ESP_ERR_NOT_SUPPORTED` publishes `PEER_CLOSED` once and ends the push thread. A frame for a track that was not configured is skipped. The service does not reconnect
+- An unsupported codec is skipped. Zero rate, channel, width, height, and fps are passed through for a supported encoded codec; the stack reads them from the bitstream. Set the real values when they are known
+- A track update does not change the push session. Stop and start again to apply new parameters
+- An RTMP source track update waits until a control slot is free. `stop` aborts the track manager, and that abort wakes the wait
 - `esp_rtmp_service_query()` is SERVER-only
+- SERVER is an open server: it does not authenticate clients, any client that reaches the port can push or pull
+- SERVER enables TLS only when `set_url` uses `rtmps://`. A server still needs its own certificate
+- SRC and SINK `rtmps://` with no CA and no `crt_bundle_attach` logs a warning and uses `esp_crt_bundle_attach` when `CONFIG_MBEDTLS_CERTIFICATE_BUNDLE` is enabled
+- SRC key-frame recovery is on by default: MJPEG is always a key frame, and H.264 resumes on an IDR NAL. Set `src.trust_key_frame` when the source already marks key frames
 - A sink requests global interleaved cache through link `get_request`
 - Call `esp_media_service_deinit()` from the owner task and free only after `ESP_OK`. On failure retain the handle for cleanup retry. Stop external/MCP callers and unlink media endpoints first. Do not deinitialize from callbacks.
 

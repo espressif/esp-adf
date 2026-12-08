@@ -5,7 +5,6 @@
  * See LICENSE file for details.
  */
 
-#include <stdbool.h>
 #include <string.h>
 
 #include "esp_log.h"
@@ -13,6 +12,8 @@
 #include "esp_rtsp_service_priv.h"
 
 static const char *TAG = "RTSP_SRC";
+
+#define RTSP_SRC_DEFAULT_SAMPLE_RATE  (16000)
 
 static int src_state_handler(esp_rtsp_state_t event, void *ctx)
 {
@@ -24,39 +25,19 @@ static int src_state_handler(esp_rtsp_state_t event, void *ctx)
         if (service->src.mngr != NULL) {
             esp_media_track_write_abort(service->src.mngr);
         }
+    } else if (event == RTSP_STATE_PLAY) {
+        /* Media flows after the PLAY reply. Both tracks share this session clock. */
+        service->src.start_time_us = esp_timer_get_time();
     }
     return rtsp_service_state_handler(event, ctx);
 }
 
-static uint32_t src_audio_frame_duration_ms(const esp_rtsp_aud_info_t *aud_info)
+/* Temporary PTS. esp_rtsp_client receive_audio/receive_video do not report a PTS yet
+ * (no timestamp argument). Until that exists, both tracks use the system clock
+ * (milliseconds since PLAY, or since start). Do not synthesize PTS from sample
+ * counts or frame rate here. */
+static uint32_t src_session_ms(const esp_rtsp_service_t *service)
 {
-    if (aud_info == NULL) {
-        return 0;
-    }
-    if (aud_info->aud_codec == RTSP_ACODEC_AAC) {
-        uint32_t sample_rate = aud_info->sample_rate ? aud_info->sample_rate : 16000;
-        uint32_t duration_ms = (1000U * 1024U) / sample_rate;
-        return duration_ms > 0 ? duration_ms : 64;
-    }
-    /* G.711 is commonly packetized as 20 ms. */
-    return 20;
-}
-
-static uint32_t src_video_frame_duration_ms(const esp_rtsp_video_info_t *vid_info)
-{
-    if (vid_info == NULL || vid_info->fps <= 0) {
-        return 0;
-    }
-    return 1000U / (uint32_t)vid_info->fps;
-}
-
-static uint32_t src_next_pts(esp_rtsp_service_t *service, uint32_t *track_pts, uint32_t frame_duration_ms)
-{
-    if (frame_duration_ms > 0) {
-        uint32_t pts = *track_pts;
-        *track_pts += frame_duration_ms;
-        return pts;
-    }
     int64_t elapsed_us = esp_timer_get_time() - service->src.start_time_us;
     if (elapsed_us < 0) {
         elapsed_us = 0;
@@ -122,6 +103,15 @@ static int src_stream_codec(esp_rtsp_aud_info_t *aud_info, esp_rtsp_video_info_t
     if (service == NULL || service->src.mngr == NULL) {
         return -1;
     }
+    /* Never publish a track whose codec maps to no (or the wrong kind of) media codec */
+    if (aud_info != NULL && rtsp_to_audio_codec(rtsp_from_codec(aud_info->aud_codec)) == RTSP_INVALID_CODEC) {
+        ESP_LOGW(TAG, "Skip audio track: unsupported RTSP codec %d", (int)aud_info->aud_codec);
+        aud_info = NULL;
+    }
+    if (vid_info != NULL && rtsp_to_video_codec(rtsp_from_codec(vid_info->vcodec)) == RTSP_INVALID_CODEC) {
+        ESP_LOGW(TAG, "Skip video track: unsupported RTSP codec %d", (int)vid_info->vcodec);
+        vid_info = NULL;
+    }
     if (aud_info != NULL && service->setup.audio_enable) {
         esp_media_track_info_t info = {
             .id = RTSP_TRACK_AUDIO_ID,
@@ -130,17 +120,22 @@ static int src_stream_codec(esp_rtsp_aud_info_t *aud_info, esp_rtsp_video_info_t
                 .codec = rtsp_from_codec(aud_info->aud_codec),
                 .sample_rate = aud_info->sample_rate,
                 .channel = aud_info->channel,
+                /* Width of the decoded PCM (AAC and G.711 both decode to 16-bit) */
                 .bits_per_sample = 16,
             },
         };
+        /* Generic zero-value defaults first, then codec-mandated values win */
+        if (info.info.audio.sample_rate == 0) {
+            info.info.audio.sample_rate = RTSP_SRC_DEFAULT_SAMPLE_RATE;
+        }
+        if (info.info.audio.channel == 0) {
+            info.info.audio.channel = 1;
+        }
         if (info.info.audio.codec == ESP_MEDIA_CODEC_G711A || info.info.audio.codec == ESP_MEDIA_CODEC_G711U) {
+            /* RTP static payload types 0/8: 8 kHz mono */
             info.info.audio.sample_rate = 8000;
             info.info.audio.channel = 1;
         }
-        if (aud_info->sample_rate == 0) {
-            info.info.audio.sample_rate = 16000;
-        }
-        service->src.audio_frame_duration_ms = src_audio_frame_duration_ms(aud_info);
         if (add_or_update_track(service, &info) != 0) {
             return -1;
         }
@@ -156,10 +151,9 @@ static int src_stream_codec(esp_rtsp_aud_info_t *aud_info, esp_rtsp_video_info_t
                 .fps = vid_info->fps,
             },
         };
-        if (vid_info->fps == 0) {
+        if (vid_info->fps <= 0) {
             info.info.video.fps = RTSP_DEFAULT_VID_FPS;
         }
-        service->src.video_frame_duration_ms = src_video_frame_duration_ms(vid_info);
         if (add_or_update_track(service, &info) != 0) {
             return -1;
         }
@@ -173,7 +167,7 @@ static int src_receive_audio(unsigned char *data, int len, void *ctx)
     if (service == NULL || service->src.mngr == NULL || data == NULL || len <= 0) {
         return -1;
     }
-    uint32_t pts = src_next_pts(service, &service->src.audio_pts, service->src.audio_frame_duration_ms);
+    uint32_t pts = src_session_ms(service);
     esp_media_frame_t frame = {
         .track_id = RTSP_TRACK_AUDIO_ID,
         .type = ESP_MEDIA_TRACK_TYPE_AUDIO,
@@ -195,7 +189,7 @@ static int src_receive_video(unsigned char *data, int len, void *ctx)
     if (service == NULL || service->src.mngr == NULL || data == NULL || len <= 0) {
         return -1;
     }
-    uint32_t pts = src_next_pts(service, &service->src.video_pts, service->src.video_frame_duration_ms);
+    uint32_t pts = src_session_ms(service);
     esp_media_frame_t frame = {
         .track_id = RTSP_TRACK_VIDEO_ID,
         .type = ESP_MEDIA_TRACK_TYPE_VIDEO,
@@ -231,10 +225,6 @@ esp_err_t rtsp_src_on_start(esp_rtsp_service_t *service)
     if (ret != ESP_OK) {
         return ret;
     }
-    service->src.audio_pts = 0;
-    service->src.video_pts = 0;
-    service->src.audio_frame_duration_ms = 0;
-    service->src.video_frame_duration_ms = 0;
     service->src.start_time_us = esp_timer_get_time();
     (void)esp_media_track_clear_abort(service->src.mngr);
 
@@ -265,14 +255,19 @@ esp_err_t rtsp_src_on_start(esp_rtsp_service_t *service)
 
 esp_err_t rtsp_src_on_stop(esp_rtsp_service_t *service)
 {
+    /* Abort is best effort; the stack stop error is reported after the handle is released */
+    esp_err_t ret = ESP_OK;
     if (service->src.mngr != NULL) {
-        esp_media_track_write_abort(service->src.mngr);
+        (void)esp_media_track_write_abort(service->src.mngr);
     }
     if (service->src.handle != NULL) {
-        esp_rtsp_client_stop(service->src.handle);
+        int stop_ret = esp_rtsp_client_stop(service->src.handle);
         service->src.handle = NULL;
+        if (stop_ret != ESP_OK) {
+            ret = (esp_err_t)stop_ret;
+        }
     }
-    return ESP_OK;
+    return ret;
 }
 
 esp_err_t rtsp_src_get_provider(esp_rtsp_service_t *service, esp_media_stream_id_t stream,
