@@ -873,9 +873,16 @@ TEST_CASE("extended advertising APIs - pool full and stale handle: guards are en
 #endif  /* ESP_BT_HUB_LE_PERIODIC_ADV_SUPPORTED */
     uint8_t instance;
 
+#if CONFIG_BT_BLUEDROID_ENABLED
+    const size_t usable = ESP_BT_HUB_MAX_EXT_ADV_INSTANCES - 1;
+#else
+    const size_t usable = ESP_BT_HUB_MAX_EXT_ADV_INSTANCES;
+#endif  /* CONFIG_BT_BLUEDROID_ENABLED */
+
+    TEST_ASSERT_GREATER_THAN(0, usable);
     core_host_init(true);
     TEST_ESP_OK(esp_bt_hub_client_open("extended", &client));
-    for (size_t i = 0; i < ESP_BT_HUB_MAX_EXT_ADV_INSTANCES; i++) {
+    for (size_t i = 0; i < usable; i++) {
         TEST_ESP_OK(esp_bt_hub_le_ext_adv_acquire(client, &leases[i]));
     }
     TEST_ASSERT_EQUAL(ESP_ERR_NOT_FOUND,
@@ -893,7 +900,7 @@ TEST_CASE("extended advertising APIs - pool full and stale handle: guards are en
     TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, esp_bt_hub_le_periodic_adv_start(leases[0]));
     TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, esp_bt_hub_le_periodic_adv_stop(leases[0]));
 #endif  /* ESP_BT_HUB_LE_PERIODIC_ADV_SUPPORTED */
-    for (size_t i = 1; i < ESP_BT_HUB_MAX_EXT_ADV_INSTANCES; i++) {
+    for (size_t i = 1; i < usable; i++) {
         TEST_ESP_OK(esp_bt_hub_le_ext_adv_release(leases[i]));
     }
     TEST_ESP_OK(esp_bt_hub_client_close(client));

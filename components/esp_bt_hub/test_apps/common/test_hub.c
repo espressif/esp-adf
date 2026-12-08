@@ -33,19 +33,30 @@
 #define TASK_CLEANUP_TIMEOUT_MS       (2000)
 #define TASK_CLEANUP_POLL_PERIOD_MS   (10)
 #define GAP_EVENT_TIMEOUT_MS          (1000)
+#define DISCOVERY_NATURAL_TIMEOUT_MS  (30000)
+#define DISCOVERY_STOP_HELD_MS        (200)
+#define DISCOVERY_CALLBACK_HOLD_MS    (3000)
 
 /**
  * Return-code coverage:
  * ESP_OK: discovery, scan-mode, lease, extended-advertising, and periodic-advertising success cases.
  * ESP_ERR_INVALID_ARG: stale client, discovery, lease, and extended-advertising handles.
- * ESP_ERR_INVALID_STATE: exclusive ownership, active release, close, and deinit guards.
+ * ESP_ERR_INVALID_STATE: exclusive ownership, active release, close, deinit guards, and
+ * discovery stop from the GAP dispatch task.
  * ESP_FAIL: scan-mode apply and rollback failures.
  */
 
 #if ESP_BT_HUB_CLASSIC_SUPPORTED
 static int s_hits;
+static int s_stopped_count;
+static int s_blocker_stopped;
+static int s_second_stopped;
+static esp_err_t s_same_task_stop;
+static esp_err_t s_same_task_restart;
 static bool s_inquiry;
 static SemaphoreHandle_t s_disc_sem;
+static SemaphoreHandle_t s_stop_entered;
+static SemaphoreHandle_t s_stop_release;
 static esp_bt_hub_discovery_handle_t s_discovery;
 #endif  /* ESP_BT_HUB_CLASSIC_SUPPORTED */
 #if ESP_BT_HUB_LE_LEGACY_SUPPORTED
@@ -214,6 +225,98 @@ static void gap_cb(uint32_t event, void *param, void *user_ctx)
         }
     }
 }
+
+static void classic_disc_state_cb(uint32_t event, void *param, void *user_ctx)
+{
+    const esp_bt_gap_cb_param_t *gap = param;
+
+    if (event != ESP_BT_GAP_DISC_STATE_CHANGED_EVT || gap == NULL) {
+        return;
+    }
+    if (gap->disc_st_chg.state == ESP_BT_GAP_DISCOVERY_STARTED) {
+        if (s_disc_sem != NULL) {
+            xSemaphoreGive(s_disc_sem);
+        }
+    } else if (gap->disc_st_chg.state == ESP_BT_GAP_DISCOVERY_STOPPED) {
+        s_stopped_count++;
+    }
+}
+
+/**
+ * @brief  Cross-task Classic discovery stop context
+ */
+typedef struct {
+    SemaphoreHandle_t              done;       /*!< Stop task completion semaphore */
+    esp_bt_hub_discovery_handle_t  discovery;  /*!< Lease to stop */
+    esp_err_t                      result;     /*!< Stop result */
+} discovery_stop_task_ctx_t;
+
+static void discovery_hold_cb(uint32_t event, void *param, void *user_ctx)
+{
+    const esp_bt_gap_cb_param_t *gap = param;
+
+    if (event != ESP_BT_GAP_DISC_STATE_CHANGED_EVT || gap == NULL) {
+        return;
+    }
+    if (gap->disc_st_chg.state == ESP_BT_GAP_DISCOVERY_STARTED) {
+        if (s_disc_sem != NULL) {
+            xSemaphoreGive(s_disc_sem);
+        }
+        return;
+    }
+    if (gap->disc_st_chg.state != ESP_BT_GAP_DISCOVERY_STOPPED || s_stop_release == NULL) {
+        return;
+    }
+    s_blocker_stopped++;
+    if (s_stop_entered != NULL) {
+        xSemaphoreGive(s_stop_entered);
+    }
+    xSemaphoreTake(s_stop_release, pdMS_TO_TICKS(DISCOVERY_CALLBACK_HOLD_MS));
+}
+
+static void discovery_count_cb(uint32_t event, void *param, void *user_ctx)
+{
+    const esp_bt_gap_cb_param_t *gap = param;
+
+    if (event != ESP_BT_GAP_DISC_STATE_CHANGED_EVT || gap == NULL) {
+        return;
+    }
+    if (gap->disc_st_chg.state == ESP_BT_GAP_DISCOVERY_STOPPED) {
+        s_second_stopped++;
+    }
+}
+
+static void discovery_same_task_cb(uint32_t event, void *param, void *user_ctx)
+{
+    const esp_bt_gap_cb_param_t *gap = param;
+    esp_bt_hub_discovery_handle_t ignored = NULL;
+
+    if (event != ESP_BT_GAP_DISC_STATE_CHANGED_EVT || gap == NULL) {
+        return;
+    }
+    if (gap->disc_st_chg.state == ESP_BT_GAP_DISCOVERY_STARTED) {
+        if (s_disc_sem != NULL) {
+            xSemaphoreGive(s_disc_sem);
+        }
+        return;
+    }
+    if (gap->disc_st_chg.state != ESP_BT_GAP_DISCOVERY_STOPPED) {
+        return;
+    }
+    s_stopped_count++;
+    s_same_task_stop = esp_bt_hub_classic_discovery_stop(s_discovery);
+    s_same_task_restart = esp_bt_hub_classic_discovery_start(s_app, ESP_BT_INQ_MODE_GENERAL_INQUIRY,
+                                                             ESP_BT_GAP_MIN_INQ_LEN, 0, &ignored);
+}
+
+static void discovery_stop_task(void *arg)
+{
+    discovery_stop_task_ctx_t *ctx = arg;
+
+    ctx->result = esp_bt_hub_classic_discovery_stop(ctx->discovery);
+    xSemaphoreGive(ctx->done);
+    vTaskDelete(NULL);
+}
 #endif  /* ESP_BT_HUB_CLASSIC_SUPPORTED */
 
 static void nvs_prepare(void)
@@ -344,6 +447,139 @@ TEST_CASE("classic discovery - exclusive lease and GAP event: subscribers receiv
     TEST_ASSERT_EQUAL(pdTRUE, xSemaphoreTake(s_disc_sem, pdMS_TO_TICKS(3000)));
     TEST_ASSERT_GREATER_OR_EQUAL(DISCOVERY_SUBSCRIBER_COUNT, s_hits);
     TEST_ESP_OK(esp_bt_hub_classic_discovery_stop(s_discovery));
+    s_discovery = NULL;
+    s_inquiry = false;
+    hub_shutdown();
+}
+
+TEST_CASE("classic discovery - rapid stop and immediate restart: stopped callback completes before stop returns",
+          "[esp_bt_hub]")
+{
+    hub_startup(false);
+    s_stopped_count = 0;
+    s_disc_sem = xSemaphoreCreateBinary();
+    TEST_ASSERT_NOT_NULL(s_disc_sem);
+    TEST_ESP_OK(esp_bt_hub_gap_subscribe(ESP_BT_HUB_GAP_DOMAIN_CLASSIC, classic_disc_state_cb, NULL, &s_sub0));
+
+    TEST_ESP_OK(esp_bt_hub_classic_discovery_start(s_app, ESP_BT_INQ_MODE_GENERAL_INQUIRY, 3, 0,
+                                                   &s_discovery));
+    s_inquiry = true;
+    TEST_ASSERT_EQUAL(pdTRUE, xSemaphoreTake(s_disc_sem, pdMS_TO_TICKS(3000)));
+
+    for (int cycle = 0; cycle < 3; cycle++) {
+        int stopped_before = s_stopped_count;
+
+        TEST_ESP_OK(esp_bt_hub_classic_discovery_stop(s_discovery));
+        TEST_ASSERT_EQUAL_INT(stopped_before + 1, s_stopped_count);
+        s_discovery = NULL;
+        s_inquiry = false;
+
+        stopped_before = s_stopped_count;
+        TEST_ESP_OK(esp_bt_hub_classic_discovery_start(s_app, ESP_BT_INQ_MODE_GENERAL_INQUIRY, 3, 0,
+                                                       &s_discovery));
+        s_inquiry = true;
+        TEST_ASSERT_EQUAL(pdTRUE, xSemaphoreTake(s_disc_sem, pdMS_TO_TICKS(3000)));
+        TEST_ASSERT_EQUAL_INT(stopped_before, s_stopped_count);
+    }
+
+    int stopped_before = s_stopped_count;
+    TEST_ESP_OK(esp_bt_hub_classic_discovery_stop(s_discovery));
+    TEST_ASSERT_EQUAL_INT(stopped_before + 1, s_stopped_count);
+    s_discovery = NULL;
+    s_inquiry = false;
+    hub_shutdown();
+}
+
+TEST_CASE("classic discovery - natural stop with one subscriber blocked: cross-task stop waits for fan-out",
+          "[esp_bt_hub][reentrant]")
+{
+    discovery_stop_task_ctx_t ctx = {0};
+    SemaphoreHandle_t release;
+
+    hub_startup(false);
+    s_blocker_stopped = 0;
+    s_second_stopped = 0;
+    s_disc_sem = xSemaphoreCreateBinary();
+    s_stop_entered = xSemaphoreCreateBinary();
+    s_stop_release = xSemaphoreCreateBinary();
+    ctx.done = xSemaphoreCreateBinary();
+    TEST_ASSERT_NOT_NULL(s_disc_sem);
+    TEST_ASSERT_NOT_NULL(s_stop_entered);
+    TEST_ASSERT_NOT_NULL(s_stop_release);
+    TEST_ASSERT_NOT_NULL(ctx.done);
+    TEST_ESP_OK(esp_bt_hub_gap_subscribe(ESP_BT_HUB_GAP_DOMAIN_CLASSIC, discovery_hold_cb, NULL, &s_sub0));
+    TEST_ESP_OK(esp_bt_hub_gap_subscribe(ESP_BT_HUB_GAP_DOMAIN_CLASSIC, discovery_count_cb, NULL, &s_sub1));
+
+    TEST_ESP_OK(esp_bt_hub_classic_discovery_start(s_app, ESP_BT_INQ_MODE_GENERAL_INQUIRY,
+                                                   ESP_BT_GAP_MIN_INQ_LEN, 0, &s_discovery));
+    s_inquiry = true;
+    TEST_ASSERT_EQUAL(pdTRUE, xSemaphoreTake(s_disc_sem, pdMS_TO_TICKS(3000)));
+    TEST_ASSERT_EQUAL(pdTRUE, xSemaphoreTake(s_stop_entered, pdMS_TO_TICKS(DISCOVERY_NATURAL_TIMEOUT_MS)));
+    TEST_ASSERT_EQUAL_INT(0, s_second_stopped);
+
+    ctx.discovery = s_discovery;
+    TEST_ASSERT_EQUAL(pdPASS, xTaskCreate(discovery_stop_task, "disc_stop", 4096, &ctx,
+                                           uxTaskPriorityGet(NULL) + 1, NULL));
+    TEST_ASSERT_EQUAL(pdFALSE, xSemaphoreTake(ctx.done, pdMS_TO_TICKS(DISCOVERY_STOP_HELD_MS)));
+    TEST_ASSERT_EQUAL_INT(0, s_second_stopped);
+    TEST_ASSERT_EQUAL_INT(1, s_blocker_stopped);
+
+    xSemaphoreGive(s_stop_release);
+    TEST_ASSERT_EQUAL(pdTRUE, xSemaphoreTake(ctx.done, pdMS_TO_TICKS(4000)));
+    TEST_ESP_OK(ctx.result);
+    TEST_ASSERT_EQUAL_INT(1, s_blocker_stopped);
+    TEST_ASSERT_EQUAL_INT(1, s_second_stopped);
+    s_discovery = NULL;
+    s_inquiry = false;
+
+    release = s_stop_release;
+    s_stop_release = NULL;
+    TEST_ESP_OK(esp_bt_hub_classic_discovery_start(s_app, ESP_BT_INQ_MODE_GENERAL_INQUIRY,
+                                                   ESP_BT_GAP_MIN_INQ_LEN, 0, &s_discovery));
+    s_inquiry = true;
+    TEST_ASSERT_EQUAL(pdTRUE, xSemaphoreTake(s_disc_sem, pdMS_TO_TICKS(3000)));
+    TEST_ESP_OK(esp_bt_hub_classic_discovery_stop(s_discovery));
+    s_discovery = NULL;
+    s_inquiry = false;
+
+    vSemaphoreDelete(s_stop_entered);
+    s_stop_entered = NULL;
+    vSemaphoreDelete(release);
+    vSemaphoreDelete(ctx.done);
+    hub_shutdown();
+}
+
+TEST_CASE("classic discovery - stop from the GAP callback: lease stays held", "[esp_bt_hub][reentrant]")
+{
+    hub_startup(false);
+    s_stopped_count = 0;
+    s_same_task_stop = ESP_OK;
+    s_same_task_restart = ESP_OK;
+    s_disc_sem = xSemaphoreCreateBinary();
+    TEST_ASSERT_NOT_NULL(s_disc_sem);
+    TEST_ESP_OK(esp_bt_hub_gap_subscribe(ESP_BT_HUB_GAP_DOMAIN_CLASSIC, discovery_same_task_cb, NULL, &s_sub0));
+
+    TEST_ESP_OK(esp_bt_hub_classic_discovery_start(s_app, ESP_BT_INQ_MODE_GENERAL_INQUIRY, 3, 0,
+                                                   &s_discovery));
+    s_inquiry = true;
+    TEST_ASSERT_EQUAL(pdTRUE, xSemaphoreTake(s_disc_sem, pdMS_TO_TICKS(3000)));
+    /* This stop marks the lease STOPPING before the callback runs. Reentry on
+     * that live lease must still be INVALID_STATE, not INVALID_ARG.
+     */
+    TEST_ESP_OK(esp_bt_hub_classic_discovery_stop(s_discovery));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, s_same_task_stop);
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, s_same_task_restart);
+    TEST_ASSERT_EQUAL_INT(1, s_stopped_count);
+    s_discovery = NULL;
+    s_inquiry = false;
+
+    s_stopped_count = 0;
+    TEST_ESP_OK(esp_bt_hub_classic_discovery_start(s_app, ESP_BT_INQ_MODE_GENERAL_INQUIRY, 3, 0,
+                                                   &s_discovery));
+    s_inquiry = true;
+    TEST_ASSERT_EQUAL(pdTRUE, xSemaphoreTake(s_disc_sem, pdMS_TO_TICKS(3000)));
+    TEST_ESP_OK(esp_bt_hub_classic_discovery_stop(s_discovery));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, s_same_task_stop);
     s_discovery = NULL;
     s_inquiry = false;
     hub_shutdown();
@@ -845,6 +1081,7 @@ void setUp(void)
     test_backend_reset();
 #if ESP_BT_HUB_CLASSIC_SUPPORTED
     s_hits = 0;
+    s_stopped_count = 0;
     s_inquiry = false;
     s_scan_mode_fail_count = 0;
     s_scan_mode_connectable = false;

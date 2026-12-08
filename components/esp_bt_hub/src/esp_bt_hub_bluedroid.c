@@ -10,6 +10,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
+#include "freertos/task.h"
 
 #include "esp_heap_caps.h"
 #include "esp_bt.h"
@@ -55,6 +56,7 @@ typedef enum {
     CLASSIC_DISCOVERY_STARTING,
     CLASSIC_DISCOVERY_ACTIVE,
     CLASSIC_DISCOVERY_STOPPING,
+    CLASSIC_DISCOVERY_COMPLETING,
 } classic_discovery_state_t;
 
 typedef enum {
@@ -71,9 +73,10 @@ typedef struct {
     uint32_t      lifecycle_resources;  /*!< Acquired lifecycle resources */
     portMUX_TYPE  state_lock;           /*!< Protects backend runtime state */
 #if CONFIG_BT_CLASSIC_ENABLED
-    QueueHandle_t              discovery_queue;  /*!< Discovery stop completion queue */
-    SemaphoreHandle_t          discovery_mutex;  /*!< Serializes discovery operations */
-    classic_discovery_state_t  discovery_state;  /*!< Discovery operation state */
+    QueueHandle_t              discovery_queue;        /*!< Discovery stop completion queue */
+    SemaphoreHandle_t          discovery_mutex;        /*!< Serializes discovery operations */
+    classic_discovery_state_t  discovery_state;        /*!< Discovery operation state */
+    uint32_t                   discovery_generation;   /*!< Active discovery generation */
 #endif  /* CONFIG_BT_CLASSIC_ENABLED */
 #if ESP_BT_HUB_LE_LEGACY_SUPPORTED
     legacy_op_state_t     scan_state;          /*!< Legacy scanning operation state */
@@ -101,25 +104,26 @@ typedef struct {
 
 static esp_bt_hub_bluedroid_ctx_t *s_ctx;
 
-#define s_lifecycle_resources  s_ctx->lifecycle_resources
-#define s_discovery_queue      s_ctx->discovery_queue
-#define s_discovery_mutex      s_ctx->discovery_mutex
-#define s_discovery_state      s_ctx->discovery_state
-#define s_state_lock           s_ctx->state_lock
-#define s_scan_state           s_ctx->scan_state
-#define s_scan_duration_s      s_ctx->scan_duration_s
-#define s_adv_state            s_ctx->adv_state
-#define s_adv_params           s_ctx->adv_params
-#define s_le_privacy_enabled   s_ctx->le_privacy_enabled
-#define s_gap_queue            s_ctx->gap_queue
-#define s_gap_mutex            s_ctx->gap_mutex
-#define s_gap_expected_event   s_ctx->gap_expected_event
-#define s_gap_pending          s_ctx->gap_pending
-#define s_connect_gattc_if     s_ctx->connect_gattc_if
-#define s_connect_pending      s_ctx->connect_pending
-#define s_connect_peer         s_ctx->connect_peer
-#define s_ext_adv_generation   s_ctx->ext_adv_generation
-#define s_peers                s_ctx->peers
+#define s_lifecycle_resources   s_ctx->lifecycle_resources
+#define s_discovery_queue       s_ctx->discovery_queue
+#define s_discovery_mutex       s_ctx->discovery_mutex
+#define s_discovery_state       s_ctx->discovery_state
+#define s_discovery_generation  s_ctx->discovery_generation
+#define s_state_lock            s_ctx->state_lock
+#define s_scan_state            s_ctx->scan_state
+#define s_scan_duration_s       s_ctx->scan_duration_s
+#define s_adv_state             s_ctx->adv_state
+#define s_adv_params            s_ctx->adv_params
+#define s_le_privacy_enabled    s_ctx->le_privacy_enabled
+#define s_gap_queue             s_ctx->gap_queue
+#define s_gap_mutex             s_ctx->gap_mutex
+#define s_gap_expected_event    s_ctx->gap_expected_event
+#define s_gap_pending           s_ctx->gap_pending
+#define s_connect_gattc_if      s_ctx->connect_gattc_if
+#define s_connect_pending       s_ctx->connect_pending
+#define s_connect_peer          s_ctx->connect_peer
+#define s_ext_adv_generation    s_ctx->ext_adv_generation
+#define s_peers                 s_ctx->peers
 
 static esp_err_t bdroid_deinit(void);
 
@@ -444,21 +448,15 @@ static inline bool classic_pairing_event(esp_bt_gap_cb_event_t event)
     return event == ESP_BT_GAP_PIN_REQ_EVT || event == ESP_BT_GAP_CFM_REQ_EVT || event == ESP_BT_GAP_KEY_REQ_EVT;
 }
 
-static void classic_discovery_state_set(classic_discovery_state_t state)
+static void classic_discovery_queue_drain(void)
 {
-    taskENTER_CRITICAL(&s_state_lock);
-    s_discovery_state = state;
-    taskEXIT_CRITICAL(&s_state_lock);
-}
+    uint32_t stale;
 
-static classic_discovery_state_t classic_discovery_state_get(void)
-{
-    classic_discovery_state_t state;
-
-    taskENTER_CRITICAL(&s_state_lock);
-    state = s_discovery_state;
-    taskEXIT_CRITICAL(&s_state_lock);
-    return state;
+    if (!s_discovery_queue) {
+        return;
+    }
+    while (xQueueReceive(s_discovery_queue, &stale, 0) == pdTRUE) {
+    }
 }
 
 static void classic_discovery_started(void)
@@ -470,30 +468,46 @@ static void classic_discovery_started(void)
     taskEXIT_CRITICAL(&s_state_lock);
 }
 
-static bool classic_discovery_stop_begin(void)
+static bool classic_discovery_complete_begin(uint32_t *generation)
 {
-    bool active;
+    bool accepted = false;
 
     taskENTER_CRITICAL(&s_state_lock);
-    active = s_discovery_state != CLASSIC_DISCOVERY_IDLE;
-    if (active) {
-        s_discovery_state = CLASSIC_DISCOVERY_STOPPING;
+    if (s_discovery_state == CLASSIC_DISCOVERY_STARTING ||
+        s_discovery_state == CLASSIC_DISCOVERY_ACTIVE ||
+        s_discovery_state == CLASSIC_DISCOVERY_STOPPING) {
+        s_discovery_state = CLASSIC_DISCOVERY_COMPLETING;
+        *generation = s_discovery_generation;
+        accepted = true;
     }
     taskEXIT_CRITICAL(&s_state_lock);
-    return active;
+    return accepted;
 }
 
-static bool classic_discovery_stopped(void)
+static void classic_discovery_completion_publish(uint32_t generation)
 {
-    bool completed;
+    uint32_t token = generation;
+    bool publish = false;
 
+    /* Fan-out has returned. This mutex then covers only the IDLE store and the
+     * queue token. Stop releases it before waiting, and start posts the
+     * controller command without running this callback inline.
+     */
+    xSemaphoreTake(s_discovery_mutex, portMAX_DELAY);
     taskENTER_CRITICAL(&s_state_lock);
-    completed = s_discovery_state == CLASSIC_DISCOVERY_ACTIVE || s_discovery_state == CLASSIC_DISCOVERY_STOPPING;
-    if (completed) {
+    if (s_discovery_state == CLASSIC_DISCOVERY_COMPLETING && s_discovery_generation == generation) {
         s_discovery_state = CLASSIC_DISCOVERY_IDLE;
+        publish = true;
     }
     taskEXIT_CRITICAL(&s_state_lock);
-    return completed;
+    /* IDLE and the queue token are published together. The spinlock is not
+     * held across the queue write: overwrite can wake a task that calls back
+     * into the hub.
+     */
+    if (publish && s_discovery_queue) {
+        xQueueOverwrite(s_discovery_queue, &token);
+    }
+    xSemaphoreGive(s_discovery_mutex);
 }
 
 static void classic_discovery_sync_deinit(void)
@@ -510,22 +524,23 @@ static void classic_discovery_sync_deinit(void)
 
 static void host_classic_gap_cb(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *param)
 {
+    bool completing = false;
+    uint32_t generation = 0;
+
     if (event == ESP_BT_GAP_DISC_STATE_CHANGED_EVT && param) {
         if (param->disc_st_chg.state == ESP_BT_GAP_DISCOVERY_STARTED) {
             classic_discovery_started();
-        } else if (param->disc_st_chg.state == ESP_BT_GAP_DISCOVERY_STOPPED &&
-                   classic_discovery_stopped()) {
-            uint8_t completed = 1;
-
-            if (s_discovery_queue) {
-                xQueueOverwrite(s_discovery_queue, &completed);
-            }
+        } else if (param->disc_st_chg.state == ESP_BT_GAP_DISCOVERY_STOPPED) {
+            completing = classic_discovery_complete_begin(&generation);
         }
     }
     if (classic_pairing_event(event) && esp_bt_hub_pairing_auto_reply_enabled()) {
         classic_auto_reply(event, param);
     }
     esp_bt_hub_gap_dispatch(ESP_BT_HUB_GAP_DOMAIN_CLASSIC, (uint32_t)event, param);
+    if (completing) {
+        classic_discovery_completion_publish(generation);
+    }
 }
 #endif  /* CONFIG_BT_CLASSIC_ENABLED */
 
@@ -919,7 +934,7 @@ static esp_err_t bdroid_init(const esp_bt_hub_config_t *config)
     }
     s_state_lock = (portMUX_TYPE)portMUX_INITIALIZER_UNLOCKED;
 #if CONFIG_BT_CLASSIC_ENABLED
-    s_discovery_queue = xQueueCreate(1, sizeof(uint8_t));
+    s_discovery_queue = xQueueCreate(1, sizeof(uint32_t));
     s_discovery_mutex = xSemaphoreCreateMutex();
     if (!s_discovery_queue || !s_discovery_mutex) {
         ESP_LOGE(TAG, "Init 'bluedroid' failed: no memory for discovery synchronization");
@@ -1166,56 +1181,128 @@ static esp_err_t bdroid_classic_scan_mode(bool connectable, esp_bt_hub_discovera
     return err;
 }
 
+static esp_err_t classic_discovery_consume_idle(uint32_t generation)
+{
+    bool idle;
+
+    if (xSemaphoreTake(s_discovery_mutex, pdMS_TO_TICKS(ESP_BT_HUB_GAP_OP_TIMEOUT_MS)) != pdTRUE) {
+        return ESP_ERR_TIMEOUT;
+    }
+    taskENTER_CRITICAL(&s_state_lock);
+    idle = s_discovery_state == CLASSIC_DISCOVERY_IDLE && s_discovery_generation == generation;
+    taskEXIT_CRITICAL(&s_state_lock);
+    if (idle) {
+        classic_discovery_queue_drain();
+    }
+    xSemaphoreGive(s_discovery_mutex);
+    return idle ? ESP_OK : ESP_ERR_NOT_FINISHED;
+}
+
+static esp_err_t classic_discovery_wait_published(uint32_t generation, esp_err_t cancel_err)
+{
+    TickType_t start = xTaskGetTickCount();
+    const TickType_t budget = pdMS_TO_TICKS(ESP_BT_HUB_GAP_OP_TIMEOUT_MS);
+    esp_err_t observed;
+
+    for (;;) {
+        uint32_t posted = 0;
+        TickType_t elapsed = xTaskGetTickCount() - start;
+        TickType_t remain = elapsed >= budget ? 0 : budget - elapsed;
+        BaseType_t got = xQueueReceive(s_discovery_queue, &posted, remain);
+
+        observed = classic_discovery_consume_idle(generation);
+        if (observed != ESP_ERR_NOT_FINISHED) {
+            return observed;
+        }
+        elapsed = xTaskGetTickCount() - start;
+        if (elapsed >= budget) {
+            break;
+        }
+        if (got == pdTRUE && posted != generation) {
+            continue;
+        }
+        if (got != pdTRUE) {
+            break;
+        }
+    }
+    observed = classic_discovery_consume_idle(generation);
+    if (observed != ESP_ERR_NOT_FINISHED) {
+        return observed;
+    }
+    if (cancel_err != ESP_OK) {
+        return cancel_err;
+    }
+    return ESP_ERR_TIMEOUT;
+}
+
 static esp_err_t bdroid_classic_discovery_start(uint8_t inquiry_mode, uint8_t inquiry_len, uint8_t num_responses)
 {
-    uint8_t stale;
+    uint32_t generation;
     esp_err_t err;
 
     if (xSemaphoreTake(s_discovery_mutex, pdMS_TO_TICKS(ESP_BT_HUB_GAP_OP_TIMEOUT_MS)) != pdTRUE) {
         ESP_LOGE(TAG, "Start discovery failed: acquire operation lock timed out");
         return ESP_ERR_TIMEOUT;
     }
-    while (xQueueReceive(s_discovery_queue, &stale, 0) == pdTRUE) {
+    classic_discovery_queue_drain();
+    taskENTER_CRITICAL(&s_state_lock);
+    if (s_discovery_state != CLASSIC_DISCOVERY_IDLE) {
+        taskEXIT_CRITICAL(&s_state_lock);
+        xSemaphoreGive(s_discovery_mutex);
+        ESP_LOGE(TAG, "Start discovery failed: discovery is not idle");
+        return ESP_ERR_INVALID_STATE;
     }
-    classic_discovery_state_set(CLASSIC_DISCOVERY_STARTING);
+    s_discovery_generation = s_discovery_generation == UINT32_MAX ? 1U : s_discovery_generation + 1U;
+    generation = s_discovery_generation;
+    s_discovery_state = CLASSIC_DISCOVERY_STARTING;
+    taskEXIT_CRITICAL(&s_state_lock);
     err = esp_bt_gap_start_discovery((esp_bt_inq_mode_t)inquiry_mode, inquiry_len, num_responses);
     if (err != ESP_OK) {
-        classic_discovery_state_set(CLASSIC_DISCOVERY_IDLE);
-    }
-    xSemaphoreGive(s_discovery_mutex);
-
-    if (err != ESP_OK) {
+        taskENTER_CRITICAL(&s_state_lock);
+        if (s_discovery_state == CLASSIC_DISCOVERY_STARTING && s_discovery_generation == generation) {
+            s_discovery_state = CLASSIC_DISCOVERY_IDLE;
+        }
+        taskEXIT_CRITICAL(&s_state_lock);
         ESP_LOGE(TAG, "Start discovery failed: %s", esp_err_to_name(err));
     }
+    xSemaphoreGive(s_discovery_mutex);
     return err;
 }
 
 static esp_err_t bdroid_classic_discovery_stop(void)
 {
-    uint8_t completed;
-    esp_err_t err;
+    uint32_t generation = 0;
+    classic_discovery_state_t state;
+    esp_err_t err = ESP_OK;
+    bool cancel = false;
 
     if (xSemaphoreTake(s_discovery_mutex, pdMS_TO_TICKS(ESP_BT_HUB_GAP_OP_TIMEOUT_MS)) != pdTRUE) {
         ESP_LOGE(TAG, "Stop discovery failed: acquire operation lock timed out");
         return ESP_ERR_TIMEOUT;
     }
-    while (xQueueReceive(s_discovery_queue, &completed, 0) == pdTRUE) {
-    }
-    if (!classic_discovery_stop_begin()) {
+    classic_discovery_queue_drain();
+    taskENTER_CRITICAL(&s_state_lock);
+    state = s_discovery_state;
+    generation = s_discovery_generation;
+    if (state == CLASSIC_DISCOVERY_IDLE) {
+        taskEXIT_CRITICAL(&s_state_lock);
         xSemaphoreGive(s_discovery_mutex);
         return ESP_OK;
     }
-    err = esp_bt_gap_cancel_discovery();
-    if (err == ESP_OK) {
-        if (xQueueReceive(s_discovery_queue, &completed,
-                          pdMS_TO_TICKS(ESP_BT_HUB_GAP_OP_TIMEOUT_MS)) != pdTRUE) {
-            err = classic_discovery_state_get() == CLASSIC_DISCOVERY_IDLE ? ESP_OK : ESP_ERR_TIMEOUT;
-        }
-    } else if (classic_discovery_state_get() == CLASSIC_DISCOVERY_IDLE) {
-        err = ESP_OK;
+    if (state != CLASSIC_DISCOVERY_COMPLETING) {
+        s_discovery_state = CLASSIC_DISCOVERY_STOPPING;
+        cancel = true;
     }
+    taskEXIT_CRITICAL(&s_state_lock);
+    /* Drop the mutex before cancel and the wait. Completion runs on the BTC
+     * task and must take this mutex to publish IDLE after subscriber fan-out.
+     */
     xSemaphoreGive(s_discovery_mutex);
 
+    if (cancel) {
+        err = esp_bt_gap_cancel_discovery();
+    }
+    err = classic_discovery_wait_published(generation, err);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "Stop discovery failed: %s", esp_err_to_name(err));
     }
