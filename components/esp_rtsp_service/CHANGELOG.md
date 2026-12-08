@@ -2,10 +2,19 @@
 
 ## v1.0.0-beta1
 
+### Bug Fixes
+
+- Refuse link and unlink while the service is running
+- Fail start with `ESP_ERR_INVALID_STATE` when no provider or no tracks are linked, and with `ESP_ERR_NOT_SUPPORTED` when none of the tracks are AAC, G.711, H.264, or MJPEG
+- Reject `set_url` unless it is `rtsp://` with a non-empty host. Credentials stay in the URL userinfo and are not logged
+- Return the `esp_rtsp_client_stop` or `esp_rtsp_server_stop` error from stop. Provider abort stays best-effort
+
 ### Changes
 
 - Free example service handles only after successful media deinitialization
 - Update example cleanup to retain failed teardown handles for retry
+- MCP `setup` replaces the whole setup. Omitted fields reset to defaults
+- SRC PTS is milliseconds since PLAY from the system clock, because the receive callback has no PTS
 
 ## v0.5.1~1
 

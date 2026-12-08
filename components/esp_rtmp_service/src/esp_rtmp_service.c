@@ -94,9 +94,13 @@ void rtmp_get_media_thread_cfg(const esp_rtmp_service_t *service, const char *th
         .service_name = service->media.base.name ? service->media.base.name : ESP_RTMP_SERVICE_NAME,
         .thread_name = thread_name,
     };
-    if (esp_service_scheduler_get_thread_cfg(&request, &default_cfg, &cfg) != ESP_OK) {
-        /* The scheduler callback may have partially written cfg; do not trust it */
-        ESP_LOGW(TAG, "Scheduler cfg for %s failed, use defaults", thread_name ? thread_name : "?");
+    esp_err_t ret = esp_service_scheduler_get_thread_cfg(&request, &default_cfg, &cfg);
+    if (ret != ESP_OK) {
+        /* A failing callback may have left cfg half-written; ESP_ERR_NOT_FOUND only means "no entry" */
+        if (ret != ESP_ERR_NOT_FOUND) {
+            ESP_LOGW(TAG, "Scheduler cfg for %s failed: %s, using defaults",
+                     thread_name ? thread_name : "?", esp_err_to_name(ret));
+        }
         cfg = default_cfg;
     }
     out_cfg->stack_size = cfg.stack_size;

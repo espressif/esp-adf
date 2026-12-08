@@ -7,10 +7,7 @@
 
 #include <stdbool.h>
 
-#include "esp_log.h"
 #include "esp_rtmp_service_priv.h"
-
-static const char *TAG = "RTMP_SERVER";
 
 static int server_new_connect_cb(void *ctx)
 {
