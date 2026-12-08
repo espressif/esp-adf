@@ -100,7 +100,8 @@ Notes:
 - `duration_ms` defaults to `CONFIG_RTMP_EXAMPLE_DURATION_MS` (10000).
 - Omit `url` to use the menuconfig / `sdkconfig` default. `url` can also be the only optional argument: `simple pusher rtmp://host/live/stream`.
 - Link the sink/server before adding tracks on the dummy source when you need global interleaved cache.
-- Start the RTMP sink (or dummy sink for puller) **before** the source.
+- Pusher: add the dummy tracks, start the RTMP sink, then start the source task.
+- Puller: start the RTMP source, then the dummy sink.
 
 #### Local server with ffmpeg / ffplay
 
@@ -170,7 +171,7 @@ I (27212) SIMPLE_RTMP: pusher url:rtmp://192.168.1.10/live/stream0 duration_ms:1
 
 - **Wi-Fi connect failed / remote push-pull fails**: set SSID and password in menuconfig; confirm the RTMP host is reachable on the same LAN.
 - **ffplay shows no video**: confirm the pusher linked **before** dummy tracks were added (global cache), and that the ingest server is receiving the stream.
-- **Puller `receive fail` right after Play.Start**: check the stream codecs (this stack expects AAC / MP3 / PCM / G.711 and H264 / MJPEG) and that the dummy sink is started before the RTMP source.
+- **Puller `receive fail` right after Play.Start**: check the stream codecs (this stack expects AAC / MP3 / PCM / G.711 and H264 / MJPEG). The example starts the RTMP source before the dummy sink.
 - **MCP `Timed out waiting for a JSON-RPC response`**: use a dedicated UART (not the console port); start the RTMP sink before the dummy source; stop the sink before the source.
 - **`esp_rtmp_service_query` error over MCP**: expected for the pusher role; query is SERVER-only.
 

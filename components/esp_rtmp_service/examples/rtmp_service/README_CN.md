@@ -100,7 +100,8 @@ idf.py build flash monitor
 - `duration_ms` 默认值为 `CONFIG_RTMP_EXAMPLE_DURATION_MS`（10000）。
 - 省略 `url` 时使用 menuconfig / `sdkconfig` 默认值。`url` 也可以作为唯一可选参数：`simple pusher rtmp://host/live/stream`。
 - 需要全局交错缓存时，先链接 sink/server，再给 dummy 源添加 track。
-- 先启动 RTMP sink（拉流场景则先启动 dummy sink），再启动源。
+- 推流：先添加 dummy 轨道，再启动 RTMP sink，最后启动 source 任务。
+- 拉流：先启动 RTMP source，再启动 dummy sink。
 
 #### 本地服务器与 ffmpeg / ffplay
 
@@ -170,7 +171,7 @@ I (27212) SIMPLE_RTMP: pusher url:rtmp://192.168.1.10/live/stream0 duration_ms:1
 
 - **Wi-Fi 连接失败 / 远端推拉流失败**：在 menuconfig 中设置 SSID 和密码，确认 RTMP 主机在同一局域网可达。
 - **ffplay 无画面**：确认推流在添加 dummy track **之前** 已完成链接（全局缓存），且 ingest 服务器正在接收该流。
-- **拉流在 Play.Start 后立即 `receive fail`**：检查流编解码（本协议栈期望 AAC / MP3 / PCM / G.711 与 H264 / MJPEG），并确保 dummy sink 先于 RTMP 源启动。
+- **拉流在 Play.Start 后立即 `receive fail`**：检查流编解码（本协议栈期望 AAC / MP3 / PCM / G.711 与 H264 / MJPEG）。示例先启动 RTMP source，再启动 dummy sink。
 - **MCP `Timed out waiting for a JSON-RPC response`**：使用独立 UART（不要占用控制台口）；先启动 RTMP sink 再启动 dummy 源；先停 sink 再停源。
 - **MCP 上 `esp_rtmp_service_query` 报错**：推流角色下属预期行为，query 仅用于 SERVER。
 

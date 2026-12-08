@@ -5,6 +5,8 @@
  * See LICENSE file for details.
  */
 
+#include <string.h>
+
 #include "esp_media_dummy_service.h"
 #include "esp_rtsp_scheduler.h"
 #include "esp_service_scheduler.h"

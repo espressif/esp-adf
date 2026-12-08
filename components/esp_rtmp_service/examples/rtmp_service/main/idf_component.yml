@@ -1,7 +1,7 @@
 dependencies:
   espressif/esp_rtmp_service:
     require: public
-    version: "~0.5"
+    version: "~1.0.0-beta1"
     override_path: "../../../"
   espressif/esp_media_service:
     require: public
@@ -23,7 +23,15 @@ dependencies:
     require: public
     version: "~1.0"
   espressif/esp_wifi_remote:
-    version: "~0.14.3"
+    version: "~1.6"
+    rules:
+      - if: "target in [esp32p4]"
+  espressif/esp_hosted:
+    matches:
+      - if: "idf_version <5.4.0"
+        version: "~1.1"
+      - if: "idf_version >=5.4.0"
+        version: "~2.12"
     rules:
       - if: "target in [esp32p4]"
   esp_cli_service:

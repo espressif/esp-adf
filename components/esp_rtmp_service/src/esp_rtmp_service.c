@@ -10,6 +10,9 @@
 #include "sdkconfig.h"
 #include "esp_check.h"
 #include "esp_log.h"
+#if CONFIG_MBEDTLS_CERTIFICATE_BUNDLE
+#include "esp_crt_bundle.h"
+#endif
 #include "esp_rtmp_service_err.h"
 #include "esp_rtmp_service_ops.h"
 #include "esp_rtmp_service_priv.h"
@@ -32,6 +35,20 @@ char *rtmp_strdup_or_null(const char *str)
 bool rtmp_url_is_secure(const char *url)
 {
     return url != NULL && strncmp(url, "rtmps://", 8) == 0;
+}
+
+void rtmp_client_tls_prepare(media_lib_tls_cfg_t *cfg)
+{
+    if (cfg == NULL || cfg->crt_bundle_attach != NULL || cfg->cacert_buf != NULL || cfg->use_global_ca_store) {
+        return;
+    }
+#if CONFIG_MBEDTLS_CERTIFICATE_BUNDLE
+    /* Same default as the ADF RTMP example: a plain rtmps:// URL is verified with the bundle. */
+    ESP_LOGW(TAG, "No certificate provided, RTMPS uses the certificate bundle");
+    cfg->crt_bundle_attach = esp_crt_bundle_attach;
+#else
+    ESP_LOGE(TAG, "No certificate provided and the certificate bundle is disabled");
+#endif
 }
 
 esp_err_t rtmp_service_publish_event(esp_rtmp_service_t *service, esp_rtmp_service_event_t event_id,
@@ -77,9 +94,19 @@ void rtmp_get_media_thread_cfg(const esp_rtmp_service_t *service, const char *th
         .service_name = service->media.base.name ? service->media.base.name : ESP_RTMP_SERVICE_NAME,
         .thread_name = thread_name,
     };
-    esp_service_scheduler_get_thread_cfg(&request, &default_cfg, &cfg);
+    esp_err_t ret = esp_service_scheduler_get_thread_cfg(&request, &default_cfg, &cfg);
+    if (ret != ESP_OK) {
+        /* A failing callback may have left cfg half-written; ESP_ERR_NOT_FOUND only means "no entry" */
+        if (ret != ESP_ERR_NOT_FOUND) {
+            ESP_LOGW(TAG, "Scheduler cfg for %s failed: %s, using defaults",
+                     thread_name ? thread_name : "?", esp_err_to_name(ret));
+        }
+        cfg = default_cfg;
+    }
     out_cfg->stack_size = cfg.stack_size;
-    out_cfg->priority = (uint8_t)cfg.priority;
+    out_cfg->priority = cfg.priority;
+    /* media_lib_thread_cfg_t keeps core_id as uint8_t and has no "no affinity" value,
+     * so ESP_SERVICE_THREAD_CORE_NO_AFFINITY (or any negative id) falls back to core 0 */
     out_cfg->core_id = (uint8_t)(cfg.core_id < 0 ? 0 : cfg.core_id);
 }
 
@@ -94,10 +121,10 @@ esp_rtmp_audio_codec_t rtmp_to_audio_codec(esp_media_codec_fourcc_t codec)
     if (codec == ESP_MEDIA_CODEC_PCM || codec == RTMP_AUDIO_CODEC_PCM) {
         return RTMP_AUDIO_CODEC_PCM;
     }
-    if (codec == ESP_MEDIA_CODEC_G711A || codec == ESP_FOURCC_ALAW || codec == RTMP_AUDIO_CODEC_G711A) {
+    if (codec == ESP_MEDIA_CODEC_G711A || codec == RTMP_AUDIO_CODEC_G711A) {
         return RTMP_AUDIO_CODEC_G711A;
     }
-    if (codec == ESP_MEDIA_CODEC_G711U || codec == ESP_FOURCC_ULAW || codec == RTMP_AUDIO_CODEC_G711U) {
+    if (codec == ESP_MEDIA_CODEC_G711U || codec == RTMP_AUDIO_CODEC_G711U) {
         return RTMP_AUDIO_CODEC_G711U;
     }
     return RTMP_AUDIO_CODEC_NONE;
@@ -173,32 +200,70 @@ static esp_err_t ensure_stopped(esp_rtmp_service_t *service)
     return ESP_OK;
 }
 
+static const char *rtmp_url_host(const char *url)
+{
+    if (strncmp(url, "rtmp://", 7) == 0) {
+        return url + 7;
+    }
+    if (strncmp(url, "rtmps://", 8) == 0) {
+        return url + 8;
+    }
+    return NULL;
+}
+
+/* host_end is exclusive. A missing port leaves *out_port at 0. */
+static esp_err_t check_host_port(const char *host, const char *host_end, uint16_t *out_port)
+{
+    ESP_RETURN_ON_FALSE(host != NULL && host_end != NULL && host_end > host,
+                        ESP_ERR_INVALID_ARG, TAG, "bad url host");
+    uint16_t port = 0;
+    const char *colon = memchr(host, ':', (size_t)(host_end - host));
+    if (colon != NULL) {
+        ESP_RETURN_ON_FALSE(colon > host && colon + 1 < host_end, ESP_ERR_INVALID_ARG, TAG, "bad port");
+        int parsed = 0;
+        for (const char *p = colon + 1; p < host_end; p++) {
+            int digit = *p - '0';
+            ESP_RETURN_ON_FALSE(*p >= '0' && *p <= '9', ESP_ERR_INVALID_ARG, TAG, "bad port");
+            ESP_RETURN_ON_FALSE(parsed < UINT16_MAX / 10 ||
+                                (parsed == UINT16_MAX / 10 && digit <= UINT16_MAX % 10),
+                                ESP_ERR_INVALID_ARG, TAG, "bad port");
+            parsed = parsed * 10 + digit;
+        }
+        ESP_RETURN_ON_FALSE(parsed > 0, ESP_ERR_INVALID_ARG, TAG, "bad port");
+        port = (uint16_t)parsed;
+    }
+    if (out_port != NULL) {
+        *out_port = port;
+    }
+    return ESP_OK;
+}
+
+static esp_err_t check_stream_url(const char *url)
+{
+    /* Src/Sink: rtmp[s]://host[:port]/app/stream */
+    const char *host = rtmp_url_host(url);
+    ESP_RETURN_ON_FALSE(host != NULL, ESP_ERR_INVALID_ARG, TAG, "bad url scheme");
+    const char *app = strchr(host, '/');
+    ESP_RETURN_ON_FALSE(app != NULL, ESP_ERR_INVALID_ARG, TAG, "bad url host");
+    ESP_RETURN_ON_ERROR(check_host_port(host, app, NULL), TAG, "bad url host");
+    app++;
+    const char *stream = strchr(app, '/');
+    ESP_RETURN_ON_FALSE(stream != NULL && stream > app, ESP_ERR_INVALID_ARG, TAG, "bad url app");
+    ESP_RETURN_ON_FALSE(stream[1] != '\0', ESP_ERR_INVALID_ARG, TAG, "bad url stream");
+    return ESP_OK;
+}
+
 static esp_err_t parse_server_url(const char *url, uint16_t *out_port, char **out_app_name)
 {
-    const char *host = NULL;
-    if (strncmp(url, "rtmp://", 7) == 0) {
-        host = url + 7;
-    } else if (strncmp(url, "rtmps://", 8) == 0) {
-        host = url + 8;
-    } else {
+    const char *host = rtmp_url_host(url);
+    if (host == NULL) {
         return ESP_ERR_INVALID_ARG;
     }
     const char *slash = strchr(host, '/');
     const char *host_end = slash ? slash : host + strlen(host);
-    ESP_RETURN_ON_FALSE(host_end > host, ESP_ERR_INVALID_ARG, TAG, "bad url");
-
-    const char *colon = memchr(host, ':', host_end - host);
     *out_port = 0;
     *out_app_name = NULL;
-    if (colon != NULL) {
-        ESP_RETURN_ON_FALSE(colon > host && colon + 1 < host_end, ESP_ERR_INVALID_ARG, TAG, "bad port");
-        for (const char *p = colon + 1; p < host_end; p++) {
-            ESP_RETURN_ON_FALSE(*p >= '0' && *p <= '9', ESP_ERR_INVALID_ARG, TAG, "bad port");
-        }
-        int parsed = atoi(colon + 1);
-        ESP_RETURN_ON_FALSE(parsed > 0 && parsed <= UINT16_MAX, ESP_ERR_INVALID_ARG, TAG, "bad port");
-        *out_port = (uint16_t)parsed;
-    }
+    ESP_RETURN_ON_ERROR(check_host_port(host, host_end, out_port), TAG, "bad url host");
     if (slash != NULL && slash[1] != '\0') {
         const char *app_end = strchr(slash + 1, '/');
         size_t app_len = app_end ? (size_t)(app_end - slash - 1) : strlen(slash + 1);
@@ -434,24 +499,42 @@ esp_err_t esp_rtmp_service_create(const esp_rtmp_service_cfg_t *cfg, esp_rtmp_se
     return ESP_OK;
 }
 
+static bool rtmp_setup_ssl_cfg_is_set(esp_rtmp_service_role_t role, const esp_rtmp_service_setup_t *setup)
+{
+    if (role == ESP_RTMP_SERVICE_ROLE_SERVER) {
+        const media_lib_tls_server_cfg_t *cfg = &setup->ssl_cfg.server;
+        return cfg->cacert_buf != NULL || cfg->cacert_bytes != 0 ||
+               cfg->servercert_buf != NULL || cfg->servercert_bytes != 0 ||
+               cfg->serverkey_buf != NULL || cfg->serverkey_bytes != 0 ||
+               cfg->serverkey_password != NULL || cfg->serverkey_password_len != 0;
+    }
+    const media_lib_tls_cfg_t *cfg = &setup->ssl_cfg.client;
+    return cfg->cacert_buf != NULL || cfg->cacert_bytes != 0 ||
+           cfg->clientcert_buf != NULL || cfg->clientcert_bytes != 0 ||
+           cfg->clientkey_buf != NULL || cfg->clientkey_bytes != 0 ||
+           cfg->clientkey_password != NULL || cfg->clientkey_password_len != 0 ||
+           cfg->non_block || cfg->use_secure_element || cfg->timeout_ms != 0 ||
+           cfg->use_global_ca_store || cfg->skip_common_name || cfg->crt_bundle_attach != NULL;
+}
+
 esp_err_t esp_rtmp_service_setup(esp_rtmp_service_t *service, const esp_rtmp_service_setup_t *setup)
 {
     ESP_RETURN_ON_FALSE(service != NULL && setup != NULL, ESP_ERR_INVALID_ARG, TAG, "invalid arg");
     ESP_RETURN_ON_ERROR(ensure_stopped(service), TAG, "service not stopped");
 
-    if (setup->chunk_size != 0) {
-        service->chunk_size = setup->chunk_size;
-    }
-    memcpy(&service->ssl_cfg, &setup->ssl_cfg, sizeof(service->ssl_cfg));
-
+    /* Run every step that can fail first, then commit all fields together so that
+     * a failed setup leaves the previous configuration untouched */
     switch (service->role) {
-        case ESP_RTMP_SERVICE_ROLE_SERVER:
+        case ESP_RTMP_SERVICE_ROLE_SERVER: {
+            char *app_name = NULL;
+            if (setup->server.app_name != NULL) {
+                app_name = strdup(setup->server.app_name);
+                ESP_RETURN_ON_FALSE(app_name != NULL, ESP_ERR_NO_MEM, TAG, "no mem");
+            }
             if (setup->server.port != 0) {
                 service->server.port = setup->server.port;
             }
-            if (setup->server.app_name != NULL) {
-                char *app_name = strdup(setup->server.app_name);
-                ESP_RETURN_ON_FALSE(app_name != NULL, ESP_ERR_NO_MEM, TAG, "no mem");
+            if (app_name != NULL) {
                 free(service->server.app_name);
                 service->server.app_name = app_name;
             }
@@ -459,31 +542,42 @@ esp_err_t esp_rtmp_service_setup(esp_rtmp_service_t *service, const esp_rtmp_ser
                 service->server.max_clients = setup->server.max_clients;
             }
             break;
+        }
         case ESP_RTMP_SERVICE_ROLE_SRC:
 #ifdef CONFIG_ESP_RTMP_SERVICE_SRC_SUPPORT
-            if (setup->src.cache_size != 0) {
-                service->src.cache_size = setup->src.cache_size;
+        {
+            size_t cache_size = setup->src.cache_size != 0 ? setup->src.cache_size : service->src.cache_size;
+            if (service->src.mngr != NULL) {
+                esp_err_t ret = esp_media_track_mngr_set_global_cache(service->src.mngr,
+                                                                      service->src.need_global_cache,
+                                                                      cache_size);
+                if (ret != ESP_OK) {
+                    RET_FOR(ret, "set global cache failed");
+                }
             }
+            service->src.cache_size = cache_size;
             if (setup->src.audio_cache_size != 0) {
                 service->src.audio_cache_size = setup->src.audio_cache_size;
             }
             if (setup->src.video_cache_size != 0) {
                 service->src.video_cache_size = setup->src.video_cache_size;
             }
-            if (service->src.mngr != NULL) {
-                esp_err_t ret = esp_media_track_mngr_set_global_cache(service->src.mngr,
-                                                                      service->src.need_global_cache,
-                                                                      service->src.cache_size);
-                if (ret != ESP_OK) {
-                    RET_FOR(ret, "set global cache failed");
-                }
-            }
+            service->src.trust_key_frame = setup->src.trust_key_frame;
+        }
 #endif  /* CONFIG_ESP_RTMP_SERVICE_SRC_SUPPORT */
             break;
         case ESP_RTMP_SERVICE_ROLE_SINK:
             break;
         default:
             RET_FOR(ESP_ERR_NOT_SUPPORTED, "unsupported role");
+    }
+
+    if (setup->chunk_size != 0) {
+        service->chunk_size = setup->chunk_size;
+    }
+    /* An all-zero ssl_cfg means "not provided" and keeps the previous TLS configuration */
+    if (rtmp_setup_ssl_cfg_is_set(service->role, setup)) {
+        memcpy(&service->ssl_cfg, &setup->ssl_cfg, sizeof(service->ssl_cfg));
     }
     return ESP_OK;
 }
@@ -497,6 +591,8 @@ esp_err_t esp_rtmp_service_set_url(esp_rtmp_service_t *service, const char *url)
     char *app_name = NULL;
     if (service->role == ESP_RTMP_SERVICE_ROLE_SERVER) {
         ESP_RETURN_ON_ERROR(parse_server_url(url, &port, &app_name), TAG, "parse url failed");
+    } else {
+        ESP_RETURN_ON_ERROR(check_stream_url(url), TAG, "invalid stream url");
     }
 
     char *copy = strdup(url);

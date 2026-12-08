@@ -36,7 +36,7 @@ Short rules:
 
 - SINK and SERVER consume elementary audio/video frames, not container bytes
 - SRC produces elementary frames for a linked sink
-- Start consuming sinks before producing sources
+- Start consuming sinks before producing sources; an RTSP SINK or SERVER is the exception when its source only creates tracks at runtime (for example an RTSP SRC after DESCRIBE): start it once the source has published its tracks
 - SERVER currently serves one remote puller
 - A client-push destination must support RTSP `ANNOUNCE`, `SETUP`, and `RECORD`
 
@@ -90,7 +90,7 @@ esp_rtsp_service_cfg_t cfg = ESP_RTSP_SERVICE_CFG_DEFAULT(ESP_RTSP_SERVICE_ROLE_
 esp_rtsp_service_t *rtsp = NULL;
 ESP_ERROR_CHECK(esp_rtsp_service_create(&cfg, &rtsp));
 ESP_ERROR_CHECK(esp_rtsp_service_set_url(rtsp, "rtsp://0.0.0.0:554/live"));
-ESP_ERROR_CHECK(esp_rtsp_service_set_ip(rtsp, "192.168.1.10"));  /* optional; else 0.0.0.0 */
+ESP_ERROR_CHECK(esp_rtsp_service_set_ip(rtsp, "192.168.1.10"));  /* optional */
 ESP_ERROR_CHECK(esp_media_service_link(ESP_SERVICE_BASE(src), ESP_MEDIA_DEFAULT_STREAM,
                                        ESP_SERVICE_BASE(rtsp), ESP_MEDIA_DEFAULT_STREAM));
 ESP_ERROR_CHECK(esp_service_start(ESP_SERVICE_BASE(rtsp)));
@@ -103,7 +103,7 @@ Remote players use `rtsp://<device-ip>:554/live`.
 
 `esp_rtsp_service_setup()` configures the server port, client transport, SRC track preferences, receive cache sizes, and RTP frame buffers (`aud_frame_size` / `vid_frame_size`). Leave those sizes at 0 to keep the defaults (4 KB audio, 64 KB video). SINK and SERVER derive enabled tracks and codecs from the linked provider when starting.
 
-Call `esp_rtsp_service_set_url()` before starting. Use `esp_rtsp_service_set_ip()` for the address put in SDP / bind; it is not taken from the URL. If unset, the stack uses `0.0.0.0`. The conventional local-server URL is `rtsp://0.0.0.0:554/live`; port 554 is used when the setup port is zero.
+Call `esp_rtsp_service_set_url()` before starting. Use `esp_rtsp_service_set_ip()` for the address put in SDP / bind; it is not taken from the URL. If unset, SINK and SERVER pass `0.0.0.0` and SRC passes no address so the stack uses its own default. The conventional local-server URL is `rtsp://0.0.0.0:554/live`; port 554 is used when the setup port is zero. For SRC, the audio and video cache sizes, after 0 is replaced by the default, must sum to at most `INT32_MAX`.
 
 ## Scheduler
 
@@ -113,7 +113,7 @@ Call `esp_rtsp_service_set_url()` before starting. Use `esp_rtsp_service_set_ip(
 | SRC | `ESP_RTSP_SERVICE_SRC_TASK_NAME` | `rtsp_src` |
 | SERVER | `ESP_RTSP_SERVICE_SERVER_TASK_NAME` | `rtsp_server` |
 
-Match the create `name` and worker thread name in `esp_service_scheduler_set_cb()`.
+Match the create `name` and worker thread name in `esp_service_scheduler_set_cb()`. `stack_size` and `priority` are applied; `core_id` is ignored because the RTSP protocol stack has no core option.
 
 ## Configuration
 
@@ -127,8 +127,10 @@ Base lifecycle transitions continue to use `ESP_SERVICE_EVENT_STATE_CHANGED`.
 
 ## Points of Attention
 
-- `setup`, `set_url`, and `set_ip` require the service to be stopped
-- Link the provider before starting SINK or SERVER so track information is available
+- `setup`, `set_url`, and `set_ip` require the service to be stopped; they are also accepted in `ERROR` after a failed start, and `esp_service_stop()` returns it to `INITIALIZED` before the next start
+- Pause/resume are not implemented: `esp_service_pause()` only changes the base state while the RTSP session keeps streaming; use stop/start instead
+- `esp_media_service_link()` and `esp_media_service_unlink()` on an RTSP service return `ESP_ERR_INVALID_STATE` while that RTSP service is running; stop it first
+- SINK and SERVER read the linked provider's tracks once at start: `esp_service_start()` returns `ESP_ERR_INVALID_STATE` when no provider is linked or it has no tracks yet, and `ESP_ERR_NOT_SUPPORTED` when no track is AAC, G.711, H.264, or MJPEG
 - Stop producers before their consuming service during teardown
 - Call `esp_media_service_deinit()` from the owner task and free only after `ESP_OK`. On failure retain the handle for cleanup retry. Stop external/MCP callers and unlink media endpoints first. Do not deinitialize from callbacks.
 

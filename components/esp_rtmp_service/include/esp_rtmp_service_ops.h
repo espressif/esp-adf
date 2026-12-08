@@ -17,7 +17,11 @@ extern "C" {
  * @brief  Apply optional role setup before start
  *
  *         May be called multiple times while the service is stopped. Fields left
- *         as 0/NULL keep the previous value or built-in default.
+ *         as 0/NULL keep the previous value or built-in default. An all-zero
+ *         ssl_cfg keeps the previously applied TLS configuration; a non-zero
+ *         ssl_cfg replaces it as a whole. `src.trust_key_frame` is a bool, so
+ *         every setup applies it: false turns key-frame detection on.
+ *         On failure no field is changed.
  *
  * @param[in]  service  RTMP service handle
  * @param[in]  setup    Role-specific setup
@@ -42,7 +46,8 @@ esp_err_t esp_rtmp_service_setup(esp_rtmp_service_t *service, const esp_rtmp_ser
  *
  * @return
  *       - ESP_OK                 On success
- *       - ESP_ERR_INVALID_ARG    service or url is NULL, or server URL is malformed
+ *       - ESP_ERR_INVALID_ARG    service or url is NULL, or url does not match the role format
+ *                                (bad scheme, empty host, or missing app/stream for Src/Sink)
  *       - ESP_ERR_INVALID_STATE  Service is running
  *       - ESP_ERR_NO_MEM         Failed to copy url
  */

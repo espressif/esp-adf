@@ -269,6 +269,8 @@ esp_err_t simple_rtmp_puller(uint32_t duration_ms, const char *url)
         ret = esp_media_service_link(ESP_SERVICE_BASE(rtmp), ESP_MEDIA_DEFAULT_STREAM,
                                      ESP_SERVICE_BASE(sink), ESP_MEDIA_DEFAULT_STREAM);
     }
+    /* Start the RTMP source first. Connect creates the track queues. Starting the
+     * sink before those queues exist drops the first frames. */
     if (ret == ESP_OK) {
         ret = esp_service_start(ESP_SERVICE_BASE(rtmp));
     }
@@ -302,6 +304,53 @@ esp_err_t simple_rtmp_puller(uint32_t duration_ms, const char *url)
     return ret;
 }
 
+/* Server URL is rtmp[s]://host[:port]/app[/stream]. The listen app and port come from it. */
+static void server_publish_target(const char *url, uint16_t *port, char *app, size_t app_sz,
+                                  char *stream, size_t stream_sz)
+{
+    *port = ESP_RTMP_SERVICE_DEFAULT_PORT;
+    snprintf(app, app_sz, "%s", ESP_RTMP_SERVICE_DEFAULT_APP_NAME);
+    snprintf(stream, stream_sz, "%s", RTMP_SERVER_STREAM);
+    const char *host = NULL;
+    if (url != NULL && strncmp(url, "rtmp://", 7) == 0) {
+        host = url + 7;
+    } else if (url != NULL && strncmp(url, "rtmps://", 8) == 0) {
+        host = url + 8;
+    }
+    if (host == NULL) {
+        return;
+    }
+    const char *slash = strchr(host, '/');
+    const char *host_end = slash != NULL ? slash : host + strlen(host);
+    const char *colon = memchr(host, ':', (size_t)(host_end - host));
+    if (colon != NULL && colon > host && colon + 1 < host_end) {
+        unsigned parsed = 0;
+        bool digits = true;
+        for (const char *p = colon + 1; p < host_end; p++) {
+            if (*p < '0' || *p > '9') {
+                digits = false;
+                break;
+            }
+            parsed = parsed * 10u + (unsigned)(*p - '0');
+        }
+        if (digits && parsed > 0 && parsed <= 65535u) {
+            *port = (uint16_t)parsed;
+        }
+    }
+    if (slash == NULL || slash[1] == '\0') {
+        return;
+    }
+    const char *app_end = strchr(slash + 1, '/');
+    size_t app_len = app_end != NULL ? (size_t)(app_end - (slash + 1)) : strlen(slash + 1);
+    if (app_len > 0 && app_len < app_sz) {
+        memcpy(app, slash + 1, app_len);
+        app[app_len] = '\0';
+    }
+    if (app_end != NULL && app_end[1] != '\0') {
+        snprintf(stream, stream_sz, "%s", app_end + 1);
+    }
+}
+
 esp_err_t simple_rtmp_server(uint32_t duration_ms, const char *url)
 {
     const char *server_url = resolve_url(url, RTMP_SERVER_URL);
@@ -331,11 +380,15 @@ esp_err_t simple_rtmp_server(uint32_t duration_ms, const char *url)
     }
 
     char ip[16];
+    char app[64];
+    char stream[64];
+    uint16_t port = 0;
     fill_sta_ip(ip, sizeof(ip));
+    server_publish_target(server_url, &port, app, sizeof(app), stream, sizeof(stream));
     ESP_LOGI(TAG, "server url:%s", server_url);
-    ESP_LOGI(TAG, "ffmpeg push: ffmpeg -re -f lavfi -i testsrc=size=320x240:rate=15 -f lavfi -i sine -c:v libx264 -preset ultrafast -tune zerolatency -c:a aac -f flv rtmp://%s:1935/live/%s",
-             ip, RTMP_SERVER_STREAM);
-    ESP_LOGI(TAG, "ffmpeg pull: ffplay rtmp://%s:1935/live/%s", ip, RTMP_SERVER_STREAM);
+    ESP_LOGI(TAG, "ffmpeg push: ffmpeg -re -f lavfi -i testsrc=size=320x240:rate=15 -f lavfi -i sine -c:v libx264 -preset ultrafast -tune zerolatency -c:a aac -f flv rtmp://%s:%u/%s/%s",
+             ip, (unsigned)port, app, stream);
+    ESP_LOGI(TAG, "ffmpeg pull: ffplay rtmp://%s:%u/%s/%s", ip, (unsigned)port, app, stream);
 
     if (ret == ESP_OK) {
         TickType_t start = xTaskGetTickCount();

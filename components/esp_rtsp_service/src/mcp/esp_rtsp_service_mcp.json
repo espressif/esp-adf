@@ -1,12 +1,14 @@
 [
   {
     "name": "esp_rtsp_service_setup",
-    "description": "Apply optional RTSP stream/session setup before start",
+    "description": "Replace the RTSP stream/session setup while stopped; every omitted field resets to its default, so pass all fields you want to keep",
     "inputSchema": {
       "type": "object",
       "properties": {
         "local_port": {
           "type": "integer",
+          "minimum": 0,
+          "maximum": 65535,
           "description": "SERVER listen port; 0 uses default 554"
         },
         "transport": {
@@ -23,18 +25,26 @@
         },
         "audio_cache_size": {
           "type": "integer",
-          "description": "SRC per-audio cache size"
+          "minimum": 0,
+          "maximum": 2147483647,
+          "description": "SRC per-audio cache size. 0 uses the default. With video cache, the sum after defaults must be <= 2147483647"
         },
         "video_cache_size": {
           "type": "integer",
-          "description": "SRC per-video cache size"
+          "minimum": 0,
+          "maximum": 2147483647,
+          "description": "SRC per-video cache size. 0 uses the default. With audio cache, the sum after defaults must be <= 2147483647"
         },
         "aud_frame_size": {
           "type": "integer",
+          "minimum": 0,
+          "maximum": 2147483647,
           "description": "Audio RTP frame buffer; 0 uses default"
         },
         "vid_frame_size": {
           "type": "integer",
+          "minimum": 0,
+          "maximum": 2147483647,
           "description": "Video max frame size; 0 uses default"
         }
       }
@@ -56,7 +66,7 @@
   },
   {
     "name": "esp_rtsp_service_set_ip",
-    "description": "Set local IP while stopped (before start). Not taken from URL; omit or empty to use 0.0.0.0",
+    "description": "Set local IP while stopped (before start). Not taken from URL. Omit or empty: SINK and SERVER use 0.0.0.0, SRC passes no address",
     "inputSchema": {
       "type": "object",
       "properties": {

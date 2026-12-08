@@ -58,8 +58,11 @@ typedef struct {
     media_lib_event_grp_handle_t  task_event;
     media_lib_thread_handle_t     task;
     volatile bool                 task_stop;
+    volatile bool                 pushed;           /*!< True after one media frame was sent */
     bool                          audio_info_set;
     bool                          video_info_set;
+    uint8_t                      *video_buf;       /*!< Reused video copy buffer, push thread only */
+    size_t                        video_buf_size;  /*!< Capacity of video_buf */
 } rtmp_sink_state_t;
 
 typedef struct {
@@ -70,6 +73,10 @@ typedef struct {
     size_t                  audio_cache_size;
     size_t                  video_cache_size;
     bool                    need_global_cache;
+    bool                    trust_key_frame; /*!< true: do not infer key frames from the payload */
+    bool                    video_wait_key;  /*!< Drop video until next key frame after a drop */
+    uint32_t                video_codec;     /*!< ESP_MEDIA_CODEC_* from the stream callback, 0 if unset */
+    uint32_t                drop_count;      /*!< Frames dropped since start */
 } rtmp_src_state_t;
 
 struct esp_rtmp_service {
@@ -91,6 +98,7 @@ struct esp_rtmp_service {
 esp_err_t rtmp_media_err_to_esp(esp_media_err_t err);
 char *rtmp_strdup_or_null(const char *str);
 bool rtmp_url_is_secure(const char *url);
+void rtmp_client_tls_prepare(media_lib_tls_cfg_t *cfg);
 void rtmp_get_media_thread_cfg(const esp_rtmp_service_t *service, const char *thread_name,
                                media_lib_thread_cfg_t *out_cfg);
 esp_err_t rtmp_service_publish_event(esp_rtmp_service_t *service, esp_rtmp_service_event_t event_id,

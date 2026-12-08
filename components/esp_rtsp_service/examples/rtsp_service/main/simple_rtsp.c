@@ -170,6 +170,31 @@ static const char *resolve_url(const char *url, const char *fallback)
     return (url != NULL && url[0] != '\0') ? url : fallback;
 }
 
+static const char *simple_rtsp_mask_url(const char *url, char *buf, size_t buf_size)
+{
+    if (url == NULL) {
+        return "(null)";
+    }
+    if (buf == NULL || buf_size == 0) {
+        return "(hidden)";
+    }
+    const char *authority = strstr(url, "://");
+    authority = (authority != NULL) ? authority + 3 : url;
+    size_t authority_len = strcspn(authority, "/?#");
+    const char *at = NULL;
+    for (size_t i = 0; i < authority_len; i++) {
+        if (authority[i] == '@') {
+            at = authority + i;
+        }
+    }
+    if (at == NULL) {
+        snprintf(buf, buf_size, "%s", url);
+    } else {
+        snprintf(buf, buf_size, "%.*s***%s", (int)(authority - url), url, at);
+    }
+    return buf;
+}
+
 static void fill_sta_ip(char *buf, size_t buflen)
 {
     buf[0] = 0;
@@ -223,6 +248,11 @@ esp_err_t simple_rtsp_pusher(uint32_t duration_ms, const char *url, int stream_m
         ret = esp_media_service_link(ESP_SERVICE_BASE(src), ESP_MEDIA_DEFAULT_STREAM,
                                      ESP_SERVICE_BASE(rtsp), ESP_MEDIA_DEFAULT_STREAM);
     }
+    char url_log[128];
+    ESP_LOGI(TAG, "pusher url:%s duration_ms:%" PRIu32 " audio:%d video:%d",
+             simple_rtsp_mask_url(push_url, url_log, sizeof(url_log)), duration_ms,
+             !!(stream_mask & SIMPLE_RTSP_PUSH_MASK_AUDIO),
+             !!(stream_mask & SIMPLE_RTSP_PUSH_MASK_VIDEO));
     for (int i = 0; i < 2; i++) {
         simple_run_begin(&run);
         if (ret == ESP_OK) {
@@ -231,10 +261,6 @@ esp_err_t simple_rtsp_pusher(uint32_t duration_ms, const char *url, int stream_m
         if (ret == ESP_OK) {
             ret = esp_service_start(ESP_SERVICE_BASE(src));
         }
-        ESP_LOGI(TAG, "pusher url:%s duration_ms:%" PRIu32 " audio:%d video:%d",
-                 push_url, duration_ms,
-                 !!(stream_mask & SIMPLE_RTSP_PUSH_MASK_AUDIO),
-                 !!(stream_mask & SIMPLE_RTSP_PUSH_MASK_VIDEO));
         if (ret == ESP_OK) {
             ret = wait_run(&run, duration_ms);
         }
@@ -297,6 +323,9 @@ esp_err_t simple_rtsp_puller(uint32_t duration_ms, const char *url)
         ret = esp_media_service_link(ESP_SERVICE_BASE(rtsp), ESP_MEDIA_DEFAULT_STREAM,
                                      ESP_SERVICE_BASE(sink), ESP_MEDIA_DEFAULT_STREAM);
     }
+    char url_log[128];
+    ESP_LOGI(TAG, "puller url:%s duration_ms:%" PRIu32,
+             simple_rtsp_mask_url(pull_url, url_log, sizeof(url_log)), duration_ms);
 
     for (int i = 0; i < 2; i++) {
         simple_run_begin(&run);
@@ -306,7 +335,6 @@ esp_err_t simple_rtsp_puller(uint32_t duration_ms, const char *url)
         if (ret == ESP_OK) {
             ret = esp_service_start(ESP_SERVICE_BASE(sink));
         }
-        ESP_LOGI(TAG, "puller url:%s duration_ms:%" PRIu32, pull_url, duration_ms);
         if (ret == ESP_OK) {
             ret = wait_run(&run, duration_ms);
         }
@@ -359,6 +387,8 @@ esp_err_t simple_rtsp_server(uint32_t duration_ms, const char *url, int stream_m
         ret = subscribe_rtsp_events(rtsp, &run);
     }
     if (ret == ESP_OK) {
+        /* setup() copies every field; the local is not needed after this call.
+         * SERVER listens on setup.local_port; the port inside server_url is not used. */
         esp_rtsp_service_setup_t setup = ESP_RTSP_SERVICE_SETUP_DEFAULT();
         ret = esp_rtsp_service_setup(rtsp, &setup);
     }
@@ -381,25 +411,27 @@ esp_err_t simple_rtsp_server(uint32_t duration_ms, const char *url, int stream_m
         ret = esp_service_start(ESP_SERVICE_BASE(src));
     }
 
+    char url_log[128];
     ESP_LOGI(TAG, "server url:%s local_ip:%s audio:%d video:%d",
-             server_url, ip,
+             simple_rtsp_mask_url(server_url, url_log, sizeof(url_log)), ip,
              !!(stream_mask & SIMPLE_RTSP_PUSH_MASK_AUDIO),
              !!(stream_mask & SIMPLE_RTSP_PUSH_MASK_VIDEO));
-    ESP_LOGI(TAG, "remote pull: ffplay rtsp://%s:554/live", ip);
+    ESP_LOGI(TAG, "remote pull: ffplay rtsp://%s:%u/live", ip, (unsigned)ESP_RTSP_SERVICE_DEFAULT_PORT);
 
     if (ret == ESP_OK) {
         ret = wait_run(&run, duration_ms);
     }
 
+    /* Stop the producer before its consumer, then unlink the stopped pair */
+    if (src != NULL) {
+        (void)esp_service_stop(ESP_SERVICE_BASE(src));
+    }
     if (rtsp != NULL) {
         (void)esp_service_stop(ESP_SERVICE_BASE(rtsp));
         if (src != NULL) {
             (void)esp_media_service_unlink(ESP_SERVICE_BASE(src), ESP_MEDIA_DEFAULT_STREAM,
                                            ESP_SERVICE_BASE(rtsp), ESP_MEDIA_DEFAULT_STREAM);
         }
-    }
-    if (src != NULL) {
-        (void)esp_service_stop(ESP_SERVICE_BASE(src));
     }
     rtsp_delete(rtsp);
     if (src != NULL) {
