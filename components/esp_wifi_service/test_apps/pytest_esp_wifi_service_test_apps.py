@@ -7,7 +7,13 @@ from pytest_embedded_idf.dut import IdfDut
 from pytest_embedded_idf.utils import idf_parametrize
 
 
+@pytest.fixture
+def config(request: pytest.FixtureRequest) -> str:
+    return request.param
+
+
 @pytest.mark.generic
+@pytest.mark.parametrize('config', ['default', 'blufi', 'network'], indirect=True)
 @idf_parametrize('target', ['esp32', 'esp32s3'], indirect=['target'])
 def test_esp_wifi_service_ut(dut: IdfDut) -> None:
     dut.expect(r'\d+ Tests 0 Failures 0 Ignored', timeout=600)

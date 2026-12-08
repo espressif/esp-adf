@@ -38,6 +38,11 @@ if(CONFIG_WIFI_SERVICE_PROV_HTTP_ENABLE)
     endif()
 endif()
 
+if(CONFIG_WIFI_SERVICE_PROV_NETWORK_ENABLE)
+    list(APPEND srcs "src/provisioning/esp_wifi_service_prov_network.c")
+    list(APPEND priv_reqs esp_timer)
+endif()
+
 if(CONFIG_WIFI_SERVICE_MCP_ENABLE)
     list(APPEND srcs "src/mcp/esp_wifi_service_mcp.c")
     list(APPEND embed_files "src/mcp/esp_wifi_service_mcp.json")
@@ -54,3 +59,7 @@ idf_component_register(
 )
 
 idf_component_optional_requires(PUBLIC json)
+
+if(CONFIG_WIFI_SERVICE_PROV_NETWORK_ENABLE)
+    idf_component_optional_requires(PRIVATE network_provisioning)
+endif()

@@ -17,5 +17,15 @@ dependencies:
     version: "~1.0.0-beta1"
     override_path: "../../../../components/esp_service"
   espressif/esp_wifi_service:
-    version: "^0.5.3"
+    version: "~1.0.0-beta1"
     override_path: "../../../../components/esp_wifi_service"
+  espressif/esp_hosted:
+    version: "^2.12"
+    rules:
+      - if: "target in [esp32p4]"
+  espressif/esp_wifi_remote:
+    matches:
+      - if: "idf_version <=5.4.0 && target in [esp32p4]"
+        version: "^0.4"
+      - if: "idf_version >5.4.0 && target in [esp32p4]"
+        version: "^1.6"

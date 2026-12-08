@@ -20,8 +20,8 @@ dependencies:
   espressif/led_strip:
     version: "3.1.0~1"
   espressif/esp_config_manager:
-    version: "^0.5"
+    version: "~1.0.0-beta1"
     override_path: "../../../../components/esp_config_manager"
   espressif/esp_wifi_service:
-    version: "^0.5.3"
+    version: "~1.0.0-beta1"
     override_path: "../../../../components/esp_wifi_service"

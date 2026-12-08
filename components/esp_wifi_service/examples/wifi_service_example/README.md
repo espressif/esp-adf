@@ -7,7 +7,7 @@
 
 This example demonstrates the ADF `esp_wifi_service` component. It creates a Wi-Fi service, stores Wi-Fi profiles in encrypted NVS, starts the provisioning flow, listens for service events, and exposes CLI service commands for profile and provisioning control.
 
-The example shows how to combine `esp_service`, `adf_event_hub`, `esp_config_manager`, HTTP SoftAP provisioning, optional BluFi provisioning, profile storage and network selection, and network quality monitoring in one ADF service-based application.
+The example shows how to combine `esp_service`, `adf_event_hub`, `esp_config_manager`, HTTP SoftAP provisioning, optional BluFi provisioning, optional network provisioning, profile storage and network selection, and network quality monitoring in one ADF service-based application.
 
 ### Typical Scenarios
 
@@ -15,8 +15,8 @@ This example is suitable for IoT devices that need field provisioning, persisten
 
 ### Run Flow
 
-1. Initialize NVS and, when enabled, initialize the Bluetooth host for BluFi.
-2. Create the HTTP provisioning and the BluFi provisioning when enabled.
+1. Initialize NVS and, when BluFi is enabled, initialize `esp_bt_hub`, prepare BLUFI, and start the hub runtime.
+2. Create the HTTP provisioning, the BluFi provisioning and the network provisioning when enabled.
 3. Configure encrypted NVS storage for Wi-Fi profiles.
 4. Configure selector triggers for RSSI, Internet access probe, latency, and throughput degradation.
 5. Create and start `esp_wifi_service`.
@@ -60,16 +60,12 @@ cd $ADF_PATH/components/esp_wifi_service/examples/wifi_service_example
 
 ### Project Configuration
 
-Set the target before building. The example provides target-specific defaults for ESP32 and ESP32-S3:
+HTTP provisioning can be built for any ESP-IDF target that enables Wi-Fi station and SoftAP. BluFi provisioning also needs a BLE controller and one host BLUFI option: Bluedroid `BT_BLE_BLUFI_ENABLE` or NimBLE `BT_NIMBLE_BLUFI_ENABLE`. Classic Bluetooth is not required.
+
+Set the target before building:
 
 ```
-idf.py set-target esp32
-```
-
-or:
-
-```
-idf.py set-target esp32s3
+idf.py set-target <target>
 ```
 
 Important configuration items:
@@ -77,13 +73,14 @@ Important configuration items:
 - `Wi-Fi Service` → `Provisioning agents` → `Enable HTTP provisioning agent`
 - `Wi-Fi Service` → `Provisioning agents` → `Embed default HTTP provisioning Web UI`
 - `Wi-Fi Service` → `Provisioning agents` → `Enable BLUFI provisioning agent`
+- `Wi-Fi Service` → `Provisioning agents` → `Enable network provisioning agent`: it uses the SoftAP scheme by default, so disable `Enable HTTP provisioning agent` first; `sdkconfig.defaults.network` holds this combination
 - `WIFI_SERVICE_SELECTOR_PROBE_ENABLE`: enable the selector HTTP probe monitor.
 - `WIFI_SERVICE_SELECTOR_THROUGHPUT_ENABLE`: enable the selector throughput monitor.
 - `ESP_MCP_ENABLE`: enable the shared MCP server and transports.
 - `WIFI_SERVICE_MCP_ENABLE`: build Wi-Fi MCP tool support; depends on `ESP_MCP_ENABLE`.
 - `ESP_MCP_TRANSPORT_UART`: expose MCP tools over the example's UART transport.
 
-BluFi depends on ESP-IDF Bluetooth options. The example includes `sdkconfig.defaults.esp32` for Bluedroid BluFi and `sdkconfig.defaults.esp32s3` for NimBLE BluFi. If Bluetooth is disabled for the current target, HTTP provisioning can still be used independently.
+BluFi depends on `esp_bt_hub` and ESP-IDF Bluetooth options. The example includes `sdkconfig.defaults.esp32` for Bluedroid BluFi and `sdkconfig.defaults.esp32s3` and `sdkconfig.defaults.esp32s31` for NimBLE BluFi. If Bluetooth is disabled for the current target, HTTP provisioning can still be used independently.
 
 The default HTTP agent uses the built-in Web UI and a provisioning SoftAP SSID in the form `ESP_SVC_XXXXXX`, where `XXXXXX` comes from the device SoftAP MAC address. To override the AP name or password, set `http_cfg.softap` in `main/app_main.c`, for example:
 
@@ -216,7 +213,15 @@ I (17402) WIFI_SVC_EXAMPLE: Payload: ip=192.168.1.123 netmask=255.255.255.0 gw=1
 
 ### BluFi agent is not created
 
-BluFi is compiled only when the required ESP-IDF Bluetooth BluFi option is enabled. Use `idf.py set-target esp32` or `idf.py set-target esp32s3` so the target-specific defaults are applied, then check the `Wi-Fi Service` provisioning menu and the ESP-IDF Bluetooth menu.
+BluFi is compiled only when the required ESP-IDF Bluetooth BluFi option is enabled. Enable Bluedroid `BT_BLE_BLUFI_ENABLE` or NimBLE `BT_NIMBLE_BLUFI_ENABLE` for the active host in the ESP-IDF Bluetooth menu, then confirm `Enable BLUFI provisioning agent` in the `Wi-Fi Service` provisioning menu.
+
+### Network agent is not created
+
+The agent is compiled only when `Enable network provisioning agent` is enabled in the `Wi-Fi Service` provisioning menu. Enable it, rebuild and flash, and the log prints `Start provisioning: agent 'network' started`.
+
+### Bluetooth Hub initialization fails
+
+The log prints `Initialize Bluetooth Hub failed` or `Prepare BLUFI failed`, and the log text names the failing step. Remove any direct `esp_bt_controller_init()`, `esp_bluedroid_init()`, or `esp_nimble_init()` call; the hub owns the controller and host. Prepare BLUFI after `esp_bt_hub_init()` and before `esp_bt_hub_start()`.
 
 ### Cannot find the provisioning SoftAP
 

@@ -13,7 +13,7 @@ Feature List
 
 - Profile management: maintains multiple sets of Wi-Fi credentials, supporting addition, update, enabling, disabling, deletion, and cleanup; provisioning channels and connection selection share the same profile manager
 - Pluggable storage: reuses the NVS, file system, dual-partition raw flash, or custom storage adapter layers from :doc:`/multimedia-services/service-infra/esp-config-manager`, and supports encryption callbacks to protect saved credentials
-- Multi-channel provisioning: HTTP SoftAP/Web UI, BluFi, and application-defined custom provisioning flows, all of which write to the same shared profile
+- Multi-channel provisioning: HTTP SoftAP/Web UI, BluFi, network provisioning via ``espressif/network_provisioning``, and application-defined custom provisioning flows, all of which write to the same shared profile
 - Automatic startup strategy: when the service starts, it automatically enters the connection selection flow or starts the configured provisioning flow, depending on whether an enabled profile exists
 - Intelligent selection and switching: selects a more suitable AP based on user priority, signal quality, historical connectivity, and a temporary blacklist, and re-evaluates after disconnection or link degradation
 - Network quality probing: supports connectivity, latency, and throughput degradation detection to handle the "connected but the service is unusable" scenario
@@ -49,11 +49,12 @@ The same ``profile_manager`` handle must be passed to both the Wi-Fi Service and
 Provisioning Channels
 ^^^^^^^^^^^^^^^^^^^^^
 
-If at least one enabled profile exists when the service starts, it goes directly into the connection selection flow; otherwise, it starts all the provisioning channels configured in ``prov_list``. HTTP SoftAP/Web UI and BluFi are provided as built-in channels, and applications can also implement a custom provisioning flow that writes to the same profile manager:
+If at least one enabled profile exists when the service starts, it goes directly into the connection selection flow; otherwise, it starts all the provisioning channels configured in ``prov_list``. HTTP SoftAP/Web UI, BluFi, and network provisioning (``espressif/network_provisioning``) are provided as built-in channels, and applications can also implement a custom provisioning flow that writes to the same profile manager:
 
 - The HTTP channel starts a SoftAP, DNS captive portal, HTTP server, and a default or custom Web UI; credentials are submitted via ``POST /prov/profiles``
-- The BluFi channel sends network information via Bluetooth from the phone side; credentials also land in the shared profile manager, and this channel depends on ``CONFIG_WIFI_SERVICE_PROV_BLUFI_ENABLE`` and the underlying BluFi protocol stack
-- Both channels can be enabled in parallel; once provisioning finishes, the selector logic takes over the connection
+- The BluFi channel sends network information via Bluetooth from the phone side; credentials also land in the shared profile manager, and this channel depends on ``CONFIG_WIFI_SERVICE_PROV_BLUFI_ENABLE``, the ESP-IDF BluFi stack, and ``esp_bt_hub``; the application initializes Bluetooth through the hub and calls ``esp_wifi_service_prov_blufi_hub_prepare()`` before ``esp_bt_hub_start()``
+- The network channel wraps the ``espressif/network_provisioning`` manager with SoftAP and BLE transports and security versions 0, 1, and 2, depends on ``CONFIG_WIFI_SERVICE_PROV_NETWORK_ENABLE``, and shares the SoftAP transport with HTTP provisioning and the BLE transport with BluFi, so enable only one agent per transport
+- HTTP and BluFi can be enabled in parallel; the network channel shares its transport with one of them, so enable only one agent per transport. Once provisioning finishes, the selector logic takes over the connection
 
 .. code:: c
 

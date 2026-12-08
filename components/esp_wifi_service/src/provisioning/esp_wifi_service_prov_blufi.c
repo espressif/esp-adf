@@ -16,6 +16,8 @@
 #include "esp_random.h"
 #include "esp_wifi.h"
 
+#include "esp_bt_hub.h"
+#include "esp_bt_hub_le.h"
 #include "esp_wifi_service_prov.h"
 #include "esp_wifi_service_prov_blufi.h"
 #include "esp_wifi_service_scan.h"
@@ -27,9 +29,9 @@
 #if CONFIG_BT_NIMBLE_ENABLED
 #include "host/ble_hs.h"
 #endif  /* CONFIG_BT_NIMBLE_ENABLED */
-#if CONFIG_WIFI_SERVICE_PROV_BLUFI_BLE_SMP_ENABLE && CONFIG_BT_BLUEDROID_ENABLED
+#if CONFIG_BT_BLUEDROID_ENABLED
 #include "esp_gap_ble_api.h"
-#endif  /* CONFIG_WIFI_SERVICE_PROV_BLUFI_BLE_SMP_ENABLE && CONFIG_BT_BLUEDROID_ENABLED */
+#endif  /* CONFIG_BT_BLUEDROID_ENABLED */
 #include "aes/esp_aes.h"
 #if __has_include("mbedtls/dhm.h")
 #include "mbedtls/dhm.h"
@@ -66,39 +68,141 @@ static const char *DEFAULT_AGENT = "blufi";
 #define BLUFI_INVALID_REASON                 255
 #define BLUFI_INVALID_RSSI                   -128
 
+/* esp_blufi_btc_init() returns esp_err_t or void depending on the IDF branch */
+#define BLUFI_BTC_INIT()                                                                         \
+    __builtin_choose_expr(__builtin_types_compatible_p(__typeof__(esp_blufi_btc_init()), void),  \
+                          (esp_blufi_btc_init(), (esp_err_t)ESP_OK),                             \
+                          esp_blufi_btc_init())
+
+/**
+ * @brief  BLUFI provisioning runtime
+ */
 typedef struct {
-    struct esp_wifi_service_prov_base  base;
-    esp_wifi_service_profile_mgr_t     profile_manager;
-    const char                        *device_name;
-    uint8_t                            default_priority;
-    wifi_config_t                      sta_config;
-    bool                               started;
-    bool                               peer_connected;
-    bool                               sta_connected;
-    bool                               sta_got_ip;
-    bool                               sta_connecting;
-    uint8_t                            sta_retry;
-    esp_blufi_extra_info_t             sta_conn_info;
-    esp_event_handler_instance_t       wifi_ev_inst;
-    esp_event_handler_instance_t       ip_got_ip_inst;
-    esp_event_handler_instance_t       ip_lost_ip_inst;
-    uint8_t                            self_public_key[BLUFI_DH_SELF_PUB_KEY_LEN];
-    uint8_t                            share_key[BLUFI_SHARE_KEY_LEN];
-    size_t                             share_len;
-    uint8_t                            psk[BLUFI_PSK_LEN];
-    uint8_t                           *dh_param;
-    int                                dh_param_len;
-    uint8_t                            iv[16];
+    struct esp_wifi_service_prov_base  base;              /*!< Provisioning base */
+    esp_wifi_service_profile_mgr_t     profile_manager;   /*!< Shared profile manager */
+    const char                        *device_name;       /*!< Optional device name */
+    uint8_t                            default_priority;  /*!< Credential priority */
+    wifi_config_t                      sta_config;        /*!< Pending STA config */
+    char                               recv_ssid[ESP_WIFI_SERVICE_PROFILE_SSID_MAX_LEN + 1];  /*!< Terminated SSID */
+    char                               recv_pass[ESP_WIFI_SERVICE_PROFILE_PASS_MAX_LEN + 1];  /*!< Terminated pass */
+    bool                               started;           /*!< True once started */
+    bool                               peer_connected;    /*!< Peer is connected */
+    bool                               sta_connected;     /*!< STA is connected */
+    bool                               sta_got_ip;        /*!< True while STA has IP */
+    bool                               sta_connecting;    /*!< STA is connecting */
+    uint8_t                            sta_retry;         /*!< STA retry count */
+    esp_blufi_extra_info_t             sta_conn_info;     /*!< STA connection info */
+    esp_event_handler_instance_t       wifi_ev_inst;      /*!< Wi-Fi event handler */
+    esp_event_handler_instance_t       ip_got_ip_inst;    /*!< Got-IP event handler */
+    esp_event_handler_instance_t       ip_lost_ip_inst;   /*!< Lost-IP event handler */
+    esp_bt_hub_client_handle_t         bt_client;         /*!< Bluetooth Hub client */
+    esp_bt_hub_le_adv_handle_t         bt_adv;            /*!< External adv lease */
+#if CONFIG_BT_BLUEDROID_ENABLED
+    esp_bt_hub_gap_sub_handle_t  bt_gap_sub;              /*!< BLE GAP subscription */
+#endif                                                    /* CONFIG_BT_BLUEDROID_ENABLED */
+    uint8_t  self_public_key[BLUFI_DH_SELF_PUB_KEY_LEN];  /*!< Local DH public key */
+    uint8_t  share_key[BLUFI_SHARE_KEY_LEN];              /*!< Derived DH shared key */
+    size_t   share_len;                                   /*!< Shared key length */
+    uint8_t  psk[BLUFI_PSK_LEN];                          /*!< Derived AES key */
+    uint8_t *dh_param;                                    /*!< Received DH parameters */
+    int      dh_param_len;                                /*!< DH parameter length */
+    uint8_t  iv[16];                                      /*!< AES init vector */
 #if BLUFI_CRYPTO_USE_MBEDTLS_LEGACY
-    mbedtls_dhm_context                dhm;
-#endif  /* BLUFI_CRYPTO_USE_MBEDTLS_LEGACY */
-    esp_aes_context                    aes;
-    bool                               security_inited;
+    mbedtls_dhm_context  dhm;          /*!< Legacy DH context */
+#endif                                 /* BLUFI_CRYPTO_USE_MBEDTLS_LEGACY */
+    esp_aes_context  aes;              /*!< AES context */
+    bool             security_inited;  /*!< Security initialized */
 } wifi_prov_blufi_t;
 
 static wifi_prov_blufi_t *s_blufi_agent;
+static bool s_blufi_hub_prepared;
 
 static void blufi_unregister_event_handlers(wifi_prov_blufi_t *prov);
+
+static esp_err_t blufi_hub_prepare_native(void)
+{
+#if CONFIG_BT_NIMBLE_ENABLED
+    esp_err_t err;
+    int rc;
+
+    ble_hs_cfg.gatts_register_cb = esp_blufi_gatt_svr_register_cb;
+    rc = esp_blufi_gatt_svr_init();
+    if (rc != 0) {
+        ESP_LOGE(TAG, "Prepare BLUFI failed: GATT server init %d", rc);
+        ble_hs_cfg.gatts_register_cb = NULL;
+        return ESP_FAIL;
+    }
+    err = BLUFI_BTC_INIT();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Prepare BLUFI failed: BTC init %s", esp_err_to_name(err));
+        esp_blufi_gatt_svr_deinit();
+        ble_hs_cfg.gatts_register_cb = NULL;
+        return err;
+    }
+#endif  /* CONFIG_BT_NIMBLE_ENABLED */
+    return ESP_OK;
+}
+
+static void blufi_hub_release_native(void)
+{
+#if CONFIG_BT_NIMBLE_ENABLED
+    esp_blufi_btc_deinit();
+    esp_blufi_gatt_svr_deinit();
+    ble_hs_cfg.gatts_register_cb = NULL;
+#endif  /* CONFIG_BT_NIMBLE_ENABLED */
+}
+
+#if CONFIG_BT_BLUEDROID_ENABLED
+static void blufi_gap_event_forward(uint32_t event, void *param, void *user_ctx)
+{
+    esp_blufi_gap_event_handler((esp_gap_ble_cb_event_t)event, (esp_ble_gap_cb_param_t *)param);
+}
+#endif  /* CONFIG_BT_BLUEDROID_ENABLED */
+
+static esp_err_t blufi_bt_release(wifi_prov_blufi_t *prov)
+{
+    esp_err_t first_err = ESP_OK;
+    esp_err_t err;
+
+#if CONFIG_BT_BLUEDROID_ENABLED
+    if (prov->bt_gap_sub) {
+        err = esp_bt_hub_gap_unsubscribe(prov->bt_gap_sub);
+        if (err == ESP_OK) {
+            prov->bt_gap_sub = NULL;
+        } else {
+            /* esp_bt_hub_gap_unsubscribe() already logged */
+            if (first_err == ESP_OK) {
+                first_err = err;
+            }
+        }
+    }
+#endif  /* CONFIG_BT_BLUEDROID_ENABLED */
+    if (prov->bt_adv) {
+        /* Advertising must be stopped before the lease is released */
+        esp_blufi_adv_stop();
+        err = esp_bt_hub_le_external_adv_release(prov->bt_adv);
+        if (err == ESP_OK) {
+            prov->bt_adv = NULL;
+        } else {
+            /* esp_bt_hub_le_external_adv_release() already logged */
+            if (first_err == ESP_OK) {
+                first_err = err;
+            }
+        }
+    }
+    if (prov->bt_client) {
+        err = esp_bt_hub_client_close(prov->bt_client);
+        if (err == ESP_OK) {
+            prov->bt_client = NULL;
+        } else {
+            /* esp_bt_hub_client_close() already logged */
+            if (first_err == ESP_OK) {
+                first_err = err;
+            }
+        }
+    }
+    return first_err;
+}
 
 static esp_err_t blufi_dispatch_started(wifi_prov_blufi_t *prov)
 {
@@ -184,14 +288,20 @@ static void blufi_mark_saved_profile_working(wifi_prov_blufi_t *prov, const char
 
 static esp_err_t blufi_dispatch_credential(wifi_prov_blufi_t *prov, uint8_t priority)
 {
+    memset(prov->recv_ssid, 0, sizeof(prov->recv_ssid));
+    memset(prov->recv_pass, 0, sizeof(prov->recv_pass));
+    memcpy(prov->recv_ssid, prov->sta_config.sta.ssid,
+           strnlen((const char *)prov->sta_config.sta.ssid, sizeof(prov->sta_config.sta.ssid)));
+    memcpy(prov->recv_pass, prov->sta_config.sta.password,
+           strnlen((const char *)prov->sta_config.sta.password, sizeof(prov->sta_config.sta.password)));
     if (prov->profile_manager) {
-        const char *ssid = (const char *)prov->sta_config.sta.ssid;
+        const char *ssid = prov->recv_ssid;
         esp_wifi_service_profile_t profile = {
             .flags = ESP_WIFI_SERVICE_PROFILE_FLAG_ENABLED,
             .priority = priority,
         };
         strlcpy(profile.ssid, ssid, sizeof(profile.ssid));
-        strlcpy(profile.password, (const char *)prov->sta_config.sta.password, sizeof(profile.password));
+        strlcpy(profile.password, prov->recv_pass, sizeof(profile.password));
         esp_err_t add_ret = esp_wifi_service_profile_mgr_add(prov->profile_manager, &profile);
         if (add_ret != ESP_OK) {
             ESP_LOGE(TAG, "BLUFI profile add failed: ssid='%s', err=%s", ssid, esp_err_to_name(add_ret));
@@ -204,8 +314,8 @@ static esp_err_t blufi_dispatch_credential(wifi_prov_blufi_t *prov, uint8_t prio
     esp_wifi_service_prov_event_t evt = {
         .name = prov->base.name,
         .data.credential = {
-            .ssid = (const char *)prov->sta_config.sta.ssid,
-            .password = (const char *)prov->sta_config.sta.password,
+            .ssid = prov->recv_ssid,
+            .password = prov->recv_pass,
             .priority = priority,
         },
     };
@@ -877,12 +987,59 @@ static void blufi_event_cb(esp_blufi_cb_event_t event, esp_blufi_cb_param_t *par
 static esp_err_t blufi_start(esp_wifi_service_prov_t base)
 {
     wifi_prov_blufi_t *prov = (wifi_prov_blufi_t *)base;
+    esp_bt_hub_state_t state = ESP_BT_HUB_STATE_STOPPED;
+    esp_err_t ret;
+
     ESP_RETURN_ON_FALSE(prov, ESP_ERR_INVALID_ARG, TAG, "Start failed: agent is NULL");
     if (prov->started) {
+        if (s_blufi_agent != prov) {
+            ESP_LOGE(TAG, "Start failed: BLUFI stop is still pending");
+            return ESP_ERR_INVALID_STATE;
+        }
         return ESP_OK;
     }
     if (s_blufi_agent && s_blufi_agent != prov) {
+        ESP_LOGE(TAG, "Start failed: another BLUFI agent is active");
         return ESP_ERR_INVALID_STATE;
+    }
+    if (!s_blufi_hub_prepared) {
+        ESP_LOGE(TAG, "Start failed: BLUFI hub is not prepared");
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (esp_bt_hub_state_get(&state) != ESP_OK || state != ESP_BT_HUB_STATE_RUNNING) {
+        ESP_LOGE(TAG, "Start failed: hub is not running");
+        return ESP_ERR_INVALID_STATE;
+    }
+    /* Hub handles left by a failed start or stop release must be released first */
+    ret = blufi_bt_release(prov);
+    if (ret != ESP_OK) {
+        /* blufi_bt_release() callees already logged */
+        return ret;
+    }
+
+    ret = esp_bt_hub_client_open("wifi_blufi", &prov->bt_client);
+    if (ret != ESP_OK) {
+        /* esp_bt_hub_client_open() already logged */
+        return ret;
+    }
+    if (prov->device_name && prov->device_name[0] != '\0') {
+        ret = esp_bt_hub_device_name_set(prov->device_name);
+        if (ret != ESP_OK) {
+            /* esp_bt_hub_device_name_set() already logged */
+            goto fail;
+        }
+    }
+#if CONFIG_BT_BLUEDROID_ENABLED
+    ret = esp_bt_hub_gap_subscribe(ESP_BT_HUB_GAP_DOMAIN_BLE, blufi_gap_event_forward, prov, &prov->bt_gap_sub);
+    if (ret != ESP_OK) {
+        /* esp_bt_hub_gap_subscribe() already logged */
+        goto fail;
+    }
+#endif  /* CONFIG_BT_BLUEDROID_ENABLED */
+    ret = esp_bt_hub_le_external_adv_acquire(prov->bt_client, &prov->bt_adv);
+    if (ret != ESP_OK) {
+        /* esp_bt_hub_le_external_adv_acquire() already logged */
+        goto fail;
     }
 
     static esp_blufi_callbacks_t callbacks = {
@@ -892,49 +1049,58 @@ static esp_err_t blufi_start(esp_wifi_service_prov_t base)
         .decrypt_func = blufi_aes_decrypt,
         .checksum_func = blufi_crc_checksum,
     };
-    ESP_RETURN_ON_ERROR(esp_blufi_register_callbacks(&callbacks), TAG, "Start failed: register callbacks");
-#if CONFIG_BT_BLUEDROID_ENABLED
-    ESP_RETURN_ON_ERROR(esp_ble_gap_register_callback(esp_blufi_gap_event_handler), TAG,
-                        "Start failed: register GAP callback");
-    if (prov->device_name && prov->device_name[0] != '\0') {
-        ESP_RETURN_ON_ERROR(esp_ble_gap_set_device_name(prov->device_name), TAG, "Start failed: set device name");
+    ret = esp_blufi_register_callbacks(&callbacks);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Start failed: register BLUFI callbacks %s", esp_err_to_name(ret));
+        goto fail;
     }
-#endif  /* CONFIG_BT_BLUEDROID_ENABLED */
     s_blufi_agent = prov;
-    esp_err_t ret = esp_blufi_profile_init();
+    ret = esp_blufi_profile_init();
     if (ret != ESP_OK) {
         s_blufi_agent = NULL;
-        ESP_LOGE(TAG, "Start failed: profile init");
-        return ret;
+        ESP_LOGE(TAG, "Start failed: profile init %s", esp_err_to_name(ret));
+        goto fail;
     }
     ESP_LOGI(TAG, "BLUFI profile init requested");
 
     blufi_record_wifi_conn_info(prov, BLUFI_INVALID_RSSI, BLUFI_INVALID_REASON);
     prov->started = true;
     return ESP_OK;
+
+fail:
+    blufi_bt_release(prov);
+    return ret;
 }
 
 static esp_err_t blufi_stop(esp_wifi_service_prov_t base)
 {
     wifi_prov_blufi_t *prov = (wifi_prov_blufi_t *)base;
+    esp_err_t ret;
+
     ESP_RETURN_ON_FALSE(prov, ESP_ERR_INVALID_ARG, TAG, "Stop failed: agent is NULL");
     if (!prov->started) {
-        return ESP_OK;
+        return blufi_bt_release(prov);
     }
 
     if (s_blufi_agent == prov) {
         s_blufi_agent = NULL;
+        esp_wifi_service_scan_remove_cb(prov->base.scan_agent, blufi_send_scan_list);
+        esp_blufi_adv_stop();
+        blufi_unregister_event_handlers(prov);
+        blufi_security_deinit(prov);
+        esp_blufi_disconnect();
+        esp_blufi_profile_deinit();
+        esp_blufi_deinit();
+        if (prov->peer_connected) {
+            prov->peer_connected = false;
+            blufi_dispatch_peer(prov, false);
+        }
     }
-    esp_wifi_service_scan_remove_cb(prov->base.scan_agent, blufi_send_scan_list);
-    esp_blufi_adv_stop();
-    blufi_unregister_event_handlers(prov);
-    blufi_security_deinit(prov);
-    esp_blufi_disconnect();
-    esp_blufi_profile_deinit();
-    esp_blufi_deinit();
-    if (prov->peer_connected) {
-        prov->peer_connected = false;
-        blufi_dispatch_peer(prov, false);
+    /* A retry after a failed release must find the agent still started */
+    ret = blufi_bt_release(prov);
+    if (ret != ESP_OK) {
+        /* blufi_bt_release() callees already logged */
+        return ret;
     }
     blufi_dispatch_stopped(prov);
     prov->started = false;
@@ -951,6 +1117,43 @@ static esp_err_t blufi_send(esp_wifi_service_prov_t base, const uint8_t *data, u
     ESP_RETURN_ON_FALSE(blufi->peer_connected, ESP_ERR_INVALID_STATE, TAG,
                         "Send custom data failed: BLUFI peer is not connected");
     return esp_blufi_send_custom_data((uint8_t *)data, data_len);
+}
+
+esp_err_t esp_wifi_service_prov_blufi_hub_prepare(void)
+{
+    esp_bt_hub_state_t state = ESP_BT_HUB_STATE_STOPPED;
+    esp_err_t ret;
+
+    if (esp_bt_hub_state_get(&state) != ESP_OK || state != ESP_BT_HUB_STATE_INITIALIZED) {
+        ESP_LOGE(TAG, "Prepare BLUFI failed: lifecycle is not initialized");
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (s_blufi_hub_prepared) {
+        ESP_LOGE(TAG, "Prepare BLUFI failed: BLUFI is already prepared");
+        return ESP_ERR_INVALID_STATE;
+    }
+    ret = blufi_hub_prepare_native();
+    if (ret == ESP_OK) {
+        s_blufi_hub_prepared = true;
+    }
+    return ret;
+}
+
+esp_err_t esp_wifi_service_prov_blufi_hub_release(void)
+{
+    esp_bt_hub_state_t state = ESP_BT_HUB_STATE_STOPPED;
+
+    if (!s_blufi_hub_prepared) {
+        ESP_LOGE(TAG, "Release BLUFI failed: BLUFI is not prepared");
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (esp_bt_hub_state_get(&state) != ESP_OK || state != ESP_BT_HUB_STATE_INITIALIZED) {
+        ESP_LOGE(TAG, "Release BLUFI failed: hub runtime is not stopped");
+        return ESP_ERR_INVALID_STATE;
+    }
+    blufi_hub_release_native();
+    s_blufi_hub_prepared = false;
+    return ESP_OK;
 }
 
 esp_err_t esp_wifi_service_prov_blufi_create(const esp_wifi_service_prov_blufi_config_t *config,
@@ -984,13 +1187,17 @@ esp_err_t esp_wifi_service_prov_blufi_create(const esp_wifi_service_prov_blufi_c
     return ESP_OK;
 }
 
-void esp_wifi_service_prov_blufi_destroy(esp_wifi_service_prov_t prov)
+esp_err_t esp_wifi_service_prov_blufi_destroy(esp_wifi_service_prov_t prov)
 {
-    if (!prov) {
-        return;
-    }
+    ESP_RETURN_ON_FALSE(prov, ESP_ERR_INVALID_ARG, TAG, "Destroy failed: agent is NULL");
     wifi_prov_blufi_t *blufi = (wifi_prov_blufi_t *)prov;
-    blufi_stop(&blufi->base);
+    esp_err_t ret = blufi_stop(&blufi->base);
+    if (ret != ESP_OK) {
+        /* Keep the instance so the caller can retry the release */
+        ESP_LOGW(TAG, "Destroy 'blufi': stop failed, instance kept");
+        return ret;
+    }
     esp_wifi_service_prov_deinit(&blufi->base);
     heap_caps_free(blufi);
+    return ESP_OK;
 }

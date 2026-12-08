@@ -13,7 +13,7 @@ dependencies:
     version: "~1.0.0-beta1"
     override_path: ../../../../components/esp_cli_service
   espressif/esp_wifi_service:
-    version: ^0.5
+    version: "~1.0.0-beta1"
     override_path: ../../../../components/esp_wifi_service
   espressif/esp_hosted:
     version: ^2.4.2

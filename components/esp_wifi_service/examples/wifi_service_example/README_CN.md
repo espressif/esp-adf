@@ -7,7 +7,7 @@
 
 本例程演示 ADF `esp_wifi_service` 组件的使用方式。例程会创建 Wi-Fi service，将 Wi-Fi profile 加密保存到 NVS，启动配网流程，监听 service 事件，并通过 CLI service 提供 profile 和配网控制命令。
 
-本例程展示了如何在一个基于 ADF service 的应用中组合 `esp_service`、`adf_event_hub`、`esp_config_manager`、HTTP SoftAP 配网、可选 BluFi 配网、profile 存储和网络选择，以及网络质量监测。
+本例程展示了如何在一个基于 ADF service 的应用中组合 `esp_service`、`adf_event_hub`、`esp_config_manager`、HTTP SoftAP 配网、可选 BluFi 配网、可选 Network Provisioning 配网、profile 存储和网络选择，以及网络质量监测。
 
 ### 典型场景
 
@@ -15,8 +15,8 @@
 
 ### 运行机制
 
-1. 初始化 NVS；当启用 BluFi 时，同时初始化 Bluetooth host
-2. 创建 HTTP 配网和可选 BluFi 配网
+1. 初始化 NVS；启用 BluFi 时，初始化 `esp_bt_hub`，准备 BLUFI，再启动 hub 运行时
+2. 创建 HTTP 配网、可选 BluFi 配网和可选 Network Provisioning 配网
 3. 配置加密 NVS 作为 Wi-Fi profile 存储
 4. 配置网络选择触发条件，包括 RSSI、Internet 访问探测、延迟退化和吞吐退化
 5. 创建并启动 `esp_wifi_service`
@@ -60,16 +60,12 @@ cd $ADF_PATH/components/esp_wifi_service/examples/wifi_service_example
 
 ### 项目配置
 
-编译前请先设置目标芯片。例程为 ESP32 和 ESP32-S3 提供了目标相关默认配置：
+HTTP 配网可以在任何能够启用 Wi-Fi Station 和 SoftAP 的 ESP-IDF 目标上编译。BluFi 配网还需要 BLE controller，以及一种 host 的 BLUFI 选项：Bluedroid 的 `BT_BLE_BLUFI_ENABLE`，或 NimBLE 的 `BT_NIMBLE_BLUFI_ENABLE`。不需要经典蓝牙。
+
+编译前设置目标芯片：
 
 ```
-idf.py set-target esp32
-```
-
-或：
-
-```
-idf.py set-target esp32s3
+idf.py set-target <target>
 ```
 
 重要配置项：
@@ -77,13 +73,14 @@ idf.py set-target esp32s3
 - `Wi-Fi Service` → `Provisioning agents` → `Enable HTTP provisioning agent`
 - `Wi-Fi Service` → `Provisioning agents` → `Embed default HTTP provisioning Web UI`
 - `Wi-Fi Service` → `Provisioning agents` → `Enable BLUFI provisioning agent`
+- `Wi-Fi Service` → `Provisioning agents` → `Enable network provisioning agent`：默认使用 SoftAP scheme，需先禁用 `Enable HTTP provisioning agent`；`sdkconfig.defaults.network` 即为该组合
 - `WIFI_SERVICE_SELECTOR_PROBE_ENABLE`：启用 selector HTTP probe monitor。
 - `WIFI_SERVICE_SELECTOR_THROUGHPUT_ENABLE`：启用 selector throughput monitor。
 - `ESP_MCP_ENABLE`：启用共享 MCP server 和 transport。
 - `WIFI_SERVICE_MCP_ENABLE`：编译 Wi-Fi MCP tool 支持，依赖 `ESP_MCP_ENABLE`。
 - `ESP_MCP_TRANSPORT_UART`：通过本例程的 UART transport 暴露 MCP tools。
 
-BluFi 依赖 ESP-IDF Bluetooth 配置。例程中的 `sdkconfig.defaults.esp32` 会启用 Bluedroid BluFi，`sdkconfig.defaults.esp32s3` 会启用 NimBLE BluFi。如果当前目标未启用 Bluetooth，HTTP 配网仍可独立使用。
+BluFi 依赖 `esp_bt_hub` 和 ESP-IDF Bluetooth 配置。例程中的 `sdkconfig.defaults.esp32` 会启用 Bluedroid BluFi，`sdkconfig.defaults.esp32s3` 和 `sdkconfig.defaults.esp32s31` 会启用 NimBLE BluFi。如果当前目标未启用 Bluetooth，HTTP 配网仍可独立使用。
 
 默认 HTTP 配网使用内置 Web UI，并使用 `ESP_SVC_XXXXXX` 形式的配网 SoftAP SSID，其中 `XXXXXX` 来自设备 SoftAP MAC 地址。如需覆盖 AP 名称或密码，可在 `main/app_main.c` 中设置 `http_cfg.softap`，例如：
 
@@ -216,7 +213,15 @@ I (17402) WIFI_SVC_EXAMPLE: Payload: ip=192.168.1.123 netmask=255.255.255.0 gw=1
 
 ### BluFi agent 未创建
 
-只有启用对应 ESP-IDF Bluetooth BluFi 选项时，BluFi 才会被编译进工程。请使用 `idf.py set-target esp32` 或 `idf.py set-target esp32s3` 让目标相关默认配置生效，然后检查 `Wi-Fi Service` 配网菜单和 ESP-IDF Bluetooth 菜单。
+只有启用对应 ESP-IDF Bluetooth BluFi 选项时，BluFi 才会被编译进工程。在 ESP-IDF Bluetooth 菜单中为当前 host 启用 Bluedroid 的 `BT_BLE_BLUFI_ENABLE` 或 NimBLE 的 `BT_NIMBLE_BLUFI_ENABLE`，然后在 `Wi-Fi Service` 配网菜单中确认已启用 `Enable BLUFI provisioning agent`。
+
+### Network agent 未创建
+
+只有在 `Wi-Fi Service` 配网菜单中启用 `Enable network provisioning agent`，该 agent 才会被编译进工程。启用后重新编译烧录，日志会打印 `Start provisioning: agent 'network' started`。
+
+### Bluetooth Hub 初始化失败
+
+日志出现 `Initialize Bluetooth Hub failed` 或 `Prepare BLUFI failed`，日志内容会标明失败的步骤。删除应用中直接调用的 `esp_bt_controller_init()`、`esp_bluedroid_init()` 或 `esp_nimble_init()`，controller 和 host 由 hub 统一管理。在 `esp_bt_hub_init()` 之后、`esp_bt_hub_start()` 之前准备 BLUFI。
 
 ### 找不到配网 SoftAP
 

@@ -28,29 +28,19 @@
 #endif  /* CONFIG_WIFI_SERVICE_MCP_ENABLE */
 #include "esp_wifi.h"
 #include "esp_wifi_service.h"
-#if CONFIG_WIFI_SERVICE_PROV_BLUFI_ENABLE
-#include "esp_blufi.h"
-#include "esp_bt.h"
-#if CONFIG_BT_BLUEDROID_ENABLED
-#include "esp_bt_main.h"
-#include "esp_gap_ble_api.h"
-#elif CONFIG_BT_NIMBLE_ENABLED
-#include "host/ble_hs.h"
-#include "host/util/util.h"
-#include "nimble/nimble_port.h"
-#include "nimble/nimble_port_freertos.h"
-#include "services/gap/ble_svc_gap.h"
-#endif  /* CONFIG_BT_BLUEDROID_ENABLED */
-#endif  /* CONFIG_WIFI_SERVICE_PROV_BLUFI_ENABLE */
 #include "aes/esp_aes.h"
 #include "nvs_flash.h"
 
 #if CONFIG_WIFI_SERVICE_PROV_BLUFI_ENABLE
+#include "esp_bt_hub.h"
 #include "esp_wifi_service_prov_blufi.h"
 #endif  /* CONFIG_WIFI_SERVICE_PROV_BLUFI_ENABLE */
 #if CONFIG_WIFI_SERVICE_PROV_HTTP_ENABLE
 #include "esp_wifi_service_prov_http.h"
 #endif  /* CONFIG_WIFI_SERVICE_PROV_HTTP_ENABLE */
+#if CONFIG_WIFI_SERVICE_PROV_NETWORK_ENABLE
+#include "esp_wifi_service_prov_network.h"
+#endif  /* CONFIG_WIFI_SERVICE_PROV_NETWORK_ENABLE */
 #include "wifi_service_console.h"
 
 static const char *TAG = "WIFI_SVC_EXAMPLE";
@@ -74,7 +64,7 @@ static esp_config_storage_t s_wifi_profile_storage = NULL;
 #define WIFI_SVC_EX_AES_BLOCK_SIZE       (16u)
 #define WIFI_SVC_EX_AES_BLOB_OVERHEAD    (WIFI_SVC_EX_AES_BLOCK_SIZE * 2u)  // IV + worst-case PKCS7 padding
 #define WIFI_SVC_EX_PROFILE_MAX_NUM      (8u)
-#define WIFI_SVC_EX_STA_LISTEN_INTERVAL  (3u)
+#define WIFI_SVC_EX_STA_LISTEN_INTERVAL  (1u)
 
 static esp_err_t wifi_svc_ex_profile_encrypt(void *ctx, const uint8_t *in, size_t in_len, uint8_t *out, size_t out_size, size_t *out_len)
 {
@@ -223,124 +213,60 @@ static const char *wifi_svc_ex_prov_error_type_to_str(esp_wifi_service_prov_erro
     }
 }
 
-#if CONFIG_BT_NIMBLE_ENABLED
-void ble_store_config_init(void);
-
-static void wifi_svc_ex_nimble_host_task(void *param)
-{
-    (void)param;
-    nimble_port_run();
-    nimble_port_freertos_deinit();
-}
-#endif  /* CONFIG_BT_NIMBLE_ENABLED */
-
 static esp_err_t init_bt(const char *device_name)
 {
 #if !CONFIG_WIFI_SERVICE_PROV_BLUFI_ENABLE
     (void)device_name;
     return ESP_OK;
 #else
-    esp_err_t ret = ESP_OK;
-    bool bt_controller_inited = false;
-    bool bt_controller_enabled = false;
-    bool bt_host_inited = false;
-    bool bt_host_enabled = false;
-#if CONFIG_BT_CONTROLLER_ENABLED
-    esp_bt_controller_config_t bt_cfg = BT_CONTROLLER_INIT_CONFIG_DEFAULT();
+    esp_bt_hub_config_t config = ESP_BT_HUB_CONFIG_DEFAULT();
+    esp_bt_hub_state_t state = ESP_BT_HUB_STATE_STOPPED;
+    esp_err_t ret;
 
-    ret = esp_bt_controller_init(&bt_cfg);
+#if CONFIG_WIFI_SERVICE_PROV_BLUFI_BLE_SMP_ENABLE
+    /* The BLUFI GAP handler answers pairing requests itself when SMP is enabled */
+    config.pairing_auto_reply = false;
+#endif  /* CONFIG_WIFI_SERVICE_PROV_BLUFI_BLE_SMP_ENABLE */
+
+    if (device_name &&
+        strlcpy(config.device_name, device_name, sizeof(config.device_name)) >= sizeof(config.device_name)) {
+        ESP_LOGE(TAG, "Initialize Bluetooth Hub failed: device name is too long");
+        return ESP_ERR_INVALID_ARG;
+    }
+    ret = esp_bt_hub_init(&config);
     if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "bt controller init failed: %s", esp_err_to_name(ret));
+        ESP_LOGE(TAG, "Initialize Bluetooth Hub failed: init %s", esp_err_to_name(ret));
+        if (esp_bt_hub_state_get(&state) == ESP_OK && state == ESP_BT_HUB_STATE_FAULT &&
+            esp_bt_hub_deinit() != ESP_OK) {
+            ESP_LOGE(TAG, "Initialize Bluetooth Hub rollback failed: deinit");
+        }
         return ret;
     }
-    bt_controller_inited = true;
-
-    ret = esp_bt_controller_enable(ESP_BT_MODE_BLE);
+    ret = esp_wifi_service_prov_blufi_hub_prepare();
     if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "bt controller enable failed: %s", esp_err_to_name(ret));
+        /* esp_wifi_service_prov_blufi_hub_prepare() already logged */
         goto fail;
     }
-    bt_controller_enabled = true;
-#endif  /* CONFIG_BT_CONTROLLER_ENABLED */
-
-#if CONFIG_BT_BLUEDROID_ENABLED
-    ret = esp_bluedroid_init();
+    ret = esp_bt_hub_start();
     if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "bluedroid init failed: %s", esp_err_to_name(ret));
-        goto fail;
-    }
-    bt_host_inited = true;
-
-    ret = esp_bluedroid_enable();
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "bluedroid enable failed: %s", esp_err_to_name(ret));
-        goto fail;
-    }
-    bt_host_enabled = true;
-    if (device_name) {
-        ret = esp_ble_gap_set_device_name(device_name);
-        if (ret != ESP_OK) {
-            ESP_LOGE(TAG, "set blufi device name failed: %s", esp_err_to_name(ret));
-            goto fail;
+        ESP_LOGE(TAG, "Initialize Bluetooth Hub failed: start %s", esp_err_to_name(ret));
+        if (esp_bt_hub_state_get(&state) == ESP_OK && state == ESP_BT_HUB_STATE_FAULT &&
+            esp_bt_hub_stop() != ESP_OK) {
+            ESP_LOGE(TAG, "Initialize Bluetooth Hub rollback failed: stop");
+            return ret;
         }
-    }
-#elif CONFIG_BT_NIMBLE_ENABLED
-    ret = esp_nimble_init();
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "nimble host init failed: %s", esp_err_to_name(ret));
-        goto fail;
-    }
-
-    ble_hs_cfg.gatts_register_cb = esp_blufi_gatt_svr_register_cb;
-    ble_hs_cfg.store_status_cb   = ble_store_util_status_rr;
-
-    int rc = esp_blufi_gatt_svr_init();
-    if (rc != 0) {
-        ESP_LOGE(TAG, "blufi gatt server init failed: %d", rc);
-        ret = ESP_FAIL;
-        esp_nimble_deinit();
-        goto fail;
-    }
-#if CONFIG_BT_NIMBLE_GAP_SERVICE
-    if (device_name) {
-        rc = ble_svc_gap_device_name_set(device_name);
-        if (rc != 0) {
-            ESP_LOGE(TAG, "set nimble device name failed: %d", rc);
-            ret = ESP_FAIL;
-            esp_nimble_deinit();
-            goto fail;
+        if (esp_wifi_service_prov_blufi_hub_release() != ESP_OK) {
+            ESP_LOGE(TAG, "Initialize Bluetooth Hub rollback failed: release BLUFI");
+            return ret;
         }
-    }
-#endif  /* CONFIG_BT_NIMBLE_GAP_SERVICE */
-    ble_store_config_init();
-    esp_blufi_btc_init();
-
-    ret = esp_nimble_enable(wifi_svc_ex_nimble_host_task);
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "nimble host enable failed: %s", esp_err_to_name(ret));
-        esp_nimble_deinit();
         goto fail;
     }
-#endif  /* CONFIG_BT_BLUEDROID_ENABLED */
     return ESP_OK;
 
 fail:
-#if CONFIG_BT_BLUEDROID_ENABLED
-    if (bt_host_enabled) {
-        esp_bluedroid_disable();
+    if (esp_bt_hub_deinit() != ESP_OK) {
+        ESP_LOGE(TAG, "Initialize Bluetooth Hub rollback failed: deinit");
     }
-    if (bt_host_inited) {
-        esp_bluedroid_deinit();
-    }
-#endif  /* CONFIG_BT_BLUEDROID_ENABLED */
-#if CONFIG_BT_CONTROLLER_ENABLED
-    if (bt_controller_enabled) {
-        esp_bt_controller_disable();
-    }
-    if (bt_controller_inited) {
-        esp_bt_controller_deinit();
-    }
-#endif  /* CONFIG_BT_CONTROLLER_ENABLED */
     return ret;
 #endif  /* !CONFIG_WIFI_SERVICE_PROV_BLUFI_ENABLE */
 }
@@ -609,7 +535,7 @@ static esp_err_t wifi_svc_example_start_mcp(esp_wifi_service_t *wifi_service)
 void app_main(void)
 {
     esp_wifi_service_t *wifi_service = NULL;
-    esp_wifi_service_prov_t agents[2] = {0};
+    esp_wifi_service_prov_t agents[3] = {0};
     size_t agent_count = 0;
     static const char *k_blufi_device_name = "BLUFI_DEVICE";
 
@@ -656,6 +582,22 @@ void app_main(void)
         ESP_LOGW(TAG, "Create agent 'blufi': %s", esp_err_to_name(ret));
     }
 #endif  /* CONFIG_WIFI_SERVICE_PROV_BLUFI_ENABLE */
+#if CONFIG_WIFI_SERVICE_PROV_NETWORK_ENABLE
+    esp_wifi_service_prov_network_config_t network_cfg = {
+        .name = "network",
+        .scheme = ESP_WIFI_SERVICE_PROV_NETWORK_SCHEME_SOFTAP,
+        .security = ESP_WIFI_SERVICE_PROV_NETWORK_SEC_2,
+        .sec2 = {.sec2_username = "wifiprov", .sec2_password = "abcd1234"},
+        .default_priority = 7,
+        .profile_manager = profile_manager,
+    };
+    ret = esp_wifi_service_prov_network_create(&network_cfg, &agents[agent_count]);
+    if (ret == ESP_OK) {
+        ++agent_count;
+    } else {
+        ESP_LOGW(TAG, "Create agent 'network': %s", esp_err_to_name(ret));
+    }
+#endif  /* CONFIG_WIFI_SERVICE_PROV_NETWORK_ENABLE */
 
     /* The following configuration demonstrates a custom selector policy.
      * In actual use, selector_policy can be set to NULL to use the built-in default policy.

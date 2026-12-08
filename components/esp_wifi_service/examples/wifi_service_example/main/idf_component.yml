@@ -1,4 +1,7 @@
 dependencies:
+  espressif/esp_bt_hub:
+    version: "^0.1"
+    override_path: ../../../../esp_bt_hub
   espressif/esp_config_manager:
     version: "~1.0.0-beta1"
     override_path: ../../../../esp_config_manager
@@ -11,3 +14,7 @@ dependencies:
     override_path: ../../../../esp_wifi_service
   espressif/adf_event_hub:
     override_path: ../../../../adf_event_hub
+  espressif/network_provisioning:
+    version: "^1.1.0"
+    rules:
+      - if: "$CONFIG{WIFI_SERVICE_PROV_NETWORK_ENABLE} == True"

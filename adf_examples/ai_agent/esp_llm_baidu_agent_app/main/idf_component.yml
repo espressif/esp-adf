@@ -17,7 +17,7 @@ dependencies:
     version: "~1.0.0-beta1"
     override_path: "../../../../components/esp_service"
   espressif/esp_wifi_service:
-    version: "^0.5.3"
+    version: "~1.0.0-beta1"
     override_path: "../../../../components/esp_wifi_service"
   espressif/esp_video_capture_service:
     version: "~1.0.0-beta1"
