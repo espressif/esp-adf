@@ -1,7 +1,7 @@
 dependencies:
   espressif/esp_extractor_service:
     require: public
-    version: "*"
+    version: "~1.0.0-beta1"
     override_path: "../../../../esp_extractor_service"
   espressif/esp_media_service:
     require: public

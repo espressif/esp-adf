@@ -135,7 +135,7 @@ Notes:
 
 ## MCP Operation Guide
 
-This example can expose muxer setup/control, dummy-src start/stop, and media link/unlink over UART MCP. Muxed bytes never go through MCP; they stay in C via `esp_media_service_link()`.
+This example can expose muxer setup/control, dummy-src start/stop, and media link/unlink over UART MCP. Muxed bytes never go through MCP; they stay in C via `esp_media_service_link()`. In streaming modes a background task in `main/muxer_mcp.c` reads and discards the muxed bytes so the streaming queue never fills up; replace it with your own consumer.
 
 ### 1. Enable component MCP options
 

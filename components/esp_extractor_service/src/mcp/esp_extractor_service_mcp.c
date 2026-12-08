@@ -18,6 +18,7 @@
 #include "esp_extractor_service_err.h"
 #include "esp_extractor_service_mcp.h"
 #include "esp_extractor_service_ops.h"
+#include "esp_extractor_service_priv.h"
 #include "esp_service.h"
 
 static const char *TAG = "EXTRACT_MCP";
@@ -35,7 +36,8 @@ esp_err_t esp_extractor_service_mcp_schema_get(const char **out_schema)
 
 static esp_extractor_service_t *as_extractor(esp_service_t *service)
 {
-    return (esp_extractor_service_t *)service;
+    /* Only cast services created by esp_extractor_service_create(); anything else is rejected. */
+    return extractor_service_is_instance(service) ? (esp_extractor_service_t *)service : NULL;
 }
 
 static esp_err_t write_json_result(cJSON *json, char *result, size_t result_size)
@@ -124,7 +126,9 @@ static bool json_get_optional_uint32(const cJSON *root, const char *name, uint32
         }
         return true;
     }
-    if (!cJSON_IsNumber(item) || !out_value || item->valuedouble < 0 || item->valuedouble > UINT32_MAX) {
+    if (!cJSON_IsNumber(item) || !out_value || item->valuedouble < 0 || item->valuedouble > UINT32_MAX ||
+        item->valuedouble != (double)(uint32_t)item->valuedouble) {
+        /* Reject negative, out-of-range and fractional values instead of truncating them. */
         return false;
     }
     *out_value = (uint32_t)item->valuedouble;

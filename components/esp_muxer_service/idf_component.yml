@@ -1,8 +1,13 @@
-version: "0.5.0~1"
+version: "1.0.0-beta1"
 description: ESP muxer sink service for muxing audio and video into a container for storage/streaming
 url: https://github.com/espressif/esp-adf/tree/master/components/esp_muxer_service
 documentation: "https://github.com/espressif/esp-adf/blob/master/components/esp_muxer_service/README.md"
 issues: "https://github.com/espressif/esp-adf/issues"
+license: "LicenseRef-Espressif-Modified-MIT"
+
+files:
+  exclude:
+    - "test_apps/**/*"
 
 tags:
   - "muxer"
@@ -12,6 +17,8 @@ tags:
   - "adf"
 
 dependencies:
+  idf:
+    version: ">=5.1"
   espressif/esp_service:
     require: public
     version: "~1.0.0-beta1"
@@ -22,7 +29,7 @@ dependencies:
     override_path: "../esp_media_service"
   espressif/esp_muxer:
     require: public
-    version: "~1.2"
+    version: ">=1.2.2"
   espressif/gmf_core:
     require: public
     version: "~1.1"
@@ -31,4 +38,4 @@ dependencies:
     version: "~1.0"
   espressif/cjson:
     require: private
-    version: "*"
+    version: "^1.7.19"

@@ -21,6 +21,7 @@
 #include "esp_media_dummy_service.h"
 #include "esp_media_service.h"
 #include "esp_service.h"
+#include "esp_heap_caps.h"
 
 /** Keep ut object linked when running tests by tag from app_main. */
 void esp_extractor_service_ut_force_link(void)  { }
@@ -28,6 +29,8 @@ void esp_extractor_service_ut_force_link(void)  { }
 #define WAV_DATA_BYTES  (16000 * 2 / 10)  /*!< 100 ms of mono S16 @ 16 kHz */
 #define WAV_SIZE        (44 + WAV_DATA_BYTES)
 #define TEST_RUN_MS     500
+#define LONG_WAV_DATA_BYTES  (16000 * 2)  /*!< 1 s: more than the track queues hold, so EOS is not reached early */
+#define LONG_WAV_SIZE        (44 + LONG_WAV_DATA_BYTES)
 
 #define MEMFS_MOUNT   "/utfs"
 #define MEMFS_FILE    "test.wav"
@@ -279,6 +282,114 @@ static void run_extractor_to_dummy_sink(esp_extractor_service_t *src)
     TEST_ESP_OK(esp_media_dummy_service_destroy(sink));
 }
 
+typedef struct {
+    volatile uint32_t  seek_done;
+    volatile uint32_t  seek_error;
+    volatile uint32_t  eos;
+    volatile uint32_t  error;
+    volatile esp_err_t last_err;
+} ut_events_t;
+
+static ut_events_t s_ut_events;
+
+static void ut_on_event(const adf_event_t *event, void *ctx)
+{
+    (void)ctx;
+    const esp_extractor_service_event_payload_t *p = NULL;
+    if (event->payload != NULL && event->payload_len >= sizeof(*p)) {
+        p = event->payload;
+    }
+    switch (event->event_id) {
+        case ESP_EXTRACTOR_SERVICE_EVENT_SEEK_DONE:
+            s_ut_events.seek_done++;
+            break;
+        case ESP_EXTRACTOR_SERVICE_EVENT_SEEK_ERROR:
+            s_ut_events.seek_error++;
+            break;
+        case ESP_EXTRACTOR_SERVICE_EVENT_EOS:
+            s_ut_events.eos++;
+            break;
+        case ESP_EXTRACTOR_SERVICE_EVENT_ERROR:
+            s_ut_events.last_err = p ? p->err : ESP_FAIL;
+            s_ut_events.error++;
+            break;
+        default:
+            break;
+    }
+}
+
+static esp_extractor_service_t *ut_create_memory_src(const uint8_t *data, int size, bool subscribe)
+{
+    esp_extractor_service_cfg_t cfg = ESP_EXTRACTOR_SERVICE_CFG_DEFAULT();
+    esp_extractor_service_t *svc = NULL;
+    TEST_ESP_OK(esp_extractor_service_create(&cfg, &svc));
+    TEST_ESP_OK(esp_extractor_service_set_extract_mask(svc, ESP_EXTRACT_MASK_AUDIO));
+    TEST_ESP_OK(esp_extractor_service_set_src_data(svc, data, size));
+    if (subscribe) {
+        memset(&s_ut_events, 0, sizeof(s_ut_events));
+        adf_event_subscribe_info_t info = ADF_EVENT_SUBSCRIBE_INFO_DEFAULT();
+        info.handler = ut_on_event;
+        TEST_ESP_OK(esp_service_event_subscribe(ESP_SERVICE_BASE(svc), &info));
+    }
+    return svc;
+}
+
+static void ut_destroy_src(esp_extractor_service_t *svc, bool subscribed)
+{
+    if (subscribed) {
+        (void)esp_service_event_unsubscribe(ESP_SERVICE_BASE(svc), NULL, ADF_EVENT_ANY_ID);
+    }
+    TEST_ESP_OK(esp_media_service_deinit(ESP_SERVICE_BASE(svc)));
+    free(svc);
+}
+
+static bool ut_wait_count(volatile uint32_t *counter, uint32_t min, uint32_t timeout_ms)
+{
+    for (uint32_t waited = 0; *counter < min && waited < timeout_ms; waited += 10) {
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    return *counter >= min;
+}
+
+static uint32_t ut_hammer_seek(esp_extractor_service_t *svc, uint32_t window_ms)
+{
+    uint32_t accepted = 0;
+    TickType_t t0 = xTaskGetTickCount();
+    while ((xTaskGetTickCount() - t0) < pdMS_TO_TICKS(window_ms)) {
+        if (esp_extractor_service_seek(svc, 0) == ESP_OK) {
+            accepted++;
+        }
+    }
+    return accepted;
+}
+
+static bool ut_seek_events_cover(uint32_t base_done, uint32_t base_err, uint32_t accepted, uint32_t timeout_ms)
+{
+    for (uint32_t waited = 0; waited < timeout_ms; waited += 10) {
+        uint32_t got = (s_ut_events.seek_done - base_done) + (s_ut_events.seek_error - base_err);
+        if (got >= accepted) {
+            return true;
+        }
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    uint32_t got = (s_ut_events.seek_done - base_done) + (s_ut_events.seek_error - base_err);
+    return got >= accepted;
+}
+
+typedef struct {
+    esp_extractor_service_t *svc;
+    volatile esp_err_t       stop_ret;
+    volatile uint32_t        done;
+} ut_stop_arg_t;
+
+static void ut_stop_task(void *arg)
+{
+    ut_stop_arg_t *ctx = (ut_stop_arg_t *)arg;
+    ctx->stop_ret = esp_service_stop(ESP_SERVICE_BASE(ctx->svc));
+    ctx->done = 1;
+    vTaskDelete(NULL);
+}
+
 TEST_CASE("extractor service acquires frames from memory wav", "[esp_extractor_service]")
 {
     uint8_t *wav = calloc(1, WAV_SIZE);
@@ -354,5 +465,292 @@ TEST_CASE("extractor service links vfs wav file to dummy sink", "[esp_extractor_
     TEST_ESP_OK(esp_media_service_deinit(ESP_SERVICE_BASE(src)));
     free(src);
     memfs_unmount();
+    free(wav);
+}
+
+TEST_CASE("extractor service survives immediate stop after start", "[esp_extractor_service]")
+{
+    uint8_t *wav = calloc(1, WAV_SIZE);
+    TEST_ASSERT_NOT_NULL(wav);
+    make_wav(wav, WAV_SIZE, WAV_DATA_BYTES);
+    esp_extractor_service_t *svc = ut_create_memory_src(wav, WAV_SIZE, false);
+
+    /* Warm-up cycle so lazily created objects do not count as leaks. */
+    TEST_ESP_OK(esp_service_start(ESP_SERVICE_BASE(svc)));
+    TEST_ESP_OK(esp_service_stop(ESP_SERVICE_BASE(svc)));
+    size_t free_before = heap_caps_get_free_size(MALLOC_CAP_8BIT);
+
+    /* Run above the worker priority on the worker core for half of the cycles so stop
+     * runs before the worker was ever scheduled: stop must still join it. */
+    UBaseType_t prio = uxTaskPriorityGet(NULL);
+    for (int i = 0; i < 50; i++) {
+        if (i & 1) {
+            vTaskPrioritySet(NULL, configMAX_PRIORITIES - 2);
+        }
+        TEST_ESP_OK(esp_service_start(ESP_SERVICE_BASE(svc)));
+        TEST_ESP_OK(esp_service_stop(ESP_SERVICE_BASE(svc)));
+        vTaskPrioritySet(NULL, prio);
+    }
+    vTaskDelay(pdMS_TO_TICKS(50));
+    size_t free_after = heap_caps_get_free_size(MALLOC_CAP_8BIT);
+    /* One leaked extractor pool alone is ESP_EXTRACTOR_SERVICE_DEFAULT_POOL_SIZE. */
+    TEST_ASSERT_LESS_THAN(4096, (free_before > free_after) ? (free_before - free_after) : 0);
+
+    ut_destroy_src(svc, false);
+    free(wav);
+}
+
+TEST_CASE("extractor service rejects seek after eos", "[esp_extractor_service]")
+{
+    uint8_t *wav = calloc(1, WAV_SIZE);
+    TEST_ASSERT_NOT_NULL(wav);
+    make_wav(wav, WAV_SIZE, WAV_DATA_BYTES);
+    esp_extractor_service_t *svc = ut_create_memory_src(wav, WAV_SIZE, true);
+    TEST_ESP_OK(esp_extractor_service_set_auto_loop(svc, false));
+    TEST_ESP_OK(esp_service_start(ESP_SERVICE_BASE(svc)));
+
+    esp_media_provider_t provider = {0};
+    TEST_ESP_OK(esp_media_service_get_provider(ESP_SERVICE_BASE(svc), ESP_MEDIA_DEFAULT_STREAM, &provider));
+    bool got_eos = false;
+    for (int i = 0; i < 64 && !got_eos; i++) {
+        esp_media_frame_t frame = {0};
+        TEST_ESP_OK(esp_media_provider_acquire_frame(&provider, &frame, 2000));
+        got_eos = (frame.flags & ESP_MEDIA_FRAME_FLAG_EOS) != 0;
+        TEST_ESP_OK(esp_media_provider_release_frame(&provider, &frame));
+    }
+    TEST_ASSERT_TRUE(got_eos);
+    TEST_ASSERT_TRUE(ut_wait_count(&s_ut_events.eos, 1, 1000));
+    /* Seek as soon as EOS is visible. ESP_OK must still produce SEEK_DONE or SEEK_ERROR. */
+    uint32_t base_done = s_ut_events.seek_done;
+    uint32_t base_err = s_ut_events.seek_error;
+    uint32_t accepted = ut_hammer_seek(svc, 30);
+    TEST_ASSERT_TRUE(ut_seek_events_cover(base_done, base_err, accepted, 2000));
+    /* A seek accepted before the worker left restarts the clip. Let that play out. */
+    vTaskDelay(pdMS_TO_TICKS(400));
+
+    /* Worker has ended: the request must be rejected instead of being queued forever. */
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, esp_extractor_service_seek(svc, 0));
+    TEST_ASSERT_EQUAL(0, s_ut_events.error);
+
+    TEST_ESP_OK(esp_service_stop(ESP_SERVICE_BASE(svc)));
+    ut_destroy_src(svc, true);
+    free(wav);
+}
+
+TEST_CASE("extractor service seek waits until a held frame is released", "[esp_extractor_service]")
+{
+    uint8_t *wav = calloc(1, LONG_WAV_SIZE);
+    TEST_ASSERT_NOT_NULL(wav);
+    make_wav(wav, LONG_WAV_SIZE, LONG_WAV_DATA_BYTES);
+    esp_extractor_service_t *svc = ut_create_memory_src(wav, LONG_WAV_SIZE, true);
+    /* No auto loop: every SEEK_DONE observed below comes from the explicit seek. */
+    TEST_ESP_OK(esp_extractor_service_set_auto_loop(svc, false));
+    TEST_ESP_OK(esp_service_start(ESP_SERVICE_BASE(svc)));
+
+    esp_media_provider_t provider = {0};
+    TEST_ESP_OK(esp_media_service_get_provider(ESP_SERVICE_BASE(svc), ESP_MEDIA_DEFAULT_STREAM, &provider));
+    esp_media_frame_t frame = {0};
+    TEST_ESP_OK(esp_media_provider_acquire_frame(&provider, &frame, 2000));
+    /* Seek aborts extracted data and waits for this frame. Release it first. */
+    TEST_ESP_OK(esp_media_provider_release_frame(&provider, &frame));
+    TEST_ESP_OK(esp_extractor_service_seek(svc, 0));
+    TEST_ASSERT_TRUE(ut_wait_count(&s_ut_events.seek_done, 1, 2000));
+    TEST_ASSERT_EQUAL(0, s_ut_events.seek_error);
+
+    TEST_ESP_OK(esp_service_stop(ESP_SERVICE_BASE(svc)));
+    ut_destroy_src(svc, true);
+    free(wav);
+}
+
+TEST_CASE("extractor service stop keeps track abort when seek is in flight", "[esp_extractor_service]")
+{
+    uint8_t *wav = calloc(1, LONG_WAV_SIZE);
+    TEST_ASSERT_NOT_NULL(wav);
+    make_wav(wav, LONG_WAV_SIZE, LONG_WAV_DATA_BYTES);
+    esp_extractor_service_t *svc = ut_create_memory_src(wav, LONG_WAV_SIZE, true);
+    TEST_ESP_OK(esp_extractor_service_set_auto_loop(svc, false));
+    TEST_ESP_OK(esp_service_start(ESP_SERVICE_BASE(svc)));
+
+    esp_media_provider_t provider = {0};
+    TEST_ESP_OK(esp_media_service_get_provider(ESP_SERVICE_BASE(svc), ESP_MEDIA_DEFAULT_STREAM, &provider));
+    esp_media_frame_t frame = {0};
+    TEST_ESP_OK(esp_media_provider_acquire_frame(&provider, &frame, 2000));
+    TEST_ESP_OK(esp_media_provider_release_frame(&provider, &frame));
+    TEST_ESP_OK(esp_extractor_service_seek(svc, 0));
+
+    /* Stop joins the worker. Seek already aborted extracted data on this thread. */
+    ut_stop_arg_t stop_arg = {
+        .svc = svc,
+        .stop_ret = ESP_FAIL,
+        .done = 0,
+    };
+    TEST_ASSERT_EQUAL(pdPASS, xTaskCreate(ut_stop_task, "ut_stop", 4096, &stop_arg, uxTaskPriorityGet(NULL), NULL));
+    TEST_ASSERT_TRUE(ut_wait_count(&stop_arg.done, 1, 3000));
+    TEST_ESP_OK(stop_arg.stop_ret);
+
+    esp_err_t acq = esp_media_provider_acquire_frame(&provider, &frame, 0);
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, acq);
+
+    ut_destroy_src(svc, true);
+    free(wav);
+}
+
+TEST_CASE("extractor service reports error event on invalid input", "[esp_extractor_service]")
+{
+    const int size = 512;
+    uint8_t *junk = malloc(size);
+    TEST_ASSERT_NOT_NULL(junk);
+    memset(junk, 0xA5, size);
+    esp_extractor_service_t *svc = ut_create_memory_src(junk, size, true);
+    TEST_ESP_OK(esp_service_start(ESP_SERVICE_BASE(svc)));
+
+    TEST_ASSERT_TRUE(ut_wait_count(&s_ut_events.error, 1, 3000));
+    TEST_ASSERT_NOT_EQUAL(ESP_OK, s_ut_events.last_err);
+    uint32_t base_done = s_ut_events.seek_done;
+    uint32_t base_err = s_ut_events.seek_error;
+    uint32_t accepted = ut_hammer_seek(svc, 30);
+    TEST_ASSERT_TRUE(ut_seek_events_cover(base_done, base_err, accepted, 2000));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, esp_extractor_service_seek(svc, 0));
+
+    TEST_ESP_OK(esp_service_stop(ESP_SERVICE_BASE(svc)));
+    ut_destroy_src(svc, true);
+    free(junk);
+}
+
+TEST_CASE("extractor service seek during open failure does not crash", "[esp_extractor_service]")
+{
+    const int size = 512;
+    uint8_t *junk = malloc(size);
+    TEST_ASSERT_NOT_NULL(junk);
+    memset(junk, 0xA5, size);
+    esp_extractor_service_t *svc = ut_create_memory_src(junk, size, true);
+    TEST_ESP_OK(esp_service_start(ESP_SERVICE_BASE(svc)));
+    /* Open fails before the read loop. Seek overlaps that exit and the following stop. */
+    (void)ut_hammer_seek(svc, 50);
+    TEST_ASSERT_TRUE(ut_wait_count(&s_ut_events.error, 1, 3000));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, esp_extractor_service_seek(svc, 0));
+    TEST_ESP_OK(esp_service_stop(ESP_SERVICE_BASE(svc)));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, esp_extractor_service_seek(svc, 0));
+    ut_destroy_src(svc, true);
+    free(junk);
+}
+
+TEST_CASE("extractor service repeated seek and stop keeps the track aborted", "[esp_extractor_service]")
+{
+    /* Longer than the track queues, so the worker is still reading when seek runs. */
+    uint8_t *wav = calloc(1, LONG_WAV_SIZE);
+    TEST_ASSERT_NOT_NULL(wav);
+    make_wav(wav, LONG_WAV_SIZE, LONG_WAV_DATA_BYTES);
+    esp_extractor_service_t *svc = ut_create_memory_src(wav, LONG_WAV_SIZE, false);
+    TEST_ESP_OK(esp_extractor_service_set_auto_loop(svc, false));
+    esp_media_provider_t provider = {0};
+    TEST_ESP_OK(esp_media_service_get_provider(ESP_SERVICE_BASE(svc), ESP_MEDIA_DEFAULT_STREAM, &provider));
+
+    for (int n = 0; n < 4; n++) {
+        TEST_ESP_OK(esp_service_start(ESP_SERVICE_BASE(svc)));
+        esp_media_frame_t frame = {0};
+        TEST_ESP_OK(esp_media_provider_acquire_frame(&provider, &frame, 2000));
+        TEST_ESP_OK(esp_media_provider_release_frame(&provider, &frame));
+        TEST_ESP_OK(esp_extractor_service_seek(svc, 0));
+        ut_stop_arg_t stop_arg = {
+            .svc = svc,
+            .stop_ret = ESP_FAIL,
+            .done = 0,
+        };
+        TEST_ASSERT_EQUAL(pdPASS, xTaskCreate(ut_stop_task, "ut_stop", 4096, &stop_arg,
+                                               uxTaskPriorityGet(NULL), NULL));
+        TEST_ASSERT_TRUE(ut_wait_count(&stop_arg.done, 1, 3000));
+        TEST_ESP_OK(stop_arg.stop_ret);
+        esp_err_t acq = esp_media_provider_acquire_frame(&provider, &frame, 0);
+        TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, acq);
+    }
+
+    ut_destroy_src(svc, true);
+    free(wav);
+}
+
+TEST_CASE("extractor service auto loop seeks without a track eos", "[esp_extractor_service]")
+{
+    uint8_t *wav = calloc(1, WAV_SIZE);
+    TEST_ASSERT_NOT_NULL(wav);
+    make_wav(wav, WAV_SIZE, WAV_DATA_BYTES);
+    esp_extractor_service_t *svc = ut_create_memory_src(wav, WAV_SIZE, true);
+    TEST_ESP_OK(esp_extractor_service_set_auto_loop(svc, true));
+    TEST_ESP_OK(esp_service_start(ESP_SERVICE_BASE(svc)));
+
+    esp_media_provider_t provider = {0};
+    TEST_ESP_OK(esp_media_service_get_provider(ESP_SERVICE_BASE(svc), ESP_MEDIA_DEFAULT_STREAM, &provider));
+    int frames = 0;
+    bool saw_eos = false;
+    TickType_t t0 = xTaskGetTickCount();
+    while ((xTaskGetTickCount() - t0) < pdMS_TO_TICKS(400)) {
+        esp_media_frame_t frame = {0};
+        if (esp_media_provider_acquire_frame(&provider, &frame, 200) != ESP_OK) {
+            continue;
+        }
+        frames++;
+        if ((frame.flags & ESP_MEDIA_FRAME_FLAG_EOS) != 0) {
+            saw_eos = true;
+        }
+        TEST_ESP_OK(esp_media_provider_release_frame(&provider, &frame));
+    }
+    TEST_ASSERT_GREATER_THAN(1, frames);
+    TEST_ASSERT_FALSE(saw_eos);
+    TEST_ASSERT_GREATER_OR_EQUAL(1, s_ut_events.eos);
+    /* The worker is still in the loop, so seek is accepted instead of INVALID_STATE. */
+    TEST_ESP_OK(esp_extractor_service_seek(svc, 0));
+
+    TEST_ESP_OK(esp_service_stop(ESP_SERVICE_BASE(svc)));
+    ut_destroy_src(svc, true);
+    free(wav);
+}
+
+typedef struct {
+    esp_extractor_service_t *svc;
+    volatile esp_err_t       seek_ret;
+    volatile uint32_t        done;
+} ut_low_seek_arg_t;
+
+static void ut_low_seek_task(void *arg)
+{
+    ut_low_seek_arg_t *ctx = (ut_low_seek_arg_t *)arg;
+    ctx->seek_ret = esp_extractor_service_seek(ctx->svc, 0);
+    ctx->done = 1;
+    vTaskDelete(NULL);
+}
+
+TEST_CASE("extractor service seek from a lower priority task still yields frames", "[esp_extractor_service]")
+{
+    uint8_t *wav = calloc(1, LONG_WAV_SIZE);
+    TEST_ASSERT_NOT_NULL(wav);
+    make_wav(wav, LONG_WAV_SIZE, LONG_WAV_DATA_BYTES);
+    esp_extractor_service_t *svc = ut_create_memory_src(wav, LONG_WAV_SIZE, true);
+    TEST_ESP_OK(esp_extractor_service_set_auto_loop(svc, false));
+    TEST_ESP_OK(esp_service_start(ESP_SERVICE_BASE(svc)));
+
+    esp_media_provider_t provider = {0};
+    TEST_ESP_OK(esp_media_service_get_provider(ESP_SERVICE_BASE(svc), ESP_MEDIA_DEFAULT_STREAM, &provider));
+    esp_media_frame_t frame = {0};
+    TEST_ESP_OK(esp_media_provider_acquire_frame(&provider, &frame, 2000));
+    TEST_ESP_OK(esp_media_provider_release_frame(&provider, &frame));
+
+    uint32_t base_done = s_ut_events.seek_done;
+    ut_low_seek_arg_t seek_arg = {
+        .svc = svc,
+        .seek_ret = ESP_FAIL,
+        .done = 0,
+    };
+    /* Below extractor_src so the worker can run between abort and the queued seek. */
+    TEST_ASSERT_EQUAL(pdPASS, xTaskCreate(ut_low_seek_task, "ut_seek", 4096, &seek_arg, 1, NULL));
+    TEST_ASSERT_TRUE(ut_wait_count(&seek_arg.done, 1, 3000));
+    TEST_ESP_OK(seek_arg.seek_ret);
+    TEST_ASSERT_TRUE(ut_wait_count(&s_ut_events.seek_done, base_done + 1, 2000));
+
+    esp_err_t acq = esp_media_provider_acquire_frame(&provider, &frame, 2000);
+    TEST_ASSERT_EQUAL(ESP_OK, acq);
+    TEST_ESP_OK(esp_media_provider_release_frame(&provider, &frame));
+
+    TEST_ESP_OK(esp_service_stop(ESP_SERVICE_BASE(svc)));
+    ut_destroy_src(svc, true);
     free(wav);
 }

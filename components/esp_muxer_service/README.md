@@ -9,12 +9,12 @@ The returned handle is a standard media service built on `esp_media_service` / `
 
 Typical products: record capture or extracted A/V to SD, produce a live TS/FLV byte stream for a custom sender, or keep a file while also pushing muxed packets.
 
-## Advantanges
+## Advantages
 
 - **Build the app from services, not muxer internals.** Create the muxer, `setup()` the container and mode, `esp_media_service_link()` a source, start muxer then source. The same few calls work for recording, live mux, or both.
 - **Plug in any source.** Link [`esp_audio_capture_service`](../esp_audio_capture_service/README.md), [`esp_video_capture_service`](../esp_video_capture_service/README.md), [`esp_extractor_service`](../esp_extractor_service/README.md), a dummy source, or any other `esp_media_service` SRC. Frames move in-process; the application does not copy or re-timestamp them.
 - **Storage is a path, not a file writer.** Set `storage_dir` or `set_storage_url()`. The service infers the container from a known extension, auto-creates directories (maximum depth 2), and can slice by duration.
-- **Live mux without a second pipeline.** `STREAMING_ONLY` or `BOTH` exposes muxed container bytes through `acquire` / `read` / `release` (not `esp_media_frame_t`) for TS / FLV and other streaming-capable types.
+- **Live mux without a second pipeline.** `STREAMING_ONLY` or `BOTH` exposes muxed container bytes through `acquire` / `read` / `release` (not `esp_media_frame_t`). Only TS and FLV support streaming.
 - **One mode switch covers product variants.** `STORAGE_ONLY` / `STREAMING_ONLY` / `BOTH` share the same setup struct — no separate “record” vs “stream” code paths.
 - **Keep the firmware small.** `esp_muxer_register_default()` only pulls in containers still enabled under **ESP_Muxer Configuration** in menuconfig. Turn off unused types to cut flash (see [Optimization](#optimization)).
 
@@ -40,8 +40,8 @@ flowchart LR
 Short rules:
 
 - The muxer never acts as a media source. Muxed bytes are container packets, not `esp_media_frame_t`
-- Link a source that already produces elementary AAC / H264 (or other mapped codecs) before start
-- Start the muxer **before** the source so the first frames are not dropped
+- Link a source of elementary AAC / H264 (or other mapped codecs). It may publish tracks after the muxer starts, and every stream must be published before the first frame
+- Start the muxer **before** the source. A frame that arrives before its stream is added is not written
 - Streaming APIs are valid only in `STREAMING_ONLY` or `BOTH` after start
 
 ## Call Sequence
@@ -116,12 +116,14 @@ Applied through `esp_muxer_service_setup_t` while stopped:
 | --- | --- |
 | `muxer_type` | Container type (`ESP_MUXER_TYPE_TS` by default) |
 | `storage_dir` | Directory for sliced files; `NULL` disables storage unless a URL is set |
-| `slice_duration` | Slice length in ms; `0` uses the muxer default |
+| `slice_duration` | Slice length in ms; `0` means 5 minutes |
 | `ram_cache_size` | File-write RAM cache; `0` uses default |
 | `streaming_cache_size` | Streaming queue cache; `0` uses default |
 | `mode` | `STORAGE_ONLY` / `STREAMING_ONLY` / `BOTH` |
 
-`esp_muxer_service_set_storage_url()` overrides the next file path and can change `muxer_type` from the extension (for example `.mp4`, `.ts`, `.flv`).
+`esp_muxer_service_set_storage_url()` takes precedence over `storage_dir` and names every slice of every session until it is cleared with `NULL`: the first slice uses the URL as is, slice N inserts `_N` before the file name extension. While storage is enabled, a recognized extension in the file name (for example `.mp4`, `.ts`, `.flv`) decides `muxer_type`, also over a later `esp_muxer_service_setup()`. In `STREAMING_ONLY` mode the URL is ignored and `storage_dir` is not created.
+
+Without a URL, files are `muxed_<slice>.<ext>` and the slice index starts again at 0 on every start, so the next recording overwrites the previous files. Stop the service and call `esp_muxer_service_set_storage_url()` with a new path (for example `/sdcard/muxed/clip-2.ts`) before the next start to keep each recording. The call is valid only while stopped.
 
 ## Runtime Operations
 
@@ -140,7 +142,7 @@ Install `esp_service_scheduler_set_cb()` and match:
 - Service name: prefix of create `name` (default `esp_muxer_service`; MCP in the example uses `esp_muxer_service_mcp`)
 - Thread name: `ESP_MUXER_SCHED_TASK` (`muxer_sink`)
 
-Default worker: stack 6144, priority 10, no core affinity. Match `service_name` with `strncmp(..., ESP_MUXER_SERVICE_NAME, ...)` so both the default instance and a `_mcp` suffix share the same `muxer_sink` settings.
+Default worker: stack 6144, priority 10, pinned to core 0. The worker is always pinned: a scheduler `core_id` below 0 (no affinity) is mapped to core 0. Match `service_name` with `strncmp(..., ESP_MUXER_SERVICE_NAME, ...)` so both the default instance and a `_mcp` suffix share the same `muxer_sink` settings.
 
 ## Optimization
 
@@ -178,8 +180,11 @@ Also:
 ## Points Of Attention
 
 - Setup and `set_storage_url` are rejected while running (`ESP_ERR_INVALID_STATE`)
+- Start fails with `ESP_ERR_INVALID_STATE` when no source is linked
 - Streaming read APIs fail if the mode is storage-only
-- Not every container supports streaming; use a streaming-capable type such as TS / FLV for `STREAMING_ONLY` / `BOTH`
+- Only TS and FLV support streaming. `STREAMING_ONLY` / `BOTH` with any other type, including MP4, is rejected by setup and start (`ESP_ERR_NOT_SUPPORTED`)
+- Every `add_*_stream` finishes before the first `add_*_packet`. A track published after start is still added when that happens before any packet is written. A track that appears after the first packet is not added, and its frames are not written. Changing or removing a stream is not supported: stop, change the source, and start again. Frames for a track the source drops are not written
+- Read with a too small buffer returns `ESP_ERR_INVALID_SIZE` and keeps the block for the next read; release without a prior acquire returns `ESP_ERR_INVALID_STATE`
 - Do not feed muxed container bytes into RTMP/RTSP sinks; those services consume elementary frames. Record and live-push from the **same source** instead
 - Always release acquired streaming buffers before stop / deinit
 - File storage needs a mounted filesystem (typically SD via `esp_board_manager`)

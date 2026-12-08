@@ -229,6 +229,10 @@ TEST_APPS:
     board:
       esp32s3:
         - ESP32_S3_KORVO2_V3: v5.5-${LATEST_IDF_VERSION}
+  - app_dir: components/esp_live_photo/test_apps
+    board:
+      esp32s3:
+        - ESP32_S3_KORVO2_V3: v5.5-${LATEST_IDF_VERSION}
   - app_dir: components/esp_audio_player_service/test_apps
     board:
       esp32s3:

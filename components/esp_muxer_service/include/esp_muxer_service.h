@@ -49,6 +49,19 @@ typedef struct esp_muxer_service esp_muxer_service_t;
  *         Call esp_media_service_deinit() from the owner task and free only
  *         after ESP_OK. Any failure retains the handle for teardown retry.
  *         Do not deinitialize from callbacks or while external callers run.
+ *
+ *         Track parameters come from the linked source. esp_muxer requires every
+ *         add_*_stream to finish before the first add_*_packet. A track published
+ *         after start is accepted when it arrives before any packet is written, so a
+ *         source that publishes tracks from its worker can still be started second.
+ *         A track that appears after the first packet is not added, and its frames
+ *         are not written. Updating or removing a stream is not supported: stop,
+ *         change the source, then start again. A track the source drops simply stops
+ *         producing frames. Streams already opened stay as they are.
+ *         Track info has no codec specific data, so no SPS/PPS (H264) or AudioSpecificConfig
+ *         (AAC without ADTS) is passed to the muxer: feed H264 with in-band SPS/PPS and AAC
+ *         with ADTS headers. A frame rate that does not fit the muxer stream info is rejected
+ *         instead of being truncated.
  */
 typedef struct {
     const char *name;  /*!< Service name, NULL uses ESP_MUXER_SERVICE_NAME */
@@ -61,6 +74,7 @@ typedef struct {
  *         create -> setup / set_storage_url -> esp_media_service_link()
  *         -> esp_service_start() -> optional streaming read -> esp_service_stop()
  *         -> unlink -> esp_media_service_deinit() -> free() only after ESP_OK.
+ *         esp_service_start() fails with ESP_ERR_INVALID_STATE when no source is linked.
  *
  * @param[in]   cfg          Create configuration; NULL is invalid
  * @param[out]  out_service  Receives the created service handle

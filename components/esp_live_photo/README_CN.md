@@ -93,7 +93,8 @@ Live Photo 文件在 **`esp_muxer`**（创建 / 写入）与 **`esp_extractor`**
 针对 **JPEG 封面**，可使用：
 
 - **`esp_live_photo_muxer_set_cover_jpeg`** — 封装时设置封面图
-- **`esp_live_photo_extractor_read_cover_frame`** — 将封面作为独立图像帧读出
+- **`esp_live_photo_extractor_read_cover_frame`** — 取走 parse 时已载入内存池的封面。
+  调用者未取走时，下一次读取音视频帧或 close 会把这块内存释放回池
 
 完整流程请参考示例 [live_photo_capture](examples/live_photo_capture/README_CN.md)。
 

@@ -7,11 +7,13 @@
 
 #pragma once
 
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
+#include "freertos/semphr.h"
 
 #include "esp_extractor_service.h"
 #include "esp_gmf_io.h"
@@ -79,13 +81,17 @@ struct esp_extractor_service {
     esp_media_provider_t            provider;                      /*!< Provider exposed via get_provider */
     extractor_track_slot_t          tracks[EXTRACTOR_MAX_TRACKS];  /*!< Fast lookup for published tracks */
     uint8_t                         track_count;                   /*!< Number of valid entries in tracks[] */
-    _Atomic(esp_extractor_handle_t) extractor;                     /*!< Published after open; retained until task exit */
+    _Atomic(esp_extractor_handle_t) extractor;                     /*!< Closed by on_stop after the worker exits */
     media_lib_thread_handle_t       task;                          /*!< Extractor worker thread */
     QueueHandle_t                   cmd_queue;                     /*!< Seek / stop commands for extractor task */
     bool                            auto_loop;                     /*!< On EOS: seek 0 and continue when true */
     uint32_t                        loop_count;                    /*!< Completed play-throughs this start */
     _Atomic bool                    task_stop;                     /*!< Set to request worker exit */
-    _Atomic bool                    task_running;                  /*!< True while worker is alive */
+    SemaphoreHandle_t               abort_lock;                    /*!< Pairs task_stop with clear_abort */
+    _Atomic bool                    task_running;                  /*!< True while the worker thread is alive */
+    _Atomic bool                    seek_open;                     /*!< True until the worker's last command drain */
+    _Atomic unsigned                seek_claims;                   /*!< Seek calls between the open check and enqueue */
+    _Atomic bool                    paused;                        /*!< Worker stops reading while true */
 #ifdef  CONFIG_ESP_EXTRACTOR_SERVICE_HLS_SUPPORT
     esp_hls_extractor_cfg_t *hls_cfg;  /*!< HLS helper config when URL is a playlist */
 #endif                                 /* CONFIG_ESP_EXTRACTOR_SERVICE_HLS_SUPPORT */
@@ -99,6 +105,11 @@ struct esp_extractor_service {
  * @brief  Map esp_extractor error codes to esp_err_t
  */
 esp_err_t extractor_err_to_esp(esp_extractor_err_t err);
+
+/**
+ * @brief  Check that a base service pointer was created by esp_extractor_service_create()
+ */
+bool extractor_service_is_instance(const esp_service_t *service);
 
 /**
  * @brief  Fill media_lib thread config from esp_service_scheduler

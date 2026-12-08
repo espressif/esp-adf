@@ -13,7 +13,8 @@ idf_component_register(
     SRCS ${srcs}
     INCLUDE_DIRS "include"
     PRIV_INCLUDE_DIRS "private_inc"
-    EMBED_FILES ${embed_files}
+    # TXT embedding appends a NUL so the schema can be used as a C string (cJSON_Parse)
+    EMBED_TXTFILES ${embed_files}
 )
 
 idf_component_optional_requires(PRIVATE json)

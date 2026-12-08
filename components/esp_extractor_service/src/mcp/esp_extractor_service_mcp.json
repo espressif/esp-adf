@@ -21,7 +21,9 @@
       "properties": {
         "out_pool_size": {
           "type": "integer",
-          "description": "Pool size in bytes"
+          "minimum": 0,
+          "maximum": 8388608,
+          "description": "Pool size in bytes (0 = default 65536, max 8388608)"
         }
       },
       "required": ["out_pool_size"]
@@ -29,7 +31,7 @@
   },
   {
     "name": "esp_extractor_service_set_url",
-    "description": "Set the input URL or file path while stopped",
+    "description": "Set the input URL or file path while stopped; any local path or network URL reachable by the device is accepted, so expose this tool only to trusted MCP clients",
     "inputSchema": {
       "type": "object",
       "properties": {

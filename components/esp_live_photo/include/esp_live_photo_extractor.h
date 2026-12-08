@@ -41,10 +41,14 @@ esp_extractor_err_t esp_live_photo_extractor_register(void);
 esp_extractor_err_t esp_live_photo_extractor_unregister(void);
 
 /**
- * @brief  Read cover JPEG as extractor frame from output pool
+ * @brief  Take the cover JPEG that parse already loaded into the output pool
  *
- * @note  The cover frame is stored in extractor pool like audio and video frame
- *        User need call `esp_extractor_release_frame` when frame unused anymore
+ * @note  Parse copies the cover JPEG into the extractor output pool once. This call returns that buffer
+ *        directly: no second copy and no extra file read. The caller owns it and must call
+ *        `esp_extractor_release_frame` when finished.
+ *        The extractor still owns the buffer until this call. `esp_extractor_read_frame` and
+ *        `esp_extractor_close` release it back to the pool when the caller has not taken it.
+ *        A cover read after that release loads the JPEG again. The output pool must be larger than the cover.
  *
  * @param[in]   extractor  Extractor handle
  * @param[out]  cover      Output frame information

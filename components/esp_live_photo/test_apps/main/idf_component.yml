@@ -1,0 +1,3 @@
+dependencies:
+  esp_live_photo:
+    path: ../..

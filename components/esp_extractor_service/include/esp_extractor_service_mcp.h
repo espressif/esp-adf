@@ -37,7 +37,7 @@ esp_err_t esp_extractor_service_mcp_schema_get(const char **out_schema);
  *
  * @return
  *       - ESP_OK                 On success
- *       - ESP_ERR_INVALID_ARG    Invalid arguments
+ *       - ESP_ERR_INVALID_ARG    Invalid arguments, or service was not created by esp_extractor_service_create()
  *       - ESP_ERR_NOT_SUPPORTED  Unknown tool name
  *       - Other                  Error from the underlying extractor API
  */

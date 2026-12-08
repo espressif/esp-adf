@@ -92,7 +92,12 @@ static esp_err_t drain_streaming(esp_muxer_service_t *muxer, uint32_t duration_m
         size_t size = sizeof(buffer);
         esp_err_t ret = esp_muxer_service_read_streaming_data(muxer, buffer, &size,
                                                               MUXER_EXAMPLE_STREAM_TIMEOUT);
-        if (ret == ESP_ERR_TIMEOUT || ret == ESP_ERR_INVALID_STATE) {
+        if (ret == ESP_ERR_TIMEOUT) {
+            continue;
+        }
+        if (ret == ESP_ERR_INVALID_STATE) {
+            /* Queue woken or not ready: this returns at once, so back off instead of spinning */
+            vTaskDelay(pdMS_TO_TICKS(MUXER_EXAMPLE_RETRY_MS));
             continue;
         }
         if (ret != ESP_OK) {

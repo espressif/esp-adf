@@ -1,6 +1,15 @@
 # Changelog
 
-## Unreleased
+## v1.0.0-beta1
+
+### Bugfix
+
+- A seek that loses the race with worker exit no longer aborts frames already extracted
+- That seek fails its queued command before releasing its claim, so stop cannot free the queue under it
+- Stop and seek share a lock around clearing the track abort, so stop's abort is not cleared after it was requested. The lock is not held across `write_abort`, which waits for unread frames
+- Stop does not wait for an in-flight seek before `esp_extractor_close()`. Close aborts the input, and waiting would stall on unread output
+- Auto loop seeks back to 0 without marking track frames EOS. A seek already queued at EOS runs before any track EOS
+- Seek aborts extracted frames before the seek command is queued, so the worker cannot clear that abort early and leave the new position aborted
 
 ### Changes
 
