@@ -176,9 +176,16 @@ static void uplink_task(void *arg)
                 &path->up.provider, &frame,
                 CONFIG_ESP_LLM_SERVICE_UPLINK_FRAME_TIMEOUT_MS);
             if (ret == ESP_OK) {
-                if (atomic_load(&service->uplink_send_allowed) &&
-                    esp_llm_uplink_type_enabled(service, path->type) &&
-                    frame.data != NULL && frame.size > 0) {
+                bool frame_matches = (frame.type == path->type) &&
+                                     (path->up.track_id == 0 || frame.track_id == path->up.track_id);
+                if (!frame_matches) {
+                    ESP_LOGD(TAG, "Consume '%s': dropping mismatched frame "
+                                  "(type=%d track_id=%u, expected type=%d track_id=%u)",
+                             name, (int)frame.type, (unsigned)frame.track_id,
+                             (int)path->type, (unsigned)path->up.track_id);
+                } else if (atomic_load(&service->uplink_send_allowed) &&
+                           esp_llm_uplink_type_enabled(service, path->type) &&
+                           frame.data != NULL && frame.size > 0) {
                     esp_err_t send_ret = service->adapter_desc->ops->send_frame(
                         service->adapter_ctx, &frame);
                     if (send_ret != ESP_OK && !uplink_send_recoverable(send_ret)) {
@@ -192,6 +199,15 @@ static void uplink_task(void *arg)
                     ESP_LOGW(TAG, "Consume '%s': release returned %s",
                              name, esp_err_to_name(ret));
                 }
+            } else if (ret == ESP_ERR_INVALID_STATE) {
+                /* Upstream paused (e.g. capture stopped and aborted its providers).
+                   Back off and keep polling so the uplink resumes when the
+                   provider restarts; only up.stop ends this task. */
+                if (atomic_load(&path->up.stop)) {
+                    break;
+                }
+                TickType_t backoff = pdMS_TO_TICKS(CONFIG_ESP_LLM_SERVICE_UPLINK_FRAME_TIMEOUT_MS);
+                vTaskDelay(backoff > 0 ? backoff : 1);
             } else if (ret != ESP_ERR_TIMEOUT) {
                 if (!atomic_load(&path->up.stop)) {
                     uplink_consume_fatal(service, name, "acquire", ret);
@@ -272,6 +288,7 @@ static void reset_downlink(esp_llm_downlink_t *dn)
     uint32_t audio_cache = dn->audio_cache_size;
     uint32_t video_cache = dn->video_cache_size;
     memset(dn, 0, sizeof(*dn));
+    atomic_init(&dn->provider_exported, false);
     dn->audio_cache_size = audio_cache;
     dn->video_cache_size = video_cache;
 }
@@ -422,7 +439,7 @@ esp_err_t esp_llm_media_write(esp_llm_service_t *service, const esp_media_frame_
             ESP_LOGW(TAG, "Write frame: downlink callback returned %s", esp_err_to_name(cb_ret));
         }
     }
-    if (service->downlink.mngr != NULL && service->downlink.provider_exported) {
+    if (service->downlink.mngr != NULL && atomic_load(&service->downlink.provider_exported)) {
         esp_err_t wr_ret = esp_media_track_write_frame(service->downlink.mngr, &out,
                                                        ESP_LLM_MEDIA_WRITE_TIMEOUT_MS);
         if (wr_ret != ESP_OK && wr_ret != ESP_ERR_TIMEOUT) {
@@ -482,9 +499,15 @@ static esp_media_stream_id_t service_downlink_provider_stream(const esp_llm_serv
 static esp_err_t media_get_provider(esp_service_t *base, esp_media_stream_id_t stream,
                                     esp_media_provider_t *out_provider)
 {
-    if (out_provider == NULL) {
-        ESP_LOGE(TAG, "Get provider failed: out_provider is NULL");
+    if (base == NULL || out_provider == NULL) {
+        ESP_LOGE(TAG, "Get provider failed: base or out_provider is NULL");
         return ESP_ERR_INVALID_ARG;
+    }
+    esp_service_state_t state = ESP_SERVICE_STATE_UNINITIALIZED;
+    if (esp_service_get_state(base, &state) != ESP_OK || state != ESP_SERVICE_STATE_INITIALIZED) {
+        ESP_LOGE(TAG, "Get provider failed: service state is %s",
+                 esp_llm_service_state_name(state));
+        return ESP_ERR_INVALID_STATE;
     }
     esp_llm_service_t *service = (esp_llm_service_t *)base;
     esp_llm_media_path_t *path = NULL;
@@ -503,7 +526,7 @@ static esp_err_t media_get_provider(esp_service_t *base, esp_media_stream_id_t s
         return ESP_ERR_INVALID_STATE;
     }
     *out_provider = service->downlink.provider;
-    service->downlink.provider_exported = true;
+    atomic_store(&service->downlink.provider_exported, true);
     return ESP_OK;
 }
 
@@ -515,18 +538,18 @@ static bool track_matches(const esp_media_track_info_t *actual,
     }
     if (actual->type == ESP_MEDIA_TRACK_TYPE_AUDIO) {
         /* 0 bits means "not applicable" for compressed codecs such as G.711/OPUS. */
-        bool bits_ok = actual->info.audio.bits_per_sample == expected->info.audio.bits_per_sample ||
-                       actual->info.audio.bits_per_sample == 0 ||
-                       expected->info.audio.bits_per_sample == 0;
+        bool bits_ok = actual->info.audio.bits_per_sample == expected->info.audio.bits_per_sample || actual->info.audio.bits_per_sample == 0 || expected->info.audio.bits_per_sample == 0;
         return actual->info.audio.codec == expected->info.audio.codec &&
                actual->info.audio.sample_rate == expected->info.audio.sample_rate &&
                bits_ok &&
                actual->info.audio.channel == expected->info.audio.channel;
     }
+    /* 0 fps means "unspecified" on either side (same rule as audio bits_per_sample). */
+    bool fps_ok = actual->info.video.fps == expected->info.video.fps || actual->info.video.fps == 0 || expected->info.video.fps == 0;
     return actual->info.video.codec == expected->info.video.codec &&
            actual->info.video.width == expected->info.video.width &&
            actual->info.video.height == expected->info.video.height &&
-           actual->info.video.fps == expected->info.video.fps;
+           fps_ok;
 }
 
 static esp_err_t provider_find_track(const esp_media_provider_t *provider,
@@ -562,7 +585,7 @@ static esp_err_t media_set_provider(esp_service_t *base, esp_media_stream_id_t s
         ESP_LOGE(TAG, "Set provider failed: get state failed");
         return ESP_ERR_INVALID_STATE;
     }
-    if (state == ESP_SERVICE_STATE_RUNNING || state == ESP_SERVICE_STATE_ERROR) {
+    if (state != ESP_SERVICE_STATE_INITIALIZED) {
         ESP_LOGE(TAG, "Set provider failed: service state is %s",
                  esp_llm_service_state_name(state));
         return ESP_ERR_INVALID_STATE;
@@ -590,11 +613,19 @@ static esp_err_t media_set_provider(esp_service_t *base, esp_media_stream_id_t s
     }
     ret = provider_find_track(provider, &path->info, &path->up.track_id);
     if (ret != ESP_OK) {
-        const esp_media_audio_info_t *exp = &path->info.info.audio;
-        ESP_LOGE(TAG, "Set %s provider failed: matching track format not found "
-                 "(expected codec=0x%08" PRIx32 " rate=%" PRIu32 " bits=%u ch=%u)",
-                 s_path_meta[stream].name, exp->codec, exp->sample_rate,
-                 (unsigned)exp->bits_per_sample, (unsigned)exp->channel);
+        if (path->info.type == ESP_MEDIA_TRACK_TYPE_VIDEO) {
+            const esp_media_video_info_t *exp = &path->info.info.video;
+            ESP_LOGE(TAG, "Set %s provider failed: matching track format not found "
+                          "(expected codec=0x%08" PRIx32 " %ux%u fps=%u)",
+                     s_path_meta[stream].name, (uint32_t)exp->codec,
+                     (unsigned)exp->width, (unsigned)exp->height, (unsigned)exp->fps);
+        } else {
+            const esp_media_audio_info_t *exp = &path->info.info.audio;
+            ESP_LOGE(TAG, "Set %s provider failed: matching track format not found "
+                          "(expected codec=0x%08" PRIx32 " rate=%" PRIu32 " bits=%u ch=%u)",
+                     s_path_meta[stream].name, (uint32_t)exp->codec, exp->sample_rate,
+                     (unsigned)exp->bits_per_sample, (unsigned)exp->channel);
+        }
         return ret;
     }
     path->up.provider = *provider;

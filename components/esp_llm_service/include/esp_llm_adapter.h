@@ -102,8 +102,36 @@ typedef struct {
  *
  *         create, start, stop, and destroy are mandatory. The rest may be NULL.
  *         Adapter config is valid only during create(); copy fields needed later.
- *         send_frame() and cancel_response() may run concurrently. stop() must
- *         silence adapter callbacks before returning.
+ *         Threading: start, stop, destroy, send_text and send_custom_data
+ *         are called from the application control thread. send_frame() is
+ *         called from uplink tasks (one per linked media type) or the
+ *         application thread. cancel_response() is called from the application
+ *         thread, or from the AFE callback thread when wake-up cancellation is
+ *         enabled. cancel_response() must therefore be safe to run concurrently
+ *         with send_frame(), send_text(), send_custom_data(), the adapter's own
+ *         SDK callbacks and its downlink_frame() calls, including during
+ *         adapter-internal reconnects. stop() must silence adapter callbacks
+ *         before returning.
+ *
+ *         Callbacks: event_cb and downlink_frame may be called from any adapter
+ *         or SDK thread, and from inside start() (early downlink). They must not
+ *         be called after stop() has returned ESP_OK or during/after destroy().
+ *
+ *         stop() must be idempotent: the service may call it again after a
+ *         failed start() rollback, after a previous successful stop(), or on a
+ *         context that was never started (for example, esp_service_stop() from
+ *         the ERROR state). A repeated stop() on a stopped context returns ESP_OK.
+ *
+ *         destroy() failure semantics: on ESP_OK the context is released. On any
+ *         error the context must remain valid and unchanged so the service can
+ *         keep the handle and call destroy() again later; do not free the
+ *         context and then return an error.
+ *
+ *         send_frame() for a one-shot ESP_LLM_CAP_VISION image receives a
+ *         VIDEO frame. frame->user_data is passed through unchanged from
+ *         esp_llm_service_send_frame(); adapters that need a per-image prompt
+ *         may define it as a NUL-terminated string, which is valid only during
+ *         the call. Adapters must document their interpretation of user_data.
  */
 typedef struct {
     esp_err_t (*create)(const void *adapter_cfg, size_t adapter_cfg_size,
@@ -123,7 +151,10 @@ typedef struct {
  *         Typically a static object passed through a typed wrapper such as
  *         esp_llm_volc_create(). Stream formats are configured on
  *         esp_llm_service_cfg_t; adapter create() must reject unsupported
- *         codecs or rates.
+ *         codecs or rates. capabilities must match the adapter's behaviour:
+ *         declare every output it emits (for example ESP_LLM_CAP_TEXT_OUTPUT
+ *         for text events) and every input op it implements. api_version is
+ *         informational only (logged at create); the service does not check it.
  */
 typedef struct esp_llm_adapter_desc {
     const char                  *api_version;   /*!< Adapter ABI version, for example "1.0" */

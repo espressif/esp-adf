@@ -13,7 +13,7 @@
 - 四条媒体流：`ESP_LLM_MEDIA_STREAM_AUDIO_UP` / `VIDEO_UP` / `AUDIO_DN` / `VIDEO_DN`
 - 独立的音视频上行消费任务（`esp_llm_common.h` / `esp_service_scheduler`）
 - `esp_llm_service_enable_uplink_track()` 按媒体类型门控上送
-- 共享双 track 下行 manager；应用只需把一条 provider link 接到 `esp_video_player_service`
+- 共享双 track 下行 manager；应用只需把一条 provider link 接到 `esp_audio_player_service` 或 `esp_video_player_service`（均基于 `esp_player_service` 接口）
 - Adapter 必须填写下行 `frame->pts`；无独立 DTS 时把 `dts` 设为 PTS 或 `ESP_LLM_PTS_ABSENT`
 - `esp_llm_service_set_downlink_cache_size()` 在 link 之前调用（默认音频 16 KB、视频 128 KB）
 - `esp_llm_service_send_text()` / `send_frame()` / `send_custom_data()` / `cancel_response()`
@@ -29,12 +29,12 @@
 esp_llm_service/
 ├── include/
 │   ├── esp_llm_service.h       会话生命周期、媒体、控制和事件 API
-│   ├── esp_llm_adapter.h       各厂商实现的 backend adapter 契约
-│   ├── esp_llm_common.h        共享类型、PTS 辅助函数和能力位
+│   ├── esp_llm_adapter.h       各厂商实现的 backend adapter 契约、能力位和 ESP_LLM_PTS_ABSENT
+│   ├── esp_llm_common.h        共享事件类型和 audio AI 策略
+│   ├── esp_llm_scheduler.h     服务名和上行任务名
 │   └── esp_llm_service_mcp.h   MCP 会话工具
-├── private_include/            与仓库内 adapter 共享的辅助 API
+├── private_include/            与仓库内 adapter 共享的辅助 API（PTS 辅助函数、adapter 上下文）
 ├── src/                        服务、媒体、audio AI、事件和 MCP 实现
-├── examples/llm_service/       最小服务示例
 └── test_apps/                  契约测试
 ```
 
@@ -125,7 +125,7 @@ const esp_media_track_info_t *audio_dn =
     &cfg.service.streams[ESP_LLM_MEDIA_STREAM_AUDIO_DN].info;
 
 esp_capture_service_t *capture = app_create_capture(audio_up);
-esp_player_service_t *player = app_create_video_player(audio_dn);
+esp_player_service_t *player = app_create_player(audio_dn);
 
 cfg.service.audio_ai_cfg.capture = capture;
 cfg.service.audio_ai_cfg.feature_mask = ESP_AUDIO_CAPTURE_SERVICE_AI_FEATURE_WN;
@@ -172,12 +172,12 @@ flowchart TD
 
 ### Provider 下行
 
-某个 adapter output 受支持且未配置 direct callback 时，LLM 创建一个共享 track manager（音频和/或视频）。应用只需 link 一次，通常走 `AUDIO_DN`（无音频时用 `VIDEO_DN`），接到单个 `esp_video_player_service`：
+只要启用了下行流（音频和/或视频），LLM 就会创建一个共享 track manager，与是否设置 `downlink_cb` 无关。应用只需 link 一次，通常走 `AUDIO_DN`（无音频时用 `VIDEO_DN`），接到单个播放服务（纯音频接 `esp_audio_player_service`，音视频接 `esp_video_player_service`，均基于 `esp_player_service` 接口）：
 
 ```c
 esp_media_service_link(
     ESP_SERVICE_BASE(llm), ESP_LLM_MEDIA_STREAM_AUDIO_DN,
-    ESP_SERVICE_BASE(video_player), APP_VIDEO_PLAYER_STREAM);
+    ESP_SERVICE_BASE(player), APP_PLAYER_STREAM);
 ```
 
 Adapter 必须填写 `frame->pts`，使用 `esp_llm_pts_from_pcm()` / `esp_llm_pts_from_video_fps()`。`ESP_LLM_PTS_ABSENT` 会被拒绝。无独立 DTS 时把 `frame->dts` 设为 PTS 或 `ESP_LLM_PTS_ABSENT`（service 会回填 PTS）。零值 `dts` 视为真实时间戳。`ESP_MEDIA_FRAME_FLAG_KEY` 标记新的 TTS 段或视频流（重置 PTS 游标），`ESP_MEDIA_FRAME_FLAG_EOS` 会转成空 EOS frame。默认 cache 为音频 16 KB、视频 128 KB，可在 `esp_media_service_link()` 之前调用 `esp_llm_service_set_downlink_cache_size()`。provider 导出之后不能再改 cache。
@@ -220,12 +220,13 @@ Adapter 用 `esp_llm_event_t` 调用 event dispatcher。Service 会深拷贝 env
 
 - 公开生命周期直接调用 `esp_service_start(ESP_SERVICE_BASE(llm))` 与 `esp_service_stop(ESP_SERVICE_BASE(llm))`。
 - 停止顺序：先停 capture，再停 LLM，最后停 player。`audio_ai_cfg` 也要求这一顺序。
-- `esp_llm_service_destroy()` 不会停止实例，先调用 `esp_service_stop()`。成功后释放 adapter 并把 handle 置为 `NULL`。如果上行任务仍在运行，或 adapter 没有释放，handle 会保留以便重试。
+- 上行 provider 的 `acquire_frame` 返回 `ESP_ERR_INVALID_STATE`（例如 capture 已停止并 abort 了 provider）时，consume task 视为上游暂停：不发布错误，按 `ESP_LLM_SERVICE_UPLINK_FRAME_TIMEOUT_MS` 退避后继续轮询，因此 capture 可以先于 LLM 停止、晚于 LLM 启动。单次 `acquire_frame` 返回 `ESP_ERR_TIMEOUT` 时跳过本轮并继续轮询，不报错也不退出。其他非超时 acquire 错误会发布 `ESP_LLM_EVENT_ERROR` 并结束该路上行。
+- `esp_llm_service_destroy()` 会通过 `esp_media_service_deinit()` 在需要时自动停止实例、释放 adapter 并在成功后把 handle 置为 `NULL`（使用 `audio_ai_cfg` 时仍建议先停 capture）。如果停止失败、上行任务仍在运行，或 adapter 没有释放，handle 会保留以便重试。
 - Adapter `stop()` 返回前必须静默自己的 callback。
-- 控制面 API 必须由一个应用线程串行调用。`enable_uplink_track` 是线程安全的，可从 event-hub handler 调用。其他事件 handler 应尽快返回。
-- `cancel_response` 只取消当前生成/TTS 回合，保留 backend 连接与对话 session。
-- 所有上行必须在 start 之前 link；对 RUNNING 或 ERROR 状态的服务 link 会返回 `ESP_ERR_INVALID_STATE`。
-- 下行 cache 大小要在 `esp_media_service_link()` 之前修改；provider 导出之后该调用会被拒绝。
+- 控制面 API 必须由一个应用线程串行调用。`enable_uplink_track` 是线程安全的，可从 event-hub handler 调用。callback 型 handler 在发布者线程（uplink task、AFE 回调或适配器 SDK 线程）上同步执行，应尽快返回。禁止在事件 handler 或 `downlink_cb` 中调用生命周期控制 API（`esp_service_start()`、`esp_service_stop()`、`esp_llm_service_destroy()`）或其他阻塞的控制面 API：重入生命周期调用会被拒绝，或因 stop 等待 uplink task 而超时或死锁。请改用 queue 订阅或投递到应用线程处理。
+- `cancel_response` 只取消当前生成/TTS 回合，保留 backend 连接与对话 session。启用 `esp_llm_service_set_wakeup_cancel_response(llm, true)` 后，服务还会在 AFE 回调线程上调用它，因此可能与应用的 `send_*` 调用并发；适配器的 `cancel_response` 必须对发送、自身 SDK 回调和下行写入保持线程安全。
+- 媒体 provider 的链接只能在服务处于 `INITIALIZED` 状态时进行；其他状态下链接会返回 `ESP_ERR_INVALID_STATE`。
+- 下行 cache 大小只能在服务处于 `INITIALIZED` 状态且在 `esp_media_service_link()` 之前修改；provider 导出之后该调用会被拒绝。
 
 ## 性能
 
@@ -237,8 +238,8 @@ Adapter 用 `esp_llm_event_t` 调用 event dispatcher。Service 会深拷贝 env
 | 上行任务栈 | 默认 8192 字节；用 `esp_service_scheduler_set_cb()` 调整 `aud_up` / `vid_up` |
 | 上行任务优先级 | 默认 5；用同一个 scheduler 回调调整 |
 | 上行任务核心 | 默认 0；PSRAM 栈不要用 `tskNO_AFFINITY` |
-| 上行 acquire 超时 | `ESP_LLM_SERVICE_UPLINK_FRAME_TIMEOUT_MS`，默认 100 ms |
-| 上行停止超时 | `ESP_LLM_SERVICE_UPLINK_STOP_TIMEOUT_MS`，每个任务默认 5000 ms |
+| 上行 acquire 超时 | `ESP_LLM_SERVICE_UPLINK_FRAME_TIMEOUT_MS`，默认 100 ms，范围 10-1000 ms |
+| 上行停止超时 | `ESP_LLM_SERVICE_UPLINK_STOP_TIMEOUT_MS`，每个任务默认 5000 ms，范围 100-15000 ms |
 | 下行 track manager | 一个共享 manager 同时服务音频和视频下行 |
 | 事件发布 | 每次发布都会深拷贝 envelope、backend 事件名和 payload |
 

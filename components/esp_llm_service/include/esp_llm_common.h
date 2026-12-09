@@ -76,6 +76,9 @@ typedef enum {
  *         The subscriber already knows which service produced the event.
  *         WAKEUP payload is esp_llm_wakeup_info_t. VAD payload is int.
  *         DOA is a backend-raw event named "DOA" whose payload is float.
+ *         In events delivered to subscribers, payload is aligned like a malloc
+ *         block (suitable for any fundamental type), so int, float or struct
+ *         payloads may be read in place.
  */
 typedef struct {
     esp_llm_event_common_id_t     common_id;           /*!< Common event ID, or ESP_LLM_EVENT_NONE */
@@ -83,7 +86,7 @@ typedef struct {
     esp_llm_role_t                role;                /*!< Payload producer role */
     esp_llm_event_payload_type_t  payload_type;        /*!< Payload type; ignored when payload is NULL */
     const void                   *payload;             /*!< Event payload; valid only during callback */
-    size_t                        payload_len;         /*!< Payload length in bytes */
+    size_t                        payload_len;         /*!< Payload length in bytes; 0 means no payload (payload is then published as NULL) */
     bool                          last_payload;        /*!< Last chunk of this payload stream */
 } esp_llm_event_t;
 

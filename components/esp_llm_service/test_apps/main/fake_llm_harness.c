@@ -112,6 +112,19 @@ static esp_err_t fake_start(void *ctx)
         if (fake->ctl->fail_start) {
             return ESP_FAIL;
         }
+        if (fake->ctl->raw_event_name != NULL && fake->event_cb != NULL) {
+            esp_llm_event_t event = {
+                .common_id = ESP_LLM_EVENT_NONE,
+                .backend_event_name = fake->ctl->raw_event_name,
+                .payload_type = ESP_LLM_EVENT_PAYLOAD_TYPE_BINARY,
+                .payload = &fake->ctl->raw_event_value,
+                .payload_len = sizeof(fake->ctl->raw_event_value),
+            };
+            esp_err_t ret = fake->event_cb(fake->event_ctx, &event);
+            if (ret != ESP_OK) {
+                return ret;
+            }
+        }
         if (fake->ctl->emit_downlink_on_start || fake->ctl->emit_video_on_start) {
             return fake_emit_downlink(fake);
         }
@@ -248,6 +261,10 @@ static esp_err_t hang_acquire_frame(void *ctx, esp_media_frame_t *out_frame, uin
     if (src == NULL || out_frame == NULL) {
         return ESP_ERR_INVALID_ARG;
     }
+    if (atomic_load(&src->aborted)) {
+        /* Same as esp_capture_service after stop: no frame and provider aborted */
+        return ESP_ERR_INVALID_STATE;
+    }
     if (src->hang) {
         if (src->entered != NULL) {
             (void)xSemaphoreGive(src->entered);
@@ -255,6 +272,8 @@ static esp_err_t hang_acquire_frame(void *ctx, esp_media_frame_t *out_frame, uin
         if (src->release != NULL) {
             (void)xSemaphoreTake(src->release, portMAX_DELAY);
         }
+    } else if (src->frame_interval_ms > 0) {
+        vTaskDelay(pdMS_TO_TICKS(src->frame_interval_ms));
     }
     out_frame->type = src->track.type;
     out_frame->data = src->payload;
@@ -363,6 +382,13 @@ void fake_hang_src_set_hang(fake_hang_src_t *src, bool hang)
 {
     if (src != NULL) {
         src->hang = hang;
+    }
+}
+
+void fake_hang_src_set_aborted(fake_hang_src_t *src, bool aborted)
+{
+    if (src != NULL) {
+        atomic_store(&src->aborted, aborted);
     }
 }
 

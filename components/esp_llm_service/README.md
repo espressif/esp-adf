@@ -13,7 +13,7 @@ Applications create capture and player services, configure their media streams, 
 - Four media streams: `ESP_LLM_MEDIA_STREAM_AUDIO_UP` / `VIDEO_UP` / `AUDIO_DN` / `VIDEO_DN`
 - Independent audio and video uplink consume tasks (`esp_llm_common.h` / `esp_service_scheduler`)
 - `esp_llm_service_enable_uplink_track()` to gate send by media type
-- Shared dual-track downlink manager; one provider link to `esp_video_player_service`
+- Shared dual-track downlink manager; one provider link to `esp_audio_player_service` or `esp_video_player_service` (`esp_player_service` interface)
 - Adapters must fill downlink `frame->pts`; set `dts` to PTS or `ESP_LLM_PTS_ABSENT` when DTS is not independent
 - `esp_llm_service_set_downlink_cache_size()` before link (default 16 KB audio / 128 KB video)
 - `esp_llm_service_send_text()` / `send_frame()` / `send_custom_data()` / `cancel_response()`
@@ -29,12 +29,12 @@ Applications create capture and player services, configure their media streams, 
 esp_llm_service/
 ├── include/
 │   ├── esp_llm_service.h       Session lifecycle, media, control, and event API
-│   ├── esp_llm_adapter.h       Backend adapter contract implemented by each vendor
-│   ├── esp_llm_common.h        Shared types, PTS helpers, and capability bits
+│   ├── esp_llm_adapter.h       Backend adapter contract, capability bits, and ESP_LLM_PTS_ABSENT
+│   ├── esp_llm_common.h        Shared event types and audio AI policy
+│   ├── esp_llm_scheduler.h     Service name and uplink task names
 │   └── esp_llm_service_mcp.h   MCP session tools
-├── private_include/            Adapter helper API shared with in-tree adapters
+├── private_include/            Adapter helper API (PTS helpers, adapter context) shared with in-tree adapters
 ├── src/                        Service, media, audio AI, event, and MCP implementation
-├── examples/llm_service/       Minimal service example
 └── test_apps/                  Contract tests
 ```
 
@@ -125,7 +125,7 @@ const esp_media_track_info_t *audio_dn =
     &cfg.service.streams[ESP_LLM_MEDIA_STREAM_AUDIO_DN].info;
 
 esp_capture_service_t *capture = app_create_capture(audio_up);
-esp_player_service_t *player = app_create_video_player(audio_dn);
+esp_player_service_t *player = app_create_player(audio_dn);
 
 cfg.service.audio_ai_cfg.capture = capture;
 cfg.service.audio_ai_cfg.feature_mask = ESP_AUDIO_CAPTURE_SERVICE_AI_FEATURE_WN;
@@ -172,12 +172,12 @@ Link a capture source to `AUDIO_UP` and/or `VIDEO_UP` **before start**. On LLM s
 
 ### Provider downlink
 
-When a supported output has no direct callback configured, the LLM creates one shared track manager (audio and/or video). The application links that provider once, typically through `AUDIO_DN` (or `VIDEO_DN` when audio is unused), to a single `esp_video_player_service`:
+For each enabled downlink stream (audio and/or video), the LLM creates one shared track manager, whether or not `downlink_cb` is set. The application links that provider once, typically through `AUDIO_DN` (or `VIDEO_DN` when audio is unused), to a single player (`esp_audio_player_service` for audio-only sessions, or `esp_video_player_service` for audio + video; both implement `esp_player_service`):
 
 ```c
 esp_media_service_link(
     ESP_SERVICE_BASE(llm), ESP_LLM_MEDIA_STREAM_AUDIO_DN,
-    ESP_SERVICE_BASE(video_player), APP_VIDEO_PLAYER_STREAM);
+    ESP_SERVICE_BASE(player), APP_PLAYER_STREAM);
 ```
 
 Adapters must fill `frame->pts`. Use `esp_llm_pts_from_pcm()` / `esp_llm_pts_from_video_fps()`. `ESP_LLM_PTS_ABSENT` is rejected. If DTS is not independent, set `frame->dts` to PTS or `ESP_LLM_PTS_ABSENT` (the service copies PTS). A zero `dts` is a real timestamp. `ESP_MEDIA_FRAME_FLAG_KEY` marks a new TTS utterance or video stream (reset the PTS cursor). `ESP_MEDIA_FRAME_FLAG_EOS` is forwarded as an empty EOS frame. Call `esp_llm_service_set_downlink_cache_size()` before `esp_media_service_link()` if the default 16 KB / 128 KB caches are not enough. After the provider is exported, changing the cache size is rejected.
@@ -220,12 +220,13 @@ Common events include wake-up, VAD, connected, disconnected, media-ready, text, 
 
 - Call public lifecycle through `esp_service_start(ESP_SERVICE_BASE(llm))` and `esp_service_stop(ESP_SERVICE_BASE(llm))`.
 - Stop capture first, then LLM, then player. `audio_ai_cfg` requires this ordering.
-- `esp_llm_service_destroy()` does not stop the instance. Call `esp_service_stop()` first. It then releases the adapter and sets the handle to `NULL` on success. If an uplink task is still running, or the adapter was not released, the handle is kept for retry.
+- If an uplink provider's `acquire_frame` returns `ESP_ERR_INVALID_STATE` (for example capture was stopped and aborted its providers), the consume task treats it as an upstream pause: it publishes no error, backs off for `ESP_LLM_SERVICE_UPLINK_FRAME_TIMEOUT_MS` and keeps polling, so capture may stop before LLM and start after it. On `ESP_ERR_TIMEOUT`, the task skips the cycle and keeps polling without emitting an error or exiting. Other non-timeout acquire errors publish `ESP_LLM_EVENT_ERROR` and end that uplink.
+- `esp_llm_service_destroy()` stops the instance if active via `esp_media_service_deinit()`, releases the adapter, and sets the handle to `NULL` on success (prefer stopping capture first when `audio_ai_cfg` is used). If stopping fails, an uplink task is still running, or the adapter was not released, the handle is kept for retry.
 - Adapter `stop()` must silence its callbacks before returning.
-- Control-plane APIs must be serialized on one application thread. `enable_uplink_track` is thread-safe and may run from an event-hub handler. Other event handlers should return quickly.
-- `cancel_response` stops the current generation/TTS turn while preserving the backend connection and conversation session.
-- Link every uplink before start; linking a RUNNING or ERROR service returns `ESP_ERR_INVALID_STATE`.
-- Change the downlink cache size before `esp_media_service_link()`; once the provider is exported the call is rejected.
+- Control-plane APIs must be serialized on one application thread. `enable_uplink_track` is thread-safe and may run from an event-hub handler. Callback handlers run synchronously on the publishing thread (uplink task, AFE callback or adapter SDK thread) and must return quickly. Do not call lifecycle control APIs (`esp_service_start()`, `esp_service_stop()`, `esp_llm_service_destroy()`) or other blocking control-plane APIs from an event handler or from `downlink_cb`: reentrant lifecycle calls are rejected or may time out/deadlock because stop waits for the uplink task. Use a queue subscriber or post the request to an application thread.
+- `cancel_response` stops the current generation/TTS turn while preserving the backend connection and conversation session. With `esp_llm_service_set_wakeup_cancel_response(llm, true)` the service also calls it from the AFE callback thread, so it may overlap application `send_*` calls; adapter `cancel_response` must be thread-safe against send, its SDK callbacks and downlink writes.
+- Link media providers only while the service is `INITIALIZED`; linking in any other state returns `ESP_ERR_INVALID_STATE`.
+- Change the downlink cache size while the service is `INITIALIZED` and before `esp_media_service_link()`; once the provider is exported the call is rejected.
 
 ## Performance
 
@@ -237,8 +238,8 @@ Common events include wake-up, VAD, connected, disconnected, media-ready, text, 
 | Uplink task stack | Default 8192 bytes; tune `aud_up` / `vid_up` with `esp_service_scheduler_set_cb()` |
 | Uplink task priority | Default 5; tune with the same scheduler callback |
 | Uplink task core | Default 0; do not use `tskNO_AFFINITY` with PSRAM stacks |
-| Uplink acquire timeout | `ESP_LLM_SERVICE_UPLINK_FRAME_TIMEOUT_MS`, default 100 ms |
-| Uplink stop timeout | `ESP_LLM_SERVICE_UPLINK_STOP_TIMEOUT_MS`, default 5000 ms per task |
+| Uplink acquire timeout | `ESP_LLM_SERVICE_UPLINK_FRAME_TIMEOUT_MS`, default 100 ms, range 10-1000 ms |
+| Uplink stop timeout | `ESP_LLM_SERVICE_UPLINK_STOP_TIMEOUT_MS`, default 5000 ms per task, range 100-15000 ms |
 | Downlink track managers | One shared manager serves both audio and video downlink |
 | Event publish | Envelope, backend event name, and payload are deep-copied per publish |
 

@@ -22,6 +22,10 @@
 
 static atomic_int s_callback_frames;
 static esp_media_frame_t s_last_downlink;
+static atomic_int s_error_events;
+static atomic_int s_raw_events;
+static atomic_int s_raw_misaligned;
+static atomic_int s_raw_value;
 
 static bool cfg_has_enabled_stream(const esp_llm_service_cfg_t *cfg)
 {
@@ -68,6 +72,39 @@ static esp_err_t downlink_cb(void *ctx, const esp_media_frame_t *frame)
     return ESP_OK;
 }
 
+static esp_err_t downlink_fail_cb(void *ctx, const esp_media_frame_t *frame)
+{
+    (void)ctx;
+    (void)frame;
+    return ESP_FAIL;
+}
+
+static void count_error_event(const adf_event_t *event, void *ctx)
+{
+    (void)ctx;
+    if (event != NULL && event->event_id == ESP_LLM_EVENT_ERROR) {
+        atomic_fetch_add(&s_error_events, 1);
+    }
+}
+
+static void check_raw_event(const adf_event_t *event, void *ctx)
+{
+    (void)ctx;
+    if (event == NULL || event->event_id != ESP_LLM_EVENT_BACKEND_RAW || event->payload == NULL) {
+        return;
+    }
+    const esp_llm_event_t *llm_event = (const esp_llm_event_t *)event->payload;
+    if (llm_event->payload == NULL || llm_event->payload_len != sizeof(int)) {
+        return;
+    }
+    if (((uintptr_t)llm_event->payload & (_Alignof(int) - 1)) != 0) {
+        atomic_fetch_add(&s_raw_misaligned, 1);
+    } else {
+        atomic_store(&s_raw_value, *(const int *)llm_event->payload);
+    }
+    atomic_fetch_add(&s_raw_events, 1);
+}
+
 TEST_CASE("adapter destroy failure keeps handle for retry", "[esp_llm_service]")
 {
     fake_llm_adapter_ctl_t ctl;
@@ -87,6 +124,34 @@ TEST_CASE("adapter destroy failure keeps handle for retry", "[esp_llm_service]")
     TEST_ESP_OK(esp_llm_service_destroy(&llm));
     TEST_ASSERT_NULL(llm);
     TEST_ASSERT_EQUAL(2, atomic_load(&ctl.destroy_count));
+}
+
+TEST_CASE("destroy stops a running or errored service", "[esp_llm_service]")
+{
+    fake_llm_adapter_ctl_t ctl;
+    fake_llm_adapter_ctl_init(&ctl);
+    esp_llm_adapter_desc_t desc;
+    fake_llm_adapter_desc_init(&desc, ESP_LLM_CAP_TEXT_INPUT | ESP_LLM_CAP_TEXT_OUTPUT);
+
+    esp_llm_service_cfg_t cfg = ESP_LLM_SERVICE_CFG_DEFAULT();
+    esp_llm_service_t *llm = NULL;
+    TEST_ESP_OK(create_fake_service(&desc, &cfg, &ctl, &llm));
+
+    TEST_ESP_OK(esp_service_start(ESP_SERVICE_BASE(llm)));
+    TEST_ESP_OK(esp_llm_service_destroy(&llm));
+    TEST_ASSERT_NULL(llm);
+    TEST_ASSERT_EQUAL(1, atomic_load(&ctl.stop_count));
+    TEST_ASSERT_EQUAL(1, atomic_load(&ctl.destroy_count));
+
+    fake_llm_adapter_ctl_init(&ctl);
+    ctl.fail_start = true;
+    TEST_ESP_OK(create_fake_service(&desc, &cfg, &ctl, &llm));
+    TEST_ASSERT_NOT_EQUAL(ESP_OK, esp_service_start(ESP_SERVICE_BASE(llm)));
+    TEST_ASSERT_EQUAL(0, atomic_load(&ctl.stop_count));
+    TEST_ESP_OK(esp_llm_service_destroy(&llm));
+    TEST_ASSERT_NULL(llm);
+    TEST_ASSERT_EQUAL(1, atomic_load(&ctl.stop_count));
+    TEST_ASSERT_EQUAL(1, atomic_load(&ctl.destroy_count));
 }
 
 TEST_CASE("uplink stop timeout closes send gate and retains resources", "[esp_llm_service]")
@@ -178,11 +243,20 @@ TEST_CASE("start failure enters ERROR and stop recovers", "[esp_llm_service]")
     esp_service_state_t state = ESP_SERVICE_STATE_UNINITIALIZED;
     TEST_ESP_OK(esp_service_get_state(ESP_SERVICE_BASE(llm), &state));
     TEST_ASSERT_EQUAL(ESP_SERVICE_STATE_ERROR, state);
+    /* Adapter start failed: the start rollback must not call adapter stop */
+    TEST_ASSERT_EQUAL(1, atomic_load(&ctl.start_count));
+    TEST_ASSERT_EQUAL(0, atomic_load(&ctl.stop_count));
     TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, esp_service_start(ESP_SERVICE_BASE(llm)));
+    TEST_ASSERT_EQUAL(1, atomic_load(&ctl.start_count));
 
+    /* Stop from ERROR runs on_stop, which stops the adapter exactly once */
     TEST_ESP_OK(esp_service_stop(ESP_SERVICE_BASE(llm)));
     TEST_ESP_OK(esp_service_get_state(ESP_SERVICE_BASE(llm), &state));
     TEST_ASSERT_EQUAL(ESP_SERVICE_STATE_INITIALIZED, state);
+    TEST_ASSERT_EQUAL(1, atomic_load(&ctl.stop_count));
+    /* A second stop on an INITIALIZED service is a no-op */
+    TEST_ESP_OK(esp_service_stop(ESP_SERVICE_BASE(llm)));
+    TEST_ASSERT_EQUAL(1, atomic_load(&ctl.stop_count));
     destroy_llm(&llm);
 }
 
@@ -224,6 +298,56 @@ TEST_CASE("repeat start stop with dummy stream", "[esp_llm_service]")
     destroy_llm(&llm);
     TEST_ESP_OK(esp_media_dummy_service_destroy(src));
     TEST_ESP_OK(esp_media_dummy_service_destroy(sink));
+}
+
+TEST_CASE("uplink resumes after provider abort across stop start", "[esp_llm_service]")
+{
+    fake_llm_adapter_ctl_t ctl;
+    fake_llm_adapter_ctl_init(&ctl);
+    esp_llm_adapter_desc_t desc;
+    fake_llm_adapter_desc_init(&desc, FAKE_LLM_DEFAULT_CAPS);
+
+    /* The fake source models esp_capture_service: while "aborted" (capture
+       stopped) acquire_frame returns ESP_ERR_INVALID_STATE immediately. */
+    fake_hang_src_t *src = NULL;
+    TEST_ESP_OK(fake_hang_src_create(&src));
+    fake_hang_src_set_hang(src, false);
+    src->frame_interval_ms = 10;
+
+    esp_llm_service_cfg_t cfg = ESP_LLM_SERVICE_CFG_DEFAULT();
+    esp_llm_service_t *llm = NULL;
+    TEST_ESP_OK(create_fake_service(&desc, &cfg, &ctl, &llm));
+
+    atomic_store(&s_error_events, 0);
+    adf_event_subscribe_info_t sub = ADF_EVENT_SUBSCRIBE_INFO_DEFAULT();
+    sub.event_id = ESP_LLM_EVENT_ERROR;
+    sub.handler = count_error_event;
+    TEST_ESP_OK(esp_service_event_subscribe(ESP_SERVICE_BASE(llm), &sub));
+    TEST_ESP_OK(esp_media_service_link(ESP_SERVICE_BASE(src), 0, ESP_SERVICE_BASE(llm),
+                                       ESP_LLM_MEDIA_STREAM_AUDIO_UP));
+
+    for (int round = 0; round < 2; round++) {
+        /* Documented start order: LLM before capture. From round 1 on the
+           provider is still aborted from the previous capture stop. */
+        TEST_ESP_OK(esp_service_start(ESP_SERVICE_BASE(llm)));
+        vTaskDelay(pdMS_TO_TICKS(300));
+        fake_hang_src_set_aborted(src, false);
+        int before = atomic_load(&ctl.send_frame_count);
+        TEST_ASSERT_TRUE(fake_wait_atomic_ge(&ctl.send_frame_count, before + 3, 2000));
+
+        /* Documented stop order: capture before LLM */
+        fake_hang_src_set_aborted(src, true);
+        vTaskDelay(pdMS_TO_TICKS(300));
+        TEST_ASSERT_EQUAL(0, atomic_load(&s_error_events));
+        TEST_ESP_OK(esp_service_stop(ESP_SERVICE_BASE(llm)));
+    }
+    TEST_ASSERT_EQUAL(0, atomic_load(&s_error_events));
+
+    TEST_ESP_OK(esp_media_service_unlink(ESP_SERVICE_BASE(src), 0, ESP_SERVICE_BASE(llm),
+                                         ESP_LLM_MEDIA_STREAM_AUDIO_UP));
+    (void)esp_service_event_unsubscribe(ESP_SERVICE_BASE(llm), NULL, ESP_LLM_EVENT_ERROR);
+    destroy_llm(&llm);
+    fake_hang_src_destroy(src);
 }
 
 TEST_CASE("text-only adapter does not require stream info", "[esp_llm_service]")
@@ -430,8 +554,39 @@ TEST_CASE("downlink cache size rejects running service", "[esp_llm_service]")
     TEST_ESP_OK(esp_service_start(ESP_SERVICE_BASE(llm)));
     TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE,
                       esp_llm_service_set_downlink_cache_size(llm, ESP_MEDIA_TRACK_TYPE_AUDIO, 16 * 1024));
+    esp_media_provider_t provider = {0};
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE,
+                      esp_media_service_get_provider(ESP_SERVICE_BASE(llm),
+                                                     ESP_LLM_MEDIA_STREAM_AUDIO_DN, &provider));
     TEST_ESP_OK(esp_service_stop(ESP_SERVICE_BASE(llm)));
     destroy_llm(&llm);
+}
+
+TEST_CASE("downlink callback error does not fail linked player", "[esp_llm_service]")
+{
+    fake_llm_adapter_ctl_t ctl;
+    fake_llm_adapter_ctl_init(&ctl);
+    ctl.emit_downlink_on_start = true;
+    esp_llm_adapter_desc_t desc;
+    fake_llm_adapter_desc_init(&desc, FAKE_LLM_DEFAULT_CAPS);
+
+    esp_media_dummy_service_t *sink = NULL;
+    TEST_ESP_OK(fake_dummy_sink_create(&sink));
+
+    esp_llm_service_cfg_t cfg = ESP_LLM_SERVICE_CFG_DEFAULT();
+    cfg.downlink_cb = downlink_fail_cb;
+    esp_llm_service_t *llm = NULL;
+    TEST_ESP_OK(create_fake_service(&desc, &cfg, &ctl, &llm));
+    TEST_ESP_OK(esp_media_service_link(ESP_SERVICE_BASE(llm), ESP_LLM_MEDIA_STREAM_AUDIO_DN,
+                                       ESP_SERVICE_BASE(sink), 0));
+    TEST_ESP_OK(esp_service_start(ESP_SERVICE_BASE(sink)));
+    TEST_ESP_OK(esp_service_start(ESP_SERVICE_BASE(llm)));
+    TEST_ESP_OK(esp_service_stop(ESP_SERVICE_BASE(llm)));
+    TEST_ESP_OK(esp_service_stop(ESP_SERVICE_BASE(sink)));
+    TEST_ESP_OK(esp_media_service_unlink(ESP_SERVICE_BASE(llm), ESP_LLM_MEDIA_STREAM_AUDIO_DN,
+                                         ESP_SERVICE_BASE(sink), 0));
+    destroy_llm(&llm);
+    TEST_ESP_OK(esp_media_dummy_service_destroy(sink));
 }
 
 TEST_CASE("shared downlink provider is exported on AUDIO_DN", "[esp_llm_service]")
@@ -674,6 +829,38 @@ TEST_CASE("empty text and custom data are invalid", "[esp_llm_service]")
     destroy_llm(&llm);
 }
 
+TEST_CASE("raw event payload is aligned after odd-length name", "[esp_llm_service]")
+{
+    fake_llm_adapter_ctl_t ctl;
+    fake_llm_adapter_ctl_init(&ctl);
+    /* 14 chars + NUL: payload would follow the name at an odd offset if not padded */
+    ctl.raw_event_name = "SPEECH_STARTED";
+    ctl.raw_event_value = 0x12345678;
+    esp_llm_adapter_desc_t desc;
+    fake_llm_adapter_desc_init(&desc, FAKE_LLM_DEFAULT_CAPS);
+
+    esp_llm_service_cfg_t cfg = ESP_LLM_SERVICE_CFG_DEFAULT();
+    esp_llm_service_t *llm = NULL;
+    TEST_ESP_OK(create_fake_service(&desc, &cfg, &ctl, &llm));
+
+    atomic_store(&s_raw_events, 0);
+    atomic_store(&s_raw_misaligned, 0);
+    atomic_store(&s_raw_value, 0);
+    adf_event_subscribe_info_t sub = ADF_EVENT_SUBSCRIBE_INFO_DEFAULT();
+    sub.event_id = ESP_LLM_EVENT_BACKEND_RAW;
+    sub.handler = check_raw_event;
+    TEST_ESP_OK(esp_service_event_subscribe(ESP_SERVICE_BASE(llm), &sub));
+
+    TEST_ESP_OK(esp_service_start(ESP_SERVICE_BASE(llm)));
+    TEST_ASSERT_TRUE(fake_wait_atomic_ge(&s_raw_events, 1, 1000));
+    TEST_ASSERT_EQUAL(0, atomic_load(&s_raw_misaligned));
+    TEST_ASSERT_EQUAL_HEX32(0x12345678, atomic_load(&s_raw_value));
+    TEST_ESP_OK(esp_service_stop(ESP_SERVICE_BASE(llm)));
+
+    (void)esp_service_event_unsubscribe(ESP_SERVICE_BASE(llm), NULL, ESP_LLM_EVENT_BACKEND_RAW);
+    destroy_llm(&llm);
+}
+
 #if CONFIG_ESP_LLM_SERVICE_TEST_HOOKS
 TEST_CASE("destroy detach failure keeps handle for retry", "[esp_llm_service]")
 {
@@ -694,6 +881,28 @@ TEST_CASE("destroy detach failure keeps handle for retry", "[esp_llm_service]")
     TEST_ESP_OK(esp_llm_service_destroy(&llm));
     TEST_ASSERT_NULL(llm);
     TEST_ASSERT_EQUAL(1, atomic_load(&ctl.destroy_count));
+}
+
+TEST_CASE("stop detach failure skips adapter stop and retries", "[esp_llm_service]")
+{
+    fake_llm_adapter_ctl_t ctl;
+    fake_llm_adapter_ctl_init(&ctl);
+    esp_llm_adapter_desc_t desc;
+    fake_llm_adapter_desc_init(&desc, ESP_LLM_CAP_TEXT_INPUT | ESP_LLM_CAP_TEXT_OUTPUT);
+
+    esp_llm_service_cfg_t cfg = ESP_LLM_SERVICE_CFG_DEFAULT();
+    esp_llm_service_t *llm = NULL;
+    TEST_ESP_OK(create_fake_service(&desc, &cfg, &ctl, &llm));
+    TEST_ESP_OK(esp_service_start(ESP_SERVICE_BASE(llm)));
+
+    esp_llm_audio_ai_test_fail_next_detach(1);
+    TEST_ASSERT_EQUAL(ESP_FAIL, esp_service_stop(ESP_SERVICE_BASE(llm)));
+    TEST_ASSERT_EQUAL(0, atomic_load(&ctl.stop_count));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, esp_llm_service_send_text(llm, "blocked"));
+
+    TEST_ESP_OK(esp_service_stop(ESP_SERVICE_BASE(llm)));
+    TEST_ASSERT_EQUAL(1, atomic_load(&ctl.stop_count));
+    destroy_llm(&llm);
 }
 
 TEST_CASE("start uplink failure rolls back adapter when consume is idle", "[esp_llm_service]")

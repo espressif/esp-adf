@@ -22,10 +22,19 @@ extern "C" {
 
 #ifndef CONFIG_ESP_LLM_SERVICE_UPLINK_STOP_TIMEOUT_MS
 #define CONFIG_ESP_LLM_SERVICE_UPLINK_STOP_TIMEOUT_MS  (5000)  /*!< Uplink join timeout in milliseconds */
-#endif
+#endif                                                         /* CONFIG_ESP_LLM_SERVICE_UPLINK_STOP_TIMEOUT_MS */
+#if (CONFIG_ESP_LLM_SERVICE_UPLINK_STOP_TIMEOUT_MS < 100) || (CONFIG_ESP_LLM_SERVICE_UPLINK_STOP_TIMEOUT_MS > 15000)
+#error "CONFIG_ESP_LLM_SERVICE_UPLINK_STOP_TIMEOUT_MS must be in range 100..15000 ms"
+#endif  /* (CONFIG_ESP_LLM_SERVICE_UPLINK_STOP_TIMEOUT_MS < 100) || (CONFIG_ESP_LLM_SERVICE_UPLINK_STOP_TIMEOUT_MS > 15000) */
 #ifndef CONFIG_ESP_LLM_SERVICE_UPLINK_FRAME_TIMEOUT_MS
-#define CONFIG_ESP_LLM_SERVICE_UPLINK_FRAME_TIMEOUT_MS  (100)   /*!< Provider acquire_frame timeout in milliseconds */
-#endif
+#define CONFIG_ESP_LLM_SERVICE_UPLINK_FRAME_TIMEOUT_MS  (100)  /*!< Provider acquire_frame timeout in milliseconds */
+#endif                                                         /* CONFIG_ESP_LLM_SERVICE_UPLINK_FRAME_TIMEOUT_MS */
+#if (CONFIG_ESP_LLM_SERVICE_UPLINK_FRAME_TIMEOUT_MS < 10) || (CONFIG_ESP_LLM_SERVICE_UPLINK_FRAME_TIMEOUT_MS > 1000)
+#error "CONFIG_ESP_LLM_SERVICE_UPLINK_FRAME_TIMEOUT_MS must be in range 10..1000 ms"
+#endif  /* (CONFIG_ESP_LLM_SERVICE_UPLINK_FRAME_TIMEOUT_MS < 10) || (CONFIG_ESP_LLM_SERVICE_UPLINK_FRAME_TIMEOUT_MS > 1000) */
+#if CONFIG_ESP_LLM_SERVICE_UPLINK_STOP_TIMEOUT_MS < (2 * CONFIG_ESP_LLM_SERVICE_UPLINK_FRAME_TIMEOUT_MS)
+#error "CONFIG_ESP_LLM_SERVICE_UPLINK_STOP_TIMEOUT_MS must be at least 2 * CONFIG_ESP_LLM_SERVICE_UPLINK_FRAME_TIMEOUT_MS"
+#endif  /* CONFIG_ESP_LLM_SERVICE_UPLINK_STOP_TIMEOUT_MS < (2 * CONFIG_ESP_LLM_SERVICE_UPLINK_FRAME_TIMEOUT_MS) */
 
 /* Uplink consume-task defaults; override per task through esp_service_scheduler_set_cb().
    Keep core >= 0: PSRAM-stack tasks from esp_gmf_oal_thread_create() cannot use tskNO_AFFINITY. */
@@ -71,11 +80,11 @@ typedef struct {
  * @brief  Shared downlink track manager for player-route streams
  */
 typedef struct {
-    esp_media_track_mngr_t  *mngr;               /*!< Owned track manager; one audio and/or video track */
-    esp_media_provider_t     provider;           /*!< Exported provider for get_provider */
-    uint32_t                 audio_cache_size;   /*!< Audio track cache; 0 uses ESP_LLM_AUDIO_DN_CACHE_SIZE */
-    uint32_t                 video_cache_size;   /*!< Video track cache; 0 uses ESP_LLM_VIDEO_DN_CACHE_SIZE */
-    bool                     provider_exported;  /*!< True after get_provider copies the shared provider */
+    esp_media_track_mngr_t *mngr;               /*!< Owned track manager; one audio and/or video track */
+    esp_media_provider_t    provider;           /*!< Exported provider for get_provider */
+    uint32_t                audio_cache_size;   /*!< Audio track cache; 0 uses ESP_LLM_AUDIO_DN_CACHE_SIZE */
+    uint32_t                video_cache_size;   /*!< Video track cache; 0 uses ESP_LLM_VIDEO_DN_CACHE_SIZE */
+    atomic_bool             provider_exported;  /*!< True after get_provider copies the shared provider */
 } esp_llm_downlink_t;
 
 /**
@@ -109,6 +118,8 @@ struct esp_llm_service {
     atomic_bool                    audio_uplink_enabled;    /*!< Cross-task audio uplink gate */
     atomic_bool                    video_uplink_enabled;    /*!< Cross-task video uplink gate */
     atomic_bool                    uplink_send_allowed;     /*!< Closed on stop; opened after adapter start */
+    atomic_bool                    accepting_calls;         /*!< Closed on stop; opened after start completes */
+    atomic_int                     active_calls;            /*!< In-flight external adapter calls */
     atomic_bool                    wakeup_cancel_response;  /*!< Cancel current response on wake-up start */
     esp_llm_capability_t           effective_capabilities;  /*!< Static caps intersected with current wiring */
     esp_llm_media_path_t           paths[ESP_LLM_MEDIA_STREAM_COUNT];  /*!< Indexed by esp_llm_media_stream_t */
