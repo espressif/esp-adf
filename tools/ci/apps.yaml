@@ -173,6 +173,10 @@ EXAMPLES:
         - ESP_LYRAT_MINI_V1_1: v5.5-${LATEST_IDF_VERSION}
       esp32s3:
         - ESP32_S3_KORVO2_V3: v5.5-${LATEST_IDF_VERSION}
+  - app_dir: components/esp_bt_pan/examples/bt_pan
+    board:
+      esp32:
+        - ESP_LYRAT_MINI_V1_1: ">=6.2"
 
 TEST_APPS:
   - app_dir: components/esp_codec_dev/test_apps/codec_dev_test
@@ -281,4 +285,8 @@ TEST_APPS:
     board:
       esp32s3:
         - ESP32_S3_KORVO2_V3: v5.5-${LATEST_IDF_VERSION}
+  - app_dir: components/esp_bt_pan/test_apps/esp_bt_pan_test
+    board:
+      esp32:
+        - ESP_LYRAT_MINI_V1_1: ">=6.2"
 

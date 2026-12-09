@@ -1463,8 +1463,23 @@ esp_err_t esp_bt_hub_classic_discovery_stop(esp_bt_hub_discovery_handle_t discov
         ESP_LOGE(TAG, "Stop discovery failed: hub is not initialized");
         return ESP_ERR_INVALID_STATE;
     }
-    if (!resource_lookup_locked(&s_discovery, 1, discovery, &slot, NULL) ||
-        (slot->state != RESOURCE_ACTIVE && slot->state != RESOURCE_FAULT)) {
+    if (!resource_lookup_locked(&s_discovery, 1, discovery, &slot, NULL)) {
+        control_unlock();
+        ESP_LOGE(TAG, "Stop discovery failed: stale or inactive lease");
+        return ESP_ERR_INVALID_ARG;
+    }
+    /* s_dispatch_task is the outermost GAP fan-out task and is not replaced
+     * for a nested call or a second dispatcher. Classic and BLE callbacks both
+     * run on the Bluedroid BTC task, so stop from that task would wait for a
+     * completion the same task has to deliver. Reject a live lease here, before
+     * the active/fault check: an outer stop may already have marked it stopping.
+     */
+    if (s_dispatching > 0 && xTaskGetCurrentTaskHandle() == s_dispatch_task) {
+        control_unlock();
+        ESP_LOGE(TAG, "Stop discovery failed: caller is the GAP dispatch task");
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (slot->state != RESOURCE_ACTIVE && slot->state != RESOURCE_FAULT) {
         control_unlock();
         ESP_LOGE(TAG, "Stop discovery failed: stale or inactive lease");
         return ESP_ERR_INVALID_ARG;

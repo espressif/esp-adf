@@ -72,7 +72,8 @@ esp_err_t esp_bt_hub_classic_scan_mode_set(esp_bt_hub_client_handle_t client, bo
  *
  *         Only one client may own inquiry. Results are delivered to every Classic GAP subscriber.
  *         When `inquiry_len` elapses the controller stops inquiry, and the lease remains until
- *         `esp_bt_hub_classic_discovery_stop()`. Not ISR-safe. May block.
+ *         `esp_bt_hub_classic_discovery_stop()`. The controller is started only while the backend
+ *         is idle. Not ISR-safe. May block for up to 5 s on the operation lock.
  *
  * @param[in]   client         Client that will own the lease
  * @param[in]   inquiry_mode   `esp_bt_inq_mode_t` value: 0 general, 1 limited
@@ -83,7 +84,8 @@ esp_err_t esp_bt_hub_classic_scan_mode_set(esp_bt_hub_client_handle_t client, bo
  * @return
  *       - ESP_OK                 Inquiry started and this client owns it
  *       - ESP_ERR_INVALID_ARG    `client` or `out_discovery` is NULL, or `client` is unknown
- *       - ESP_ERR_INVALID_STATE  Host is not running, or another client already owns inquiry
+ *       - ESP_ERR_INVALID_STATE  Host is not running, another client owns inquiry, or discovery is not idle
+ *       - ESP_ERR_TIMEOUT        Operation lock was not acquired within 5 s
  *       - Others                 Controller update failed
  */
 esp_err_t esp_bt_hub_classic_discovery_start(esp_bt_hub_client_handle_t client, uint8_t inquiry_mode,
@@ -93,15 +95,22 @@ esp_err_t esp_bt_hub_classic_discovery_start(esp_bt_hub_client_handle_t client, 
 /**
  * @brief  Stop Classic inquiry and release its lease
  *
- *         The lease must be active or faulted. On success it is released. On failure it remains valid
- *         and becomes faulted. Not ISR-safe. May block.
+ *         The lease must be active or faulted. On success every Classic GAP subscriber has returned
+ *         from the discovery-stopped callback and the lease is released. Natural inquiry expiry keeps
+ *         the lease until this call; a completion already in progress is waited out. A caller running
+ *         on the GAP dispatch task is rejected before the active/fault check and before the lease
+ *         changes, including when another task has already marked that live lease stopping. A stale
+ *         handle is still rejected as an invalid argument. Another task waits up to 5 s for that
+ *         fan-out. On timeout or controller failure the lease remains valid and becomes faulted.
+ *         Not ISR-safe. May block.
  *
  * @param[in]  discovery  Discovery lease returned by start
  *
  * @return
- *       - ESP_OK                 Inquiry was stopped and the lease was released
- *       - ESP_ERR_INVALID_ARG    `discovery` is NULL, stale, or neither active nor faulted
- *       - ESP_ERR_INVALID_STATE  Host context does not exist
+ *       - ESP_OK                 Inquiry stopped after subscriber fan-out, and the lease was released
+ *       - ESP_ERR_INVALID_ARG    `discovery` is NULL or stale, or another task found it neither active nor faulted
+ *       - ESP_ERR_INVALID_STATE  Host context does not exist, or the GAP dispatch task stops a live lease
+ *       - ESP_ERR_TIMEOUT        The operation lock or the fan-out wait exceeded 5 s; the lease remains valid
  *       - Others                 Controller update failed; the lease remains valid
  */
 esp_err_t esp_bt_hub_classic_discovery_stop(esp_bt_hub_discovery_handle_t discovery);

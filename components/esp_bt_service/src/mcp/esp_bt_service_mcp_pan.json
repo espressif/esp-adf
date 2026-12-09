@@ -1,0 +1,48 @@
+[
+  {
+    "name": "esp_bt_service_pan_get_status",
+    "description": "Get the state of the Bluetooth PAN module and its counters",
+    "inputSchema": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "esp_bt_service_pan_connect",
+    "description": "Connect to a PAN peer; the outcome arrives as a PAN_LINK event",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "addr": {
+          "type": "string",
+          "description": "Peer address as AA:BB:CC:DD:EE:FF, taken from esp_bt_service_get_devices"
+        },
+        "local_role": {
+          "type": "string",
+          "enum": ["panu", "gn", "nap"],
+          "description": "Local role; omitted uses panu"
+        },
+        "peer_role": {
+          "type": "string",
+          "enum": ["panu", "gn", "nap"],
+          "description": "Role of the peer; omitted uses nap"
+        }
+      },
+      "required": ["addr"]
+    }
+  },
+  {
+    "name": "esp_bt_service_pan_disconnect",
+    "description": "Disconnect a PAN link; the outcome arrives as a PAN_LINK event",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "handle": {
+          "type": "integer",
+          "description": "Link handle of the PAN_LINK event"
+        }
+      },
+      "required": ["handle"]
+    }
+  }
+]

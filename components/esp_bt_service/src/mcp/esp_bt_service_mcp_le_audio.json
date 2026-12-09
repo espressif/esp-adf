@@ -1,0 +1,82 @@
+[
+  {
+    "name": "esp_bt_service_audio_le_unicast_start",
+    "description": "Start LE Audio Unicast Client media streaming to the connected peer",
+    "inputSchema": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "esp_bt_service_audio_le_unicast_stop",
+    "description": "Stop LE Audio Unicast Client media streaming and release ASEs",
+    "inputSchema": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "esp_bt_service_audio_le_broadcast_source_start",
+    "description": "Start LE Audio Broadcast Source (Auracast) streaming",
+    "inputSchema": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "esp_bt_service_audio_le_broadcast_source_stop",
+    "description": "Stop LE Audio Broadcast Source (Auracast) streaming",
+    "inputSchema": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "esp_bt_service_audio_le_broadcast_sync",
+    "description": "Sync to an LE Audio broadcast as Broadcast Sink",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "broadcast_name": {
+          "type": "string",
+          "description": "Target broadcast name; omitted syncs by discovered broadcast ID"
+        },
+        "broadcast_code": {
+          "type": "string",
+          "description": "Broadcast code (up to 16 bytes) for an encrypted broadcast; omitted for unencrypted"
+        },
+        "bis_sync": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "BIS sync bitfield; omitted or 0 syncs all matching BIS"
+        },
+        "timeout_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Scan and sync timeout in ms; omitted uses the default"
+        }
+      }
+    }
+  },
+  {
+    "name": "esp_bt_service_audio_le_broadcast_sync_stop",
+    "description": "Stop LE Audio Broadcast Sink Periodic Advertising and BIG sync",
+    "inputSchema": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "esp_bt_service_audio_mic_mute",
+    "description": "Set or query the local LE Audio MICP microphone mute state",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "mute": {
+          "type": "boolean",
+          "description": "True to mute, false to unmute; omitted queries the current mute state"
+        }
+      }
+    }
+  }
+]

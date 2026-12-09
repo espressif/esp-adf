@@ -1,0 +1,32 @@
+dependencies:
+  espressif/esp_bt_service:
+    require: public
+    version: "~1.0.0-beta1"
+    override_path: "../../../"
+  espressif/esp_bt_hub:
+    require: public
+    version: "~0.1.1"
+    override_path: "../../../../esp_bt_hub"
+  espressif/esp_service:
+    require: public
+    version: "~1.0.0-beta1"
+    override_path: "../../../../esp_service"
+  espressif/esp_media_service:
+    require: public
+    version: "~1.0.0-beta1"
+    override_path: "../../../../esp_media_service"
+  espressif/esp_cli_service:
+    require: public
+    version: "~1.0.0-beta1"
+    override_path: "../../../../esp_cli_service"
+  espressif/esp_player_service:
+    require: public
+    version: "~1.0.0-beta1"
+    override_path: "../../../../esp_player_service"
+  espressif/esp_audio_capture_service:
+    require: public
+    version: "~1.0.0-beta1"
+    override_path: "../../../../esp_audio_capture_service"
+  espressif/esp_board_manager:
+    require: public
+    version: "~0.7"

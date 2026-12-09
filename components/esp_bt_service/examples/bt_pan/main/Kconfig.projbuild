@@ -1,0 +1,37 @@
+menu "BT PAN Example"
+
+    config BT_PAN_EXAMPLE_DEVICE_NAME
+        string "Bluetooth device name"
+        default "ESP_BT_PAN"
+        help
+            Name shown to Classic Bluetooth peers. At most 31 characters.
+
+    config BT_PAN_EXAMPLE_DISCOVERY_MS
+        int "Discovery run time in ms"
+        default 5000
+        range 1280 61440
+        help
+            How long the example searches for Classic peers after the service starts.
+
+    choice BT_PAN_EXAMPLE_ROLE
+        prompt "PAN role"
+        default BT_PAN_EXAMPLE_ROLE_PANU
+        help
+            Select the Bluetooth PAN role registered on esp_bt_service.
+
+        config BT_PAN_EXAMPLE_ROLE_PANU
+            bool "PANU (Personal Area Networking User): DHCP client"
+        config BT_PAN_EXAMPLE_ROLE_NAP
+            bool "NAP (Network Access Point): DHCP server"
+        config BT_PAN_EXAMPLE_ROLE_GN
+            bool "GN (Group Ad-hoc Network): DHCP server"
+    endchoice
+
+    config BT_PAN_EXAMPLE_EXTERNAL_HOST
+        bool "Use ESP_BT_SERVICE_HOST_EXTERNAL (app owns esp_bt_hub lifecycle)"
+        default n
+        help
+            When enabled, the example initializes and starts esp_bt_hub itself and
+            configures esp_bt_service with ESP_BT_SERVICE_HOST_EXTERNAL.
+
+endmenu

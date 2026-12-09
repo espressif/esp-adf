@@ -1,0 +1,241 @@
+[
+  {
+    "name": "esp_bt_service_get_status",
+    "description": "Get the state of the Bluetooth service: lifecycle state, visibility, the running modules and the technologies being discovered",
+    "inputSchema": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "esp_bt_service_start",
+    "description": "Start the Bluetooth service with the setup of the application: brings the Bluetooth host and the modules up",
+    "inputSchema": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "esp_bt_service_stop",
+    "description": "Stop the Bluetooth service: ends every connection and discovery and brings the Bluetooth host down",
+    "inputSchema": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "esp_bt_service_get_devices",
+    "description": "List the devices found by the last discoveries and the connected peers, most recently seen first",
+    "inputSchema": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "esp_bt_service_start_discovery",
+    "description": "Search for devices around. Each new device raises a DEVICE_FOUND event and the end raises DISCOVERY_STOPPED; read them with esp_bt_service_get_events",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "tech": {
+          "type": "string",
+          "enum": ["classic", "le", "all"],
+          "description": "Technology to search; omitted searches both"
+        },
+        "timeout_ms": {
+          "type": "integer",
+          "description": "How long to search in ms, up to 61440; omitted searches for 10000 ms"
+        }
+      }
+    }
+  },
+  {
+    "name": "esp_bt_service_stop_discovery",
+    "description": "End a running discovery before its time limit",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "tech": {
+          "type": "string",
+          "enum": ["classic", "le", "all"],
+          "description": "Technology to stop; omitted stops both"
+        }
+      }
+    }
+  },
+  {
+    "name": "esp_bt_service_set_visibility",
+    "description": "Change whether other devices can connect to and discover this device while the service runs",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "connectable": {
+          "type": "boolean",
+          "description": "Accept incoming connections; omitted keeps the current value"
+        },
+        "discoverable": {
+          "type": "boolean",
+          "description": "Be visible to other devices; omitted keeps the current value"
+        }
+      }
+    }
+  },
+  {
+    "name": "esp_bt_service_get_events",
+    "description": "Get the Bluetooth events raised since the previous call and forget them: devices found, peers connected or disconnected, playback, volume and call changes. Call it after esp_bt_service_start_discovery and after the audio commands to learn their outcome",
+    "inputSchema": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "esp_bt_service_audio_connect",
+    "description": "Connect to a device. An audio module is needed; the outcome arrives as AUDIO_PROFILE_STATE, AUDIO_LE_PEER_STATE and PEER_CONNECTED events",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "tech": {
+          "type": "string",
+          "enum": ["classic", "le"],
+          "description": "Technology of the device; omitted uses classic"
+        },
+        "addr": {
+          "type": "string",
+          "description": "Device address as AA:BB:CC:DD:EE:FF, taken from esp_bt_service_get_devices"
+        },
+        "roles": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": ["a2dp_src", "a2dp_snk", "hfp_hf", "hfp_ag", "pbap_pce"]
+          },
+          "description": "Classic profiles to connect; omitted connects every profile of the setup"
+        },
+        "addr_type": {
+          "type": "integer",
+          "description": "LE address type of the device: 0 public, 1 random; omitted uses 0"
+        },
+        "timeout_ms": {
+          "type": "integer",
+          "description": "LE connection timeout in ms; omitted uses the default of the audio module"
+        }
+      },
+      "required": ["addr"]
+    }
+  },
+  {
+    "name": "esp_bt_service_audio_disconnect",
+    "description": "Disconnect a device. The outcome arrives as AUDIO_PROFILE_STATE, AUDIO_LE_PEER_STATE and PEER_DISCONNECTED events",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "tech": {
+          "type": "string",
+          "enum": ["classic", "le"],
+          "description": "Technology of the device; omitted uses classic"
+        },
+        "addr": {
+          "type": "string",
+          "description": "Device address as AA:BB:CC:DD:EE:FF"
+        },
+        "roles": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": ["a2dp_src", "a2dp_snk", "hfp_hf", "hfp_ag", "pbap_pce"]
+          },
+          "description": "Classic profiles to disconnect; omitted disconnects every profile of the setup"
+        }
+      },
+      "required": ["addr"]
+    }
+  },
+  {
+    "name": "esp_bt_service_audio_playback",
+    "description": "Send a playback command to the connected phone or player",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "cmd": {
+          "type": "string",
+          "enum": ["play", "pause", "stop", "next", "prev"],
+          "description": "Playback command"
+        }
+      },
+      "required": ["cmd"]
+    }
+  },
+  {
+    "name": "esp_bt_service_audio_request_metadata",
+    "description": "Ask the connected player for track information; each field arrives as an AUDIO_PLAYBACK_METADATA event",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "fields": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": ["title", "artist", "album", "track_number", "track_count", "genre", "playing_time", "player_name"]
+          },
+          "description": "Fields to request; omitted requests the title and the artist"
+        }
+      }
+    }
+  },
+  {
+    "name": "esp_bt_service_audio_set_volume",
+    "description": "Set the absolute volume on the connected device; the change arrives as an AUDIO_VOLUME event",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "volume": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100,
+          "description": "Volume level from 0 to 100"
+        }
+      },
+      "required": ["volume"]
+    }
+  },
+  {
+    "name": "esp_bt_service_audio_step_volume",
+    "description": "Ask the connected device for one volume step",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "up": {
+          "type": "boolean",
+          "description": "True to raise the volume, false to lower it"
+        }
+      },
+      "required": ["up"]
+    }
+  },
+  {
+    "name": "esp_bt_service_audio_answer_call",
+    "description": "Answer an incoming call; the change arrives as an AUDIO_CALL_STATE event",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "index": {
+          "type": "integer",
+          "description": "Call index of the AUDIO_CALL_STATE event; omitted uses 0"
+        }
+      }
+    }
+  },
+  {
+    "name": "esp_bt_service_audio_reject_call",
+    "description": "Reject an incoming call or hang up an active call",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "index": {
+          "type": "integer",
+          "description": "Call index of the AUDIO_CALL_STATE event; omitted uses 0"
+        }
+      }
+    }
+  }
+]

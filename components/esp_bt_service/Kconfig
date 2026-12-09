@@ -1,0 +1,60 @@
+menu "ESP BT Service"
+
+    config ESP_BT_SERVICE_MCP_ENABLE
+        bool "Bluetooth service MCP tools"
+        depends on ESP_MCP_ENABLE
+        default n
+        help
+            Build the MCP tool handler and the embedded tool schema. The tools
+            expose the status, discovery, visibility, connections and the audio
+            and PAN controls to an AI agent, and keep the last events for the
+            tool that reads them. This option depends on the global ESP Service
+            MCP support.
+
+    config ESP_BT_SERVICE_MCP_DIAL_ENABLE
+        bool "Expose the dial tool"
+        depends on ESP_BT_SERVICE_MCP_ENABLE
+        default n
+        help
+            Add the MCP tool that places a phone call. Leave it off when the
+            agent must not dial on its own.
+
+    config ESP_BT_SERVICE_MAX_DEVICES
+        int "Devices kept in the device table"
+        default 32
+        range 8 128
+        help
+            How many discovered and connected devices the service remembers.
+            When the table is full, the device seen longest ago without a name
+            and without a connection is dropped first.
+
+    config ESP_BT_SERVICE_AUDIO_BUFFER_MS
+        int "Decoded audio kept for the media sink"
+        default 250
+        range 60 1000
+        help
+            How much decoded media audio the downlink keeps to absorb the
+            bursts of a phone and packets that arrive late. Call audio keeps
+            the smaller of this value and 120 ms. Costs 192 bytes per ms for
+            media and 32 bytes per ms for calls.
+
+    config ESP_BT_SERVICE_RESAMPLE_QUALITY
+        int "Quality of the resampler for received audio"
+        default 2
+        range 1 3
+        help
+            How the service resamples received audio whose sample rate differs
+            from the one it hands to the sink. 1 is the fastest and sounds the
+            worst, 3 the slowest and the best. Audio that already has the
+            output sample rate is not resampled at all.
+
+    config ESP_BT_SERVICE_PAN_SUPPORT
+        bool "Bluetooth PAN module"
+        depends on BT_PAN_ENABLED
+        default n
+        help
+            Start and stop esp_bt_pan together with the audio module and report
+            its events as service events. The esp_bt_pan component has to be in
+            the build.
+
+endmenu

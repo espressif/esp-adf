@@ -1,0 +1,42 @@
+menu "BT Audio Sink Example"
+
+    config BT_SINK_EXAMPLE_DEVICE_NAME
+        string "Bluetooth device name"
+        default "ESP_BT_Sink"
+        help
+            Name the phone or LE Audio initiator sees for this device. At most 31 characters.
+
+    config BT_SINK_EXAMPLE_DISCOVERY_MS
+        int "Discovery run time in ms"
+        default 5000
+        range 1280 61440
+        help
+            How long the example searches for devices after the service starts.
+            A Classic inquiry is rounded up to units of 1.28 s.
+
+    config BT_SINK_EXAMPLE_LE_AUDIO
+        bool "Enable LE Audio TMAP Acceptor roles (CT + UMR + BMR)"
+        depends on BT_AUDIO && BT_ISO && BT_TMAP
+        default y
+        help
+            Initialize LE Audio TMAP Acceptor roles alongside Classic Audio on
+            dual-mode builds, or standalone on NimBLE builds.
+
+    choice BT_SINK_EXAMPLE_LE_CHANNEL
+        prompt "LE Audio sink channel layout"
+        depends on BT_SINK_EXAMPLE_LE_AUDIO
+        default BT_SINK_EXAMPLE_LE_STEREO
+        help
+            Configure PACS sink locations and ASE count:
+            Stereo uses 2 sink ASEs (Front Left + Front Right); Mono Left/Right
+            uses 1 sink ASE with a single Front Left or Front Right location.
+
+        config BT_SINK_EXAMPLE_LE_STEREO
+            bool "Stereo: Front Left + Front Right (snk_cnt=2, loc=0x3)"
+        config BT_SINK_EXAMPLE_LE_MONO_LEFT
+            bool "Mono Left: Front Left (snk_cnt=1, loc=0x1)"
+        config BT_SINK_EXAMPLE_LE_MONO_RIGHT
+            bool "Mono Right: Front Right (snk_cnt=1, loc=0x2)"
+    endchoice
+
+endmenu

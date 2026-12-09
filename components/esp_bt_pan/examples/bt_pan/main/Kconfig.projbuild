@@ -1,0 +1,248 @@
+menu "Bluetooth PAN Example"
+
+    choice EXAMPLE_PAN_ROLE
+        prompt "PAN role"
+        default EXAMPLE_PAN_ROLE_PANU
+
+        config EXAMPLE_PAN_ROLE_PANU
+            bool "PANU client"
+
+        config EXAMPLE_PAN_ROLE_NAP
+            bool "NAP with Wi-Fi or Ethernet uplink"
+
+        config EXAMPLE_PAN_ROLE_GN
+            bool "GN hub"
+    endchoice
+
+    config EXAMPLE_BT_DEVICE_NAME_PANU
+        string "Local Bluetooth device name"
+        default "ESP_BT_PAN"
+        depends on EXAMPLE_PAN_ROLE_PANU
+        help
+            PANU does not need a particular name for the hub to accept the link.
+
+    config EXAMPLE_BT_DEVICE_NAME_NAP
+        string "Local Bluetooth device name"
+        default "ESP_PAN_NAP"
+        depends on EXAMPLE_PAN_ROLE_NAP
+        help
+            Matches the PANU default target when the peer role is NAP, so a second
+            board finds this hub after only the role is changed.
+
+    config EXAMPLE_BT_DEVICE_NAME_GN
+        string "Local Bluetooth device name"
+        default "ESP_PAN_GN"
+        depends on EXAMPLE_PAN_ROLE_GN
+        help
+            Matches the PANU default target when the peer role is GN, so a second
+            board finds this hub after the role and the PANU peer role are changed.
+
+    choice EXAMPLE_PANU_PEER_ROLE
+        prompt "PANU peer role"
+        default EXAMPLE_PANU_PEER_NAP
+        depends on EXAMPLE_PAN_ROLE_PANU
+
+        config EXAMPLE_PANU_PEER_NAP
+            bool "NAP"
+
+        config EXAMPLE_PANU_PEER_GN
+            bool "GN"
+    endchoice
+
+    config EXAMPLE_PEER_DEVICE_NAME_NAP
+        string "PANU target Bluetooth name"
+        default "ESP_PAN_NAP"
+        depends on EXAMPLE_PAN_ROLE_PANU && EXAMPLE_PANU_PEER_NAP
+        help
+            Must match the NAP board's local Bluetooth name. The NAP role default is
+            ESP_PAN_NAP.
+
+    config EXAMPLE_PEER_DEVICE_NAME_GN
+        string "PANU target Bluetooth name"
+        default "ESP_PAN_GN"
+        depends on EXAMPLE_PAN_ROLE_PANU && EXAMPLE_PANU_PEER_GN
+        help
+            Must match the GN board's local Bluetooth name. The GN role default is
+            ESP_PAN_GN.
+
+    choice EXAMPLE_NAP_UPLINK
+        prompt "NAP uplink interface"
+        default EXAMPLE_UPLINK_WIFI
+        depends on EXAMPLE_PAN_ROLE_NAP
+
+        config EXAMPLE_UPLINK_WIFI
+            bool "Wi-Fi station"
+
+        config EXAMPLE_UPLINK_ETHERNET
+            bool "Ethernet"
+            depends on SOC_EMAC_SUPPORT_1000M
+            select ETH_ENABLED
+            help
+                Internal EMAC uplink with the PHY selected below. The pin map
+                defaults follow the ESP32-S31-Function-CoreBoard-1.
+    endchoice
+
+    choice EXAMPLE_ETH_PHY
+        prompt "Ethernet PHY"
+        default EXAMPLE_ETH_PHY_YT8531
+        depends on EXAMPLE_PAN_ROLE_NAP && EXAMPLE_UPLINK_ETHERNET
+
+        config EXAMPLE_ETH_PHY_YT8531
+            bool "YT8531"
+            depends on SOC_EMAC_SUPPORT_1000M
+            help
+                Motorcomm YT8531 RGMII gigabit PHY, driven by the generic
+                IEEE 802.3 driver plus chip-specific RGMII Tx/Rx delay setup.
+    endchoice
+
+    if EXAMPLE_PAN_ROLE_NAP && EXAMPLE_UPLINK_ETHERNET
+
+        orsource "$IDF_PATH/examples/common_components/env_caps/$IDF_TARGET/Kconfig.env_caps"
+
+        config EXAMPLE_ETH_PHY_ADDR
+            int "Ethernet PHY address"
+            range -1 31
+            default -1
+            help
+                Set to -1 to auto-detect the PHY address.
+
+        config EXAMPLE_ETH_PHY_RST_GPIO
+            int "Ethernet PHY reset GPIO number"
+            range -1 ENV_GPIO_OUT_RANGE_MAX
+            default 7
+            help
+                Set to -1 to disable PHY chip hardware reset.
+
+        config EXAMPLE_ETH_MDC_GPIO
+            int "SMI MDC GPIO number"
+            range ENV_GPIO_RANGE_MIN ENV_GPIO_OUT_RANGE_MAX
+            default 5
+
+        config EXAMPLE_ETH_MDIO_GPIO
+            int "SMI MDIO GPIO number"
+            range ENV_GPIO_RANGE_MIN ENV_GPIO_OUT_RANGE_MAX
+            default 6
+
+        config EXAMPLE_ETH_RGMII_TX_CTL_GPIO
+            int "RGMII TX_CTL GPIO number"
+            range ENV_GPIO_RANGE_MIN ENV_GPIO_OUT_RANGE_MAX
+            default 12
+
+        config EXAMPLE_ETH_RGMII_TXD0_GPIO
+            int "RGMII TXD0 GPIO number"
+            range ENV_GPIO_RANGE_MIN ENV_GPIO_OUT_RANGE_MAX
+            default 8
+
+        config EXAMPLE_ETH_RGMII_TXD1_GPIO
+            int "RGMII TXD1 GPIO number"
+            range ENV_GPIO_RANGE_MIN ENV_GPIO_OUT_RANGE_MAX
+            default 9
+
+        config EXAMPLE_ETH_RGMII_TXD2_GPIO
+            int "RGMII TXD2 GPIO number"
+            range ENV_GPIO_RANGE_MIN ENV_GPIO_OUT_RANGE_MAX
+            default 10
+
+        config EXAMPLE_ETH_RGMII_TXD3_GPIO
+            int "RGMII TXD3 GPIO number"
+            range ENV_GPIO_RANGE_MIN ENV_GPIO_OUT_RANGE_MAX
+            default 11
+
+        config EXAMPLE_ETH_RGMII_TX_CLK_GPIO
+            int "RGMII TX_CLK GPIO number"
+            range ENV_GPIO_RANGE_MIN ENV_GPIO_OUT_RANGE_MAX
+            default 13
+
+        config EXAMPLE_ETH_RGMII_RX_CLK_GPIO
+            int "RGMII RX_CLK GPIO number"
+            range ENV_GPIO_RANGE_MIN ENV_GPIO_IN_RANGE_MAX
+            default 14
+
+        config EXAMPLE_ETH_RGMII_RX_CTL_GPIO
+            int "RGMII RX_CTL GPIO number"
+            range ENV_GPIO_RANGE_MIN ENV_GPIO_IN_RANGE_MAX
+            default 15
+
+        config EXAMPLE_ETH_RGMII_RXD0_GPIO
+            int "RGMII RXD0 GPIO number"
+            range ENV_GPIO_RANGE_MIN ENV_GPIO_IN_RANGE_MAX
+            default 19
+
+        config EXAMPLE_ETH_RGMII_RXD1_GPIO
+            int "RGMII RXD1 GPIO number"
+            range ENV_GPIO_RANGE_MIN ENV_GPIO_IN_RANGE_MAX
+            default 18
+
+        config EXAMPLE_ETH_RGMII_RXD2_GPIO
+            int "RGMII RXD2 GPIO number"
+            range ENV_GPIO_RANGE_MIN ENV_GPIO_IN_RANGE_MAX
+            default 17
+
+        config EXAMPLE_ETH_RGMII_RXD3_GPIO
+            int "RGMII RXD3 GPIO number"
+            range ENV_GPIO_RANGE_MIN ENV_GPIO_IN_RANGE_MAX
+            default 16
+
+        config EXAMPLE_ETH_RGMII_PHY_REF_CLK_GPIO
+            int "RGMII PHY reference clock GPIO number"
+            range -1 ENV_GPIO_RANGE_MAX
+            default -1
+            help
+                Optional PHY reference clock output. -1 leaves it unused.
+
+    endif # EXAMPLE_PAN_ROLE_NAP && EXAMPLE_UPLINK_ETHERNET
+
+    config EXAMPLE_WIFI_SSID
+        string "NAP Wi-Fi uplink SSID"
+        default "myssid"
+        depends on EXAMPLE_PAN_ROLE_NAP && EXAMPLE_UPLINK_WIFI
+
+    config EXAMPLE_WIFI_PASSWORD
+        string "NAP Wi-Fi uplink password"
+        default "mypassword"
+        depends on EXAMPLE_PAN_ROLE_NAP && EXAMPLE_UPLINK_WIFI
+
+    config EXAMPLE_NAP_FALLBACK_DNS
+        string "NAP fallback DNS"
+        default "8.8.8.8"
+        depends on EXAMPLE_PAN_ROLE_NAP
+        help
+            Used when the uplink has no DNS. An empty string disables fallback.
+
+    config EXAMPLE_PING_COUNT
+        int "ICMP echo count after PAN got IP"
+        default 4
+        range 1 16
+        depends on EXAMPLE_PAN_ROLE_PANU
+        help
+            PANU pings the DHCP gateway after it gets an address to verify the PAN
+            data path. When the peer is NAP, a gateway reply can start the HTTP
+            speed test below.
+
+    config EXAMPLE_PING_TIMEOUT_MS
+        int "ICMP echo timeout (ms)"
+        default 1000
+        range 100 10000
+        depends on EXAMPLE_PAN_ROLE_PANU
+
+    config EXAMPLE_SPEEDTEST_URL
+        string "HTTP URL for Internet speed test (NAP peer)"
+        default "http://speed.cloudflare.com/__down?bytes=262144"
+        depends on EXAMPLE_PAN_ROLE_PANU && EXAMPLE_PANU_PEER_NAP
+        help
+            After the hub gateway replies at least once, PANU downloads this
+            http:// URL through the NAP and logs throughput. An empty string
+            disables the test. HTTPS is not supported. For the default
+            Cloudflare URL, keep bytes= equal to the download limit below.
+
+    config EXAMPLE_SPEEDTEST_MAX_BYTES
+        int "Internet speed test download limit"
+        default 262144
+        range 4096 1048576
+        depends on EXAMPLE_PAN_ROLE_PANU && EXAMPLE_PANU_PEER_NAP
+        help
+            Stop reading after this many HTTP body bytes. The test also stops
+            at Content-Length, or after 60 seconds. For the default Cloudflare
+            URL, keep this equal to the bytes= query.
+
+endmenu
