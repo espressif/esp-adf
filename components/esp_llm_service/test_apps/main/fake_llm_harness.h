@@ -36,6 +36,8 @@ typedef struct {
     int64_t     emit_pts;
     int64_t     emit_dts;
     int         destroy_fail_remaining;
+    const char *raw_event_name;   /*!< If set, start emits this backend-raw event with raw_event_value */
+    int         raw_event_value;  /*!< int payload of the raw event emitted on start */
     atomic_int  start_count;
     atomic_int  stop_count;
     atomic_int  destroy_count;
@@ -44,14 +46,16 @@ typedef struct {
 } fake_llm_adapter_ctl_t;
 
 typedef struct {
-    esp_media_service_t           media;
-    SemaphoreHandle_t             entered;
-    SemaphoreHandle_t             release;
-    bool                          hang;
-    uint8_t                       payload[320];
-    esp_media_track_info_t        track;
-    esp_media_provider_ops_t      provider_ops;
-    esp_media_provider_t          provider;
+    esp_media_service_t       media;
+    SemaphoreHandle_t         entered;
+    SemaphoreHandle_t         release;
+    bool                      hang;
+    atomic_bool               aborted;            /*!< Mimic capture provider_aborted: acquire returns INVALID_STATE */
+    uint32_t                  frame_interval_ms;  /*!< Delay before each non-hang frame; 0 = none */
+    uint8_t                   payload[320];
+    esp_media_track_info_t    track;
+    esp_media_provider_ops_t  provider_ops;
+    esp_media_provider_t      provider;
 } fake_hang_src_t;
 
 #define FAKE_LLM_ALL_STREAMS  ((1U << ESP_LLM_MEDIA_STREAM_COUNT) - 1U)
@@ -69,6 +73,8 @@ esp_err_t fake_hang_src_create_video(fake_hang_src_t **out_src);
 void fake_hang_src_destroy(fake_hang_src_t *src);
 
 void fake_hang_src_set_hang(fake_hang_src_t *src, bool hang);
+
+void fake_hang_src_set_aborted(fake_hang_src_t *src, bool aborted);
 
 esp_err_t fake_hang_src_wait_entered(fake_hang_src_t *src, uint32_t timeout_ms);
 

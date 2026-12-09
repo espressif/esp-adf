@@ -55,9 +55,22 @@ typedef struct {
  *         Capture and player are application-owned. Fill streams[] with the
  *         formats those endpoints must use, then create capture/player from
  *         the same cfg. audio_ai_cfg.capture is borrowed only to attach AFE
- *         features. downlink_cb is an optional tap: the service still writes
- *         linked player-route frames to the shared provider. Filter by
+ *         features. downlink_cb is an optional best-effort tap when a player
+ *         is linked: the service still writes linked player-route frames to
+ *         the shared provider, and callback errors are logged without failing
+ *         player delivery. Filter by
  *         frame->type. Frame payload is valid only during the callback.
+ *         downlink_cb runs synchronously on the adapter/SDK callback thread
+ *         (or inside esp_service_start() for early downlink); return quickly
+ *         and do not call esp_service_start(), esp_service_stop(),
+ *         esp_llm_service_destroy(), or other lifecycle/blocking control-plane
+ *         APIs from inside downlink_cb.
+ *         While RUNNING, each linked uplink is consumed by its own task. An
+ *         uplink provider acquire_frame() returning ESP_ERR_INVALID_STATE
+ *         (e.g. capture stopped and aborted its providers) is an upstream
+ *         pause: no ESP_LLM_EVENT_ERROR, the task backs off and polls again
+ *         until the service stops. Other non-timeout acquire errors publish
+ *         ESP_LLM_EVENT_ERROR and end that uplink.
  */
 typedef struct esp_llm_service_cfg {
     const char                   *name;                                 /*!< NULL to use adapter name */
@@ -80,8 +93,18 @@ typedef struct esp_llm_service_cfg {
  *         during this call. Control-plane APIs must run on one application thread
  *         and must not overlap (`send_*`, `cancel_response`, `trigger_wakeup`,
  *         `trigger_sleep`, `keep_awake`). `enable_uplink_track` is thread-safe
- *         and may be called from an event-hub handler. Other event callbacks
- *         run on the event-hub context.
+ *         and may be called from an event-hub handler. Callback subscribers
+ *         run synchronously on the publishing thread (uplink task, AFE
+ *         callback or adapter SDK thread); there is no dedicated hub thread.
+ *         Handlers must return quickly and must not call lifecycle control
+ *         APIs (esp_service_start(), esp_service_stop(),
+ *         esp_llm_service_destroy()) or other blocking control-plane APIs
+ *         from the event dispatcher context: reentrant lifecycle calls are
+ *         rejected or may time out/deadlock because stop waits for the uplink
+ *         task. The same non-reentrancy rule applies to downlink_cb: do not
+ *         call esp_service_stop() or esp_llm_service_destroy() from inside
+ *         downlink_cb. Use a queue subscriber or post the request to an
+ *         application thread instead.
  *
  * @param[in]   adapter           Adapter descriptor
  * @param[in]   adapter_cfg       Typed adapter configuration
@@ -114,7 +137,8 @@ esp_err_t esp_llm_service_create(const esp_llm_adapter_desc_t *adapter,
  * @return
  *       - ESP_OK                 On success
  *       - ESP_ERR_INVALID_ARG    If service or *service is NULL
- *       - ESP_ERR_INVALID_STATE  If called from a callback or active lifecycle hook
+ *       - ESP_ERR_INVALID_STATE  If called from a callback or active lifecycle
+ *                                hook, or if an uplink task is still running
  *       - Others                 If stopping or releasing the adapter failed
  */
 esp_err_t esp_llm_service_destroy(esp_llm_service_t **service);
@@ -174,6 +198,12 @@ esp_err_t esp_llm_service_send_custom_data(esp_llm_service_t *service, const cha
 /**
  * @brief  Cancel the current response, keep the session
  *
+ * @note  Application calls follow the control-plane rule of
+ *         esp_llm_service_create(). When
+ *         esp_llm_service_set_wakeup_cancel_response() is enabled, the service
+ *         also calls this from the AFE callback thread on wake-up, so it may
+ *         overlap application send_* calls and uplink send_frame().
+ *
  * @param[in]  service  Running service handle
  *
  * @return
@@ -210,7 +240,9 @@ esp_err_t esp_llm_service_enable_uplink_track(esp_llm_service_t *service,
  * @brief  Cancel the current response when a wake-up starts
  *
  * @note  Requires audio AI with ESP_AUDIO_CAPTURE_SERVICE_AI_FEATURE_WN in
- *         feature_mask. Call after create. Not ISR-safe.
+ *         feature_mask. Call after create. Not ISR-safe. When enabled, adapter
+ *         cancel_response() runs on the AFE callback thread, concurrently with
+ *         the application control thread, uplink tasks and adapter callbacks.
  *
  * @param[in]  service  Service handle
  * @param[in]  enable   True to cancel on wake-up start
@@ -225,9 +257,10 @@ esp_err_t esp_llm_service_set_wakeup_cancel_response(esp_llm_service_t *service,
 /**
  * @brief  Set the downlink track-manager cache size for one media type
  *
- * @note  Must run while the service is not RUNNING, and before the downlink
- *         provider is exported (`esp_media_service_link()` / get_provider).
- *         cache_size 0 restores the default (16 KB audio, 128 KB video).
+ * @note  Must run while the service is INITIALIZED (stopped), and before the
+ *         downlink provider is exported (`esp_media_service_link()` /
+ *         get_provider). cache_size 0 restores the default (16 KB audio,
+ *         128 KB video).
  *
  * @param[in]  service     Service handle
  * @param[in]  type        ESP_MEDIA_TRACK_TYPE_AUDIO or ESP_MEDIA_TRACK_TYPE_VIDEO
@@ -236,8 +269,10 @@ esp_err_t esp_llm_service_set_wakeup_cancel_response(esp_llm_service_t *service,
  * @return
  *       - ESP_OK                 On success
  *       - ESP_ERR_INVALID_ARG    If service is NULL or type is not audio/video
- *       - ESP_ERR_INVALID_STATE  If the service is RUNNING or the provider was exported
- *       - Others                 Error returned while rebuilding the downlink
+ *       - ESP_ERR_INVALID_STATE  If the service is not INITIALIZED or the provider was exported
+ *       - Others                 Error returned while rebuilding the downlink; the
+ *                                previous cache size is restored and the downlink
+ *                                is rebuilt with it
  */
 esp_err_t esp_llm_service_set_downlink_cache_size(esp_llm_service_t *service,
                                                   esp_media_track_type_t type,

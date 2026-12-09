@@ -10,7 +10,8 @@ Core files:
 
 - `include/esp_llm_service.h` — create/destroy, send, cancel, capabilities
 - `include/esp_llm_adapter.h` — adapter descriptor, ops, stream IDs, capability bits
-- `include/esp_llm_common.h` — events, audio-AI policy, uplink task names
+- `include/esp_llm_common.h` — events, audio-AI policy
+- `include/esp_llm_scheduler.h` — service name, uplink task names
 - `include/esp_llm_service_mcp.h` — optional MCP tools
 - `private_include/esp_llm_adapter_utils.h` — adapter-only helpers: PTS derivation and `esp_llm_adapter_ctx_get()`
 
@@ -99,13 +100,14 @@ On LLM start, each enabled and linked uplink runs its own consume task: `acquire
 - `ESP_LLM_CAP_VISION` accepts a VIDEO frame without `video_up`. `ESP_LLM_CAP_VIDEO_INPUT` is streamed video.
 - IMAGE-mode backends may return `ESP_OK` while dropping frames until they request a snapshot.
 - `frame->data` and `frame->user_data` are valid only during `send_frame()`. PTS is not required on this uplink path.
+- `acquire_frame` returning `ESP_ERR_INVALID_STATE` (capture stopped/aborted) is an upstream pause: no ERROR event, back off `ESP_LLM_SERVICE_UPLINK_FRAME_TIMEOUT_MS` and poll again until LLM stop. On `ESP_ERR_TIMEOUT`, the task skips the cycle and keeps polling without exiting or publishing an error. Other non-timeout acquire errors publish `ESP_LLM_EVENT_ERROR` and end that uplink.
 - `esp_llm_service_enable_uplink_track()` gates audio or video send without stopping capture. It is thread-safe, may be called from a wake-up handler, and persists across stop/start.
 
 ## Downlink
 
 Pick one or both:
 
-- **Provider (default):** LLM exports one shared dual-track provider. App links `AUDIO_DN` (or `VIDEO_DN` if audio is unused) once to `esp_video_player_service`.
+- **Provider (default):** LLM exports one shared dual-track provider. App links `AUDIO_DN` (or `VIDEO_DN` if audio is unused) once to `esp_audio_player_service` (audio-only) or `esp_video_player_service` (audio + video), both sharing the `esp_player_service` interface.
 - **Callback tap:** set `cfg.service.downlink_cb`. It observes every downlink frame (`frame->type` is AUDIO or VIDEO) and does not replace the provider. Link a player as well if the application still wants playback. Frame is valid only during the callback; copy if it must outlive the call.
 
 Adapters must fill `frame->pts` (`esp_llm_pts_from_pcm()` / `esp_llm_pts_from_video_fps()`). `ESP_LLM_PTS_ABSENT` is `-1`; 0 ms is a valid start. If DTS is not independent, set `dts` to PTS or `ESP_LLM_PTS_ABSENT`. Call `esp_llm_service_set_downlink_cache_size()` before link if needed; it is rejected after the provider is exported.
@@ -138,11 +140,12 @@ Subscribe with `esp_service_event_subscribe()`. Hub payload is `esp_llm_event_t`
 - Raw backend events: `common_id = ESP_LLM_EVENT_NONE`, hub ID `ESP_LLM_EVENT_BACKEND_RAW`, name in `backend_event_name`
 - Downlink audio/video is not an event
 - `payload` and string fields are valid only during the handler
-- Handlers run on the event-hub context; return quickly
+- Callback handlers run synchronously on the publishing thread (uplink task, AFE callback or adapter SDK thread); return quickly
+- Do not call lifecycle control APIs (`esp_service_start()`, `esp_service_stop()`, `esp_llm_service_destroy()`) or other blocking control-plane APIs from an event handler or `downlink_cb` (reentrant lifecycle calls are rejected or may time out/deadlock because stop waits for the uplink task); use a queue subscriber or post to an application thread
 
 ## Send And Cancel
 
-Call only while the service is RUNNING, from the application control thread (`send_*` / `cancel_response` / trigger_*). Empty `send_text()` and `send_custom_data()` strings return `ESP_ERR_INVALID_ARG`. `enable_uplink_track` may also run from the event-hub context.
+Call only while the service is RUNNING, from the application control thread (`send_*` / `cancel_response` / trigger_*). Empty `send_text()` and `send_custom_data()` strings return `ESP_ERR_INVALID_ARG`. `enable_uplink_track` may also run from an event handler.
 
 - `esp_llm_service_send_text()`
 - `esp_llm_service_send_frame()`
@@ -154,9 +157,10 @@ Unsupported capability returns `ESP_ERR_NOT_SUPPORTED`.
 
 ## Threading
 
-- Control-plane APIs (`create`, `destroy`, `send_*`, `cancel_response`, getters, trigger_*) are single-threaded and must not overlap
+- Control-plane APIs (`create`, `destroy`, `send_*`, `cancel_response`, getters, trigger_*) are single-threaded and must not overlap when called by the application
+- With `esp_llm_service_set_wakeup_cancel_response(true)`, the service itself calls `cancel_response` from the AFE callback thread; it may overlap application `send_*` calls
 - `esp_llm_service_enable_uplink_track()` is thread-safe and may be called from an event-hub handler
-- Uplink tasks and audio-AI callbacks may call adapter `send_frame` / `cancel_response` concurrently; adapters must be thread-safe on the data plane
+- Uplink tasks and audio-AI callbacks may call adapter `send_frame` / `cancel_response` concurrently; adapter `cancel_response` must be safe against `send_frame`, `send_text`, `send_custom_data`, its own SDK callbacks and `downlink_frame` (including reconnects)
 - `esp_service_stop()` before destroy
 - MCP start/stop/send tools are debug-only and must not race the control thread
 
@@ -195,7 +199,7 @@ Two instances must not attach AFE to the same capture at the same time.
 - Stream formats come from `cfg.service.streams[]`, not from an adapter getter
 - Start order is player → LLM → capture; stop is capture → LLM → player
 - No duplicate `send_frame()` on a linked uplink
-- Downlink is either provider link or callback, not both
+- Downlink uses the provider link, the `downlink_cb` tap, or both; the tap does not replace the provider
 - `audio_ai_cfg.capture` is set only when AFE is needed; capture is not RUNNING at LLM start
 - Event handlers do not retain `payload` pointers
 - Control-plane calls stay on one thread

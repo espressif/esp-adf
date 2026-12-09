@@ -19,7 +19,7 @@
         },
         "index": {
           "type": "integer",
-          "description": "Must be 0 for this registered instance; used when name is omitted"
+          "description": "Must be 0 for this registered instance; used when name is omitted, defaults to 0"
         }
       }
     }
@@ -36,7 +36,7 @@
         },
         "index": {
           "type": "integer",
-          "description": "Must be 0 for this registered instance; used when name is omitted"
+          "description": "Must be 0 for this registered instance; used when name is omitted, defaults to 0"
         }
       }
     }
@@ -53,7 +53,7 @@
         },
         "index": {
           "type": "integer",
-          "description": "Must be 0 for this registered instance; used when name is omitted"
+          "description": "Must be 0 for this registered instance; used when name is omitted, defaults to 0"
         }
       }
     }
@@ -70,7 +70,7 @@
         },
         "index": {
           "type": "integer",
-          "description": "Must be 0 for this registered instance; used when name is omitted"
+          "description": "Must be 0 for this registered instance; used when name is omitted, defaults to 0"
         },
         "text": {
           "type": "string",
@@ -92,7 +92,7 @@
         },
         "index": {
           "type": "integer",
-          "description": "Must be 0 for this registered instance; used when name is omitted"
+          "description": "Must be 0 for this registered instance; used when name is omitted, defaults to 0"
         },
         "data": {
           "type": "string",
@@ -114,7 +114,7 @@
         },
         "index": {
           "type": "integer",
-          "description": "Must be 0 for this registered instance; used when name is omitted"
+          "description": "Must be 0 for this registered instance; used when name is omitted, defaults to 0"
         }
       }
     }

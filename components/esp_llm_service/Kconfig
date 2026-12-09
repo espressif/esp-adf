@@ -9,13 +9,22 @@ menu "ESP LLM Service"
 
     config ESP_LLM_SERVICE_UPLINK_FRAME_TIMEOUT_MS
         int "Uplink acquire_frame timeout (ms)"
+        range 10 1000
         default 100
+        help
+            Timeout passed to each uplink provider acquire_frame call, also used as the
+            back-off while the upstream provider is paused. On ESP_ERR_TIMEOUT the
+            consume task skips this cycle and keeps polling without exiting or
+            emitting an error. Must be non-zero: a zero timeout makes the consume task
+            spin without blocking and starve same-priority tasks.
 
     config ESP_LLM_SERVICE_UPLINK_STOP_TIMEOUT_MS
         int "Uplink task stop wait timeout (ms)"
+        range 100 15000
         default 5000
         help
             Maximum time to wait for each media consume task to exit on stop.
+            Must be at least 2 * ESP_LLM_SERVICE_UPLINK_FRAME_TIMEOUT_MS.
 
     config ESP_LLM_SERVICE_TEST_HOOKS
         bool "Enable LLM service unit-test hooks"

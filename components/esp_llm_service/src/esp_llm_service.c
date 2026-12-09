@@ -3,9 +3,13 @@
  * SPDX-License-Identifier: LicenseRef-Espressif-Modified-MIT
  */
 
+#include <inttypes.h>
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
+
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 
 #include "esp_log.h"
 
@@ -198,6 +202,40 @@ static esp_err_t destroy_adapter_ctx(esp_llm_service_t *service)
     return ESP_OK;
 }
 
+static bool enter_active_call(esp_llm_service_t *service)
+{
+    if (!atomic_load_explicit(&service->accepting_calls, memory_order_acquire)) {
+        return false;
+    }
+    atomic_fetch_add_explicit(&service->active_calls, 1, memory_order_seq_cst);
+    if (!atomic_load_explicit(&service->accepting_calls, memory_order_seq_cst)) {
+        atomic_fetch_sub_explicit(&service->active_calls, 1, memory_order_release);
+        return false;
+    }
+    return true;
+}
+
+static void exit_active_call(esp_llm_service_t *service)
+{
+    atomic_fetch_sub_explicit(&service->active_calls, 1, memory_order_release);
+}
+
+static esp_err_t drain_active_calls(esp_llm_service_t *service)
+{
+    atomic_store_explicit(&service->accepting_calls, false, memory_order_seq_cst);
+    TickType_t deadline = xTaskGetTickCount() + pdMS_TO_TICKS(CONFIG_ESP_LLM_SERVICE_UPLINK_STOP_TIMEOUT_MS);
+    while (atomic_load_explicit(&service->active_calls, memory_order_seq_cst) > 0) {
+        if ((int32_t)(xTaskGetTickCount() - deadline) >= 0) {
+            ESP_LOGE(TAG, "Stop '%s': timed out waiting for %d in-flight adapter call(s)",
+                     esp_llm_adapter_name(service),
+                     atomic_load_explicit(&service->active_calls, memory_order_relaxed));
+            return ESP_ERR_TIMEOUT;
+        }
+        vTaskDelay(1);
+    }
+    return ESP_OK;
+}
+
 static esp_err_t service_on_start(esp_service_t *base)
 {
     esp_llm_service_t *service = (esp_llm_service_t *)base;
@@ -239,6 +277,7 @@ static esp_err_t service_on_start(esp_service_t *base)
         }
         goto stop_adapter;
     }
+    atomic_store_explicit(&service->accepting_calls, true, memory_order_release);
     return ESP_OK;
 
 stop_adapter:
@@ -268,6 +307,10 @@ static esp_err_t service_on_stop(esp_service_t *base)
         return ESP_ERR_INVALID_ARG;
     }
 
+    /* Block new external adapter calls (including wake-up cancel_response from
+       AFE callbacks) before tearing down uplink, AFE, and the adapter. */
+    atomic_store_explicit(&service->accepting_calls, false, memory_order_seq_cst);
+
     esp_err_t ret = esp_llm_media_stop_uplink(service);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Stop '%s': uplink stop returned %s",
@@ -279,15 +322,18 @@ static esp_err_t service_on_stop(esp_service_t *base)
         return ret != ESP_OK ? ret : ESP_ERR_TIMEOUT;
     }
 
-    /* Capture is stopped; release AFE before adapter/downlink teardown so
-       another instance can attach even if this stop later fails. */
+    /* Capture is stopped; release AFE before stopping the adapter.
+       If detach fails, AFE callbacks may still be attached, so do not call
+       adapter stop while keeping accepting_calls closed. */
     esp_err_t detach_ret = esp_llm_audio_ai_detach(service);
     if (detach_ret != ESP_OK) {
         ESP_LOGE(TAG, "Stop '%s': AI audio detach returned %s",
                  esp_llm_adapter_name(service), esp_err_to_name(detach_ret));
-        record_first_error(&ret, detach_ret);
+        return detach_ret;
     }
 
+    /* Stop the adapter before draining in-flight external calls so any
+       blocking network send_* unblocks immediately instead of timing out. */
     esp_err_t adapter_ret = service->adapter_desc->ops->stop(service->adapter_ctx);
     if (adapter_ret != ESP_OK) {
         ESP_LOGE(TAG, "Stop '%s' failed: adapter returned %s",
@@ -296,6 +342,15 @@ static esp_err_t service_on_stop(esp_service_t *base)
         /* Keep the downlink alive until adapter callbacks stop. */
         return ret;
     }
+
+    esp_err_t drain_ret = drain_active_calls(service);
+    if (drain_ret != ESP_OK) {
+        /* An in-flight adapter call has not finished. Keep the downlink alive
+           so a later stop/destroy can retry safely. */
+        record_first_error(&ret, drain_ret);
+        return ret;
+    }
+
     esp_err_t downlink_ret = esp_llm_media_stop_downlink(service);
     if (downlink_ret != ESP_OK) {
         ESP_LOGE(TAG, "Stop '%s': downlink stop returned %s",
@@ -318,7 +373,16 @@ static void destroy_uplink_semaphores(esp_llm_service_t *service)
 
 static esp_err_t release_service_resources(esp_llm_service_t *service)
 {
+    if (esp_llm_uplink_running(service)) {
+        ESP_LOGE(TAG, "Destroy '%s' failed: uplink task is still running; call esp_service_stop() first",
+                 esp_llm_adapter_name(service));
+        return ESP_ERR_INVALID_STATE;
+    }
     esp_err_t ret = esp_llm_audio_ai_detach(service);
+    if (ret != ESP_OK) {
+        return ret;
+    }
+    ret = drain_active_calls(service);
     if (ret != ESP_OK) {
         return ret;
     }
@@ -388,7 +452,10 @@ esp_err_t esp_llm_service_create(const esp_llm_adapter_desc_t *adapter,
     atomic_init(&service->audio_uplink_enabled, true);
     atomic_init(&service->video_uplink_enabled, true);
     atomic_init(&service->uplink_send_allowed, false);
+    atomic_init(&service->accepting_calls, false);
+    atomic_init(&service->active_calls, 0);
     atomic_init(&service->wakeup_cancel_response, false);
+    atomic_init(&service->downlink.provider_exported, false);
 
     ret = validate_audio_ai(service);
     if (ret != ESP_OK) {
@@ -476,7 +543,12 @@ esp_err_t esp_llm_service_send_text(esp_llm_service_t *service, const char *text
     if (ret != ESP_OK) {
         return ret;
     }
+    if (!enter_active_call(service)) {
+        ESP_LOGE(TAG, "Send text failed: service is stopping");
+        return ESP_ERR_INVALID_STATE;
+    }
     ret = ops->send_text(service->adapter_ctx, text);
+    exit_active_call(service);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Send text failed: backend '%s' returned %s",
                  esp_llm_adapter_name(service), esp_err_to_name(ret));
@@ -516,7 +588,12 @@ esp_err_t esp_llm_service_send_frame(esp_llm_service_t *service, const esp_media
     if (!esp_llm_uplink_type_enabled(service, frame->type)) {
         return ESP_OK;
     }
+    if (!enter_active_call(service)) {
+        ESP_LOGE(TAG, "Send %s failed: service is stopping", kind);
+        return ESP_ERR_INVALID_STATE;
+    }
     ret = ops->send_frame(service->adapter_ctx, frame);
+    exit_active_call(service);
     if (ret != ESP_OK && ret != ESP_ERR_INVALID_STATE && ret != ESP_ERR_NOT_SUPPORTED) {
         ESP_LOGE(TAG, "Send %s failed: backend '%s' returned %s",
                  kind, esp_llm_adapter_name(service), esp_err_to_name(ret));
@@ -536,7 +613,12 @@ esp_err_t esp_llm_service_send_custom_data(esp_llm_service_t *service, const cha
     if (ret != ESP_OK) {
         return ret;
     }
+    if (!enter_active_call(service)) {
+        ESP_LOGE(TAG, "Send custom data failed: service is stopping");
+        return ESP_ERR_INVALID_STATE;
+    }
     ret = ops->send_custom_data(service->adapter_ctx, data);
+    exit_active_call(service);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Send custom data failed: backend '%s' returned %s",
                  esp_llm_adapter_name(service), esp_err_to_name(ret));
@@ -552,7 +634,12 @@ esp_err_t esp_llm_service_cancel_response(esp_llm_service_t *service)
     if (ret != ESP_OK) {
         return ret;
     }
+    if (!enter_active_call(service)) {
+        ESP_LOGE(TAG, "Cancel response failed: service is stopping");
+        return ESP_ERR_INVALID_STATE;
+    }
     ret = ops->cancel_response(service->adapter_ctx);
+    exit_active_call(service);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Cancel response failed: backend '%s' returned %s",
                  esp_llm_adapter_name(service), esp_err_to_name(ret));
@@ -636,17 +723,26 @@ esp_err_t esp_llm_service_set_downlink_cache_size(esp_llm_service_t *service,
     if (ret != ESP_OK) {
         return ret;
     }
-    if (state == ESP_SERVICE_STATE_RUNNING || service->downlink.provider_exported) {
+    if (state != ESP_SERVICE_STATE_INITIALIZED || atomic_load(&service->downlink.provider_exported)) {
         return ESP_ERR_INVALID_STATE;
     }
 
-    if (type == ESP_MEDIA_TRACK_TYPE_AUDIO) {
-        service->downlink.audio_cache_size = cache_size;
-    } else {
-        service->downlink.video_cache_size = cache_size;
-    }
+    uint32_t *size_slot = type == ESP_MEDIA_TRACK_TYPE_AUDIO ? &service->downlink.audio_cache_size : &service->downlink.video_cache_size;
+    uint32_t old_size = *size_slot;
+    *size_slot = cache_size;
+    /* Release the old manager first so both caches never coexist in memory. */
     esp_llm_media_destroy_downlink(service);
-    return esp_llm_media_create_downlink(service);
+    ret = esp_llm_media_create_downlink(service);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Set downlink cache size %" PRIu32 " failed: %s; restoring %" PRIu32,
+                 cache_size, esp_err_to_name(ret), old_size);
+        *size_slot = old_size;
+        esp_err_t restore_ret = esp_llm_media_create_downlink(service);
+        if (restore_ret != ESP_OK) {
+            ESP_LOGE(TAG, "Restore downlink cache failed: %s", esp_err_to_name(restore_ret));
+        }
+    }
+    return ret;
 }
 
 esp_err_t esp_llm_service_get_capabilities(esp_llm_service_t *service, esp_llm_capability_t *out_caps)

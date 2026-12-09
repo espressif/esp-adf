@@ -130,6 +130,35 @@ TEST_CASE("llm mcp register list and session tools", "[esp_llm_service][mcp]")
     TEST_ASSERT_TRUE(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(json, "ok")));
     cJSON_Delete(json);
 
+    /* name and index are both optional in the schema: {} selects index 0. */
+    memset(result, 0, sizeof(result));
+    TEST_ESP_OK(invoke_tool(ESP_SERVICE_BASE(llm), "esp_llm_service_get_session",
+                            "{}", result, sizeof(result)));
+    json = cJSON_Parse(result);
+    TEST_ASSERT_NOT_NULL(json);
+    TEST_ASSERT_TRUE(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(json, "ok")));
+    cJSON_Delete(json);
+    memset(result, 0, sizeof(result));
+    TEST_ASSERT_NOT_EQUAL(ESP_OK, invoke_tool(ESP_SERVICE_BASE(llm), "esp_llm_service_get_session",
+                                              "{\"index\":1}", result, sizeof(result)));
+    /* Explicit name must be a non-empty string; invalid types/empty must not fall back to index 0. */
+    memset(result, 0, sizeof(result));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG,
+                      invoke_tool(ESP_SERVICE_BASE(llm), "esp_llm_service_get_session",
+                                  "{\"name\":\"\"}", result, sizeof(result)));
+    memset(result, 0, sizeof(result));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG,
+                      invoke_tool(ESP_SERVICE_BASE(llm), "esp_llm_service_get_session",
+                                  "{\"name\":123}", result, sizeof(result)));
+    memset(result, 0, sizeof(result));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG,
+                      invoke_tool(ESP_SERVICE_BASE(llm), "esp_llm_service_get_session",
+                                  "{\"name\":null}", result, sizeof(result)));
+    memset(result, 0, sizeof(result));
+    TEST_ASSERT_EQUAL(ESP_ERR_NOT_FOUND,
+                      invoke_tool(ESP_SERVICE_BASE(llm), "esp_llm_service_get_session",
+                                  "{\"name\":\"other_llm\"}", result, sizeof(result)));
+
     memset(result, 0, sizeof(result));
     TEST_ESP_OK(invoke_tool(ESP_SERVICE_BASE(llm), "esp_llm_service_start",
                             "{\"name\":\"mcp_llm\"}", result, sizeof(result)));

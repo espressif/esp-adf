@@ -115,7 +115,11 @@ static esp_err_t resolve_llm_service(esp_llm_service_t *self, const cJSON *root,
     }
 
     const cJSON *name_item = root != NULL ? cJSON_GetObjectItemCaseSensitive(root, "name") : NULL;
-    if (cJSON_IsString(name_item) && name_item->valuestring != NULL && name_item->valuestring[0] != '\0') {
+    if (name_item != NULL) {
+        if (!cJSON_IsString(name_item) || name_item->valuestring == NULL || name_item->valuestring[0] == '\0') {
+            ESP_LOGE(TAG, "Resolve session failed: name is invalid");
+            return ESP_ERR_INVALID_ARG;
+        }
         if (strcmp(name_item->valuestring, session_instance_name(self)) != 0) {
             ESP_LOGE(TAG, "Resolve session failed: name '%s' is not this service",
                      name_item->valuestring);
@@ -125,8 +129,9 @@ static esp_err_t resolve_llm_service(esp_llm_service_t *self, const cJSON *root,
         return ESP_OK;
     }
 
+    /* Both selectors are optional in the schema; an omitted index means 0 (this instance). */
     const cJSON *index_item = root != NULL ? cJSON_GetObjectItemCaseSensitive(root, "index") : NULL;
-    if (!cJSON_IsNumber(index_item) || index_item->valuedouble != 0) {
+    if (index_item != NULL && (!cJSON_IsNumber(index_item) || index_item->valuedouble != 0)) {
         ESP_LOGE(TAG, "Resolve session failed: name or index is invalid");
         return ESP_ERR_INVALID_ARG;
     }

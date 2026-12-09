@@ -78,6 +78,8 @@ static void wakeup_callback(int state, int trigger_channel, void *ctx)
     };
     emit_event(helper, ESP_LLM_EVENT_WAKEUP, state ? "WAKEUP" : "WAKEUP_END",
                &info, sizeof(info));
+    /* Runs on the AFE callback thread and may overlap application send_* calls;
+     * adapter cancel_response() must be thread-safe (see esp_llm_adapter_ops_t) */
     if (state != 0 && atomic_load(&helper->service->wakeup_cancel_response)) {
         esp_err_t ret = esp_llm_service_cancel_response(helper->service);
         if (ret != ESP_OK) {
