@@ -57,14 +57,15 @@ typedef struct {
  * @brief  Access-check policy for HTTP Internet availability
  */
 typedef struct {
-    const char                           *url;                           /*!< Primary HTTP probe URL; empty disables probing */
-    uint32_t                              check_period_min;              /*!< Check interval in minutes; 0 means check once on probe start */
+    const char                           *url;                           /*!< Probe URL; empty disables probing */
+    uint32_t                              check_period_min;              /*!< Check interval in minutes;
+                                                                              0 means check once on probe start */
     uint32_t                              timeout_ms;                    /*!< HTTP client timeout per request */
     uint16_t                              expected_status;               /*!< Expected HTTP status code (e.g. 204) */
     uint32_t                              blocked_seconds;               /*!< Blacklist duration after probe failure */
     bool                                  latency_check;                 /*!< Whether latency check is enabled */
-    uint32_t                              latency_max_ms;                /*!< Maximum acceptable RTT in ms, 0 disables */
-    uint8_t                               latency_degraded_consecutive;  /*!< Consecutive degraded checks before event */
+    uint32_t                              latency_max_ms;                /*!< Max acceptable RTT in ms, 0 disables */
+    uint8_t                               latency_degraded_consecutive;  /*!< Degraded checks in a row to report */
     esp_wifi_service_selector_task_cfg_t  task;                          /*!< Worker task configuration */
 } esp_wifi_service_selector_probe_cfg_t;
 
@@ -73,12 +74,13 @@ typedef struct {
  */
 typedef struct {
     const char                           *url;                              /*!< Optional URL for throughput sampling */
-    uint32_t                              check_period_min;                 /*!< Check interval minutes; 0 means once on start */
-    uint32_t                              min_kbps;                         /*!< Minimum acceptable throughput in kbps */
-    uint32_t                              max_bytes;                        /*!< Max bytes to read for throughput sample */
+    uint32_t                              check_period_min;                 /*!< Check interval in minutes;
+                                                                                 0 means once on start */
+    uint32_t                              min_kbps;                         /*!< Min acceptable throughput (kbps) */
+    uint32_t                              max_bytes;                        /*!< Max bytes read per sample */
     uint32_t                              timeout_ms;                       /*!< Timeout for throughput request */
-    uint32_t                              blocked_seconds;                  /*!< Blacklist duration after throughput degraded */
-    uint8_t                               throughput_degraded_consecutive;  /*!< Consecutive degraded checks before event */
+    uint32_t                              blocked_seconds;                  /*!< Blacklist duration when degraded */
+    uint8_t                               throughput_degraded_consecutive;  /*!< Degraded checks in a row to report */
     esp_wifi_service_selector_task_cfg_t  task;                             /*!< Worker task configuration */
 } esp_wifi_service_selector_throughput_cfg_t;
 
@@ -98,7 +100,8 @@ typedef struct {
  *         or selector stop.
  */
 typedef struct {
-    const uint32_t *scan_retry_ms;      /*!< Scan retry backoff table copied during init; NULL with scan_retry_num 0 uses defaults */
+    const uint32_t *scan_retry_ms;      /*!< Scan retry backoff table copied during init;
+                                             NULL with scan_retry_num 0 uses defaults */
     uint8_t         scan_retry_num;     /*!< Number of scan_retry_ms entries; 0 uses defaults */
     uint8_t         max_connect_retry;  /*!< Max consecutive connect failures; 0 retries forever */
 } esp_wifi_service_selector_retry_cfg_t;
@@ -107,12 +110,14 @@ typedef struct {
  * @brief  Roam / selection policy (triggers, ranking, and optional HTTP checks)
  */
 typedef struct {
-    uint32_t                                    triggers_mask;                                          /*!< Bitwise OR of ::esp_wifi_service_selector_trigger_mask_t */
-    esp_wifi_service_selector_criterion_t       select_order[ESP_WIFI_SERVICE_SELECTOR_CRITERION_MAX];  /*!< Selection order */
-    esp_wifi_service_selector_rssi_cfg_t        rssi;                                                   /*!< RSSI policy */
-    esp_wifi_service_selector_probe_cfg_t       probe;                                                  /*!< Probe policy */
-    esp_wifi_service_selector_throughput_cfg_t  throughput;                                             /*!< Throughput policy */
-    esp_wifi_service_selector_retry_cfg_t       retry;                                                  /*!< Retry policy */
+    uint32_t                                    triggers_mask;  /*!< Bitwise OR of
+                                                                     ::esp_wifi_service_selector_trigger_mask_t */
+    /** Selection order */
+    esp_wifi_service_selector_criterion_t       select_order[ESP_WIFI_SERVICE_SELECTOR_CRITERION_MAX];
+    esp_wifi_service_selector_rssi_cfg_t        rssi;           /*!< RSSI policy */
+    esp_wifi_service_selector_probe_cfg_t       probe;          /*!< Probe policy */
+    esp_wifi_service_selector_throughput_cfg_t  throughput;     /*!< Throughput policy */
+    esp_wifi_service_selector_retry_cfg_t       retry;          /*!< Retry policy */
 } esp_wifi_service_selector_cfg_t;
 
 /**
@@ -129,7 +134,7 @@ typedef struct {
  * @brief  Payload for selector switch/connect decision events
  */
 typedef struct {
-    uint8_t  from_bssid[ESP_WIFI_SERVICE_SELECTOR_BSSID_LEN];  /*!< Previous connected BSSID; all-zero if not connected */
+    uint8_t  from_bssid[ESP_WIFI_SERVICE_SELECTOR_BSSID_LEN];  /*!< Previous BSSID; all-zero if not connected */
     uint8_t  to_bssid[ESP_WIFI_SERVICE_SELECTOR_BSSID_LEN];    /*!< Target BSSID */
 } esp_wifi_service_selector_switch_t;
 

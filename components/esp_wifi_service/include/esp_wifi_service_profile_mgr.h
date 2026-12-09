@@ -41,8 +41,8 @@ typedef void *esp_wifi_service_profile_mgr_t;
  * @brief  Initialization parameters for ::esp_wifi_service_profile_mgr_init
  */
 typedef struct {
-    uint8_t                        max_profiles;       /*!< Maximum number of profiles to keep; must be greater than 0 */
-    esp_config_storage_t           storage;            /*!< From esp_config_storage_init_*; must outlive profile manager */
+    uint8_t                        max_profiles;       /*!< Maximum number of profiles to keep; must be > 0 */
+    esp_config_storage_t           storage;            /*!< From esp_config_storage_init_*; must outlive manager */
     const esp_config_crypto_ops_t *crypto;             /*!< NULL: plaintext record except private metadata */
     size_t                         crypto_extra_size;  /*!< Extra bytes crypto may add to the profile store */
 } esp_wifi_service_profile_mgr_cfg_t;
@@ -50,7 +50,8 @@ typedef struct {
 /**
  * @brief  Create profile manager and esp_config_manager handle
  *
- * @param[in]   cfg         Configuration; @c cfg->storage from ::esp_config_storage_init_nvs (or related) and must outlive the profile manager
+ * @param[in]   cfg         Configuration; @c cfg->storage from ::esp_config_storage_init_nvs (or related)
+ *                          and must outlive the profile manager
  * @param[out]  out_handle  Profile manager handle
  *
  * @return
@@ -59,7 +60,8 @@ typedef struct {
  *       - ESP_ERR_NO_MEM       Allocation failure
  *       - Others               From esp_config_manager
  */
-esp_err_t esp_wifi_service_profile_mgr_init(const esp_wifi_service_profile_mgr_cfg_t *cfg, esp_wifi_service_profile_mgr_t *out_handle);
+esp_err_t esp_wifi_service_profile_mgr_init(const esp_wifi_service_profile_mgr_cfg_t *cfg,
+                                            esp_wifi_service_profile_mgr_t *out_handle);
 
 /**
  * @brief  Destroy wifi_profile instance
@@ -95,7 +97,8 @@ esp_err_t esp_wifi_service_profile_mgr_count(esp_wifi_service_profile_mgr_t hand
  *       - ESP_ERR_INVALID_ARG  NULL argument
  */
 esp_err_t esp_wifi_service_profile_mgr_foreach(esp_wifi_service_profile_mgr_t handle,
-                                               bool (*callback)(const esp_wifi_service_profile_t *profile, void *user_ctx),
+                                               bool (*callback)(const esp_wifi_service_profile_t *profile,
+                                                                void *user_ctx),
                                                void *user_ctx);
 
 /**
@@ -111,7 +114,8 @@ esp_err_t esp_wifi_service_profile_mgr_foreach(esp_wifi_service_profile_mgr_t ha
  *       - ESP_ERR_NOT_FOUND    SSID not in store
  *       - Others               From load/save
  */
-esp_err_t esp_wifi_service_profile_mgr_get(esp_wifi_service_profile_mgr_t handle, const char *ssid, esp_wifi_service_profile_t *profile_out);
+esp_err_t esp_wifi_service_profile_mgr_get(esp_wifi_service_profile_mgr_t handle, const char *ssid,
+                                           esp_wifi_service_profile_t *profile_out);
 
 /**
  * @brief  Append or replace by SSID: add credentials, or update if SSID exists
@@ -122,7 +126,7 @@ esp_err_t esp_wifi_service_profile_mgr_get(esp_wifi_service_profile_mgr_t handle
  * @return
  *       - ESP_OK               On success
  *       - ESP_ERR_INVALID_ARG  Invalid SSID/password/priority or NULL argument
- *       - ESP_ERR_NO_MEM       Profile table full on add
+ *       - ESP_ERR_NO_MEM       Profile table full, or the rollback snapshot cannot be allocated
  *       - Others               From load/save
  */
 esp_err_t esp_wifi_service_profile_mgr_add(esp_wifi_service_profile_mgr_t handle, esp_wifi_service_profile_t *profile);
@@ -138,9 +142,11 @@ esp_err_t esp_wifi_service_profile_mgr_add(esp_wifi_service_profile_mgr_t handle
  *       - ESP_OK               On success
  *       - ESP_ERR_INVALID_ARG  NULL argument
  *       - ESP_ERR_NOT_FOUND    SSID not in store
+ *       - ESP_ERR_NO_MEM       The rollback snapshot cannot be allocated
  *       - Others               From load/save
  */
-esp_err_t esp_wifi_service_profile_mgr_set_enabled(esp_wifi_service_profile_mgr_t handle, const char *ssid, bool enabled);
+esp_err_t esp_wifi_service_profile_mgr_set_enabled(esp_wifi_service_profile_mgr_t handle, const char *ssid,
+                                                   bool enabled);
 
 /**
  * @brief  Record the last successfully connected profile by SSID
@@ -152,6 +158,7 @@ esp_err_t esp_wifi_service_profile_mgr_set_enabled(esp_wifi_service_profile_mgr_
  *       - ESP_OK               On success
  *       - ESP_ERR_INVALID_ARG  NULL handle
  *       - ESP_ERR_NOT_FOUND    Non-empty SSID not in store
+ *       - ESP_ERR_NO_MEM       The rollback snapshot cannot be allocated
  *       - Others               From load/save
  */
 esp_err_t esp_wifi_service_profile_mgr_set_last_working(esp_wifi_service_profile_mgr_t handle, const char *ssid);
@@ -169,7 +176,8 @@ esp_err_t esp_wifi_service_profile_mgr_set_last_working(esp_wifi_service_profile
  *       - ESP_ERR_INVALID_ARG  NULL argument or @a ssid_len too small
  *       - ESP_ERR_NOT_FOUND    No last-working profile recorded
  */
-esp_err_t esp_wifi_service_profile_mgr_get_last_working(esp_wifi_service_profile_mgr_t handle, char *ssid, size_t ssid_len);
+esp_err_t esp_wifi_service_profile_mgr_get_last_working(esp_wifi_service_profile_mgr_t handle, char *ssid,
+                                                        size_t ssid_len);
 
 /**
  * @brief  Delete profile by SSID
@@ -181,6 +189,7 @@ esp_err_t esp_wifi_service_profile_mgr_get_last_working(esp_wifi_service_profile
  *       - ESP_OK               On success
  *       - ESP_ERR_INVALID_ARG  NULL argument
  *       - ESP_ERR_NOT_FOUND    SSID not found
+ *       - ESP_ERR_NO_MEM       The rollback snapshot cannot be allocated
  *       - Others               From load/save
  */
 esp_err_t esp_wifi_service_profile_mgr_delete(esp_wifi_service_profile_mgr_t handle, const char *ssid);
@@ -193,6 +202,7 @@ esp_err_t esp_wifi_service_profile_mgr_delete(esp_wifi_service_profile_mgr_t han
  * @return
  *       - ESP_OK               On success
  *       - ESP_ERR_INVALID_ARG  NULL handle
+ *       - ESP_ERR_NO_MEM       The rollback snapshot cannot be allocated
  *       - Others               From load/save
  */
 esp_err_t esp_wifi_service_profile_mgr_clear_all(esp_wifi_service_profile_mgr_t handle);

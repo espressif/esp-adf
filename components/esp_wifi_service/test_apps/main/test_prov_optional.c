@@ -5,10 +5,11 @@
 
 #include <string.h>
 
-#if CONFIG_WIFI_SERVICE_PROV_BLUFI_ENABLE || CONFIG_WIFI_SERVICE_PROV_NETWORK_ENABLE
+#if CONFIG_WIFI_SERVICE_PROV_HTTP_ENABLE || CONFIG_WIFI_SERVICE_PROV_BLUFI_ENABLE || \
+    CONFIG_WIFI_SERVICE_PROV_NETWORK_ENABLE
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
-#endif  /* CONFIG_WIFI_SERVICE_PROV_BLUFI_ENABLE || CONFIG_WIFI_SERVICE_PROV_NETWORK_ENABLE */
+#endif  /* HTTP, BLUFI or NETWORK provisioning agent */
 
 #include "unity.h"
 
@@ -16,7 +17,16 @@
 #include "test_wifi_service_storage.h"
 
 #if CONFIG_WIFI_SERVICE_PROV_HTTP_ENABLE
+#include "cJSON.h"
+#include "esp_http_client.h"
+#include "esp_http_server.h"
+#include "esp_log.h"
+#include "esp_netif.h"
+#include "esp_netif_ip_addr.h"
+#include "esp_wifi.h"
+#include "esp_service_scheduler.h"
 #include "esp_wifi_service_prov_http.h"
+#include "esp_wifi_service_scheduler.h"
 #endif  /* CONFIG_WIFI_SERVICE_PROV_HTTP_ENABLE */
 
 #if CONFIG_WIFI_SERVICE_PROV_BLUFI_ENABLE
@@ -44,6 +54,408 @@ static void create_profile_mgr(wifi_service_test_storage_ctx_t *ram,
 #endif  /* CONFIG_WIFI_SERVICE_PROV_HTTP_ENABLE || CONFIG_WIFI_SERVICE_PROV_BLUFI_ENABLE */
 
 #if CONFIG_WIFI_SERVICE_PROV_HTTP_ENABLE
+#define HTTP_UT_SERVER_PORT          80
+#define HTTP_UT_SOFTAP_CHANNEL       1
+#define HTTP_UT_SOFTAP_MAX_CONN      1
+#define HTTP_UT_PROFILE_PRIORITY     7
+#define HTTP_UT_TIMEOUT_MS           5000
+#define HTTP_UT_NETIF_WAIT_MS        3000
+#define HTTP_UT_NETIF_POLL_MS        20
+#define HTTP_UT_HOST_LEN             16
+#define HTTP_UT_AP_NETIF_IFKEY       "WIFI_AP_DEF"
+#define HTTP_STATUS_OK               200
+#define HTTP_STATUS_BAD_REQUEST      400
+#define HTTP_STATUS_SERVER_ERROR     500
+
+#define HTTP_UT_BODY_CAP             512
+#define HTTP_UT_JSON_OVERHEAD        64
+#define HTTP_UT_CREDENTIAL_BODY_CAP  \
+    (ESP_WIFI_SERVICE_PROFILE_SSID_MAX_LEN + ESP_WIFI_SERVICE_PROFILE_PASS_MAX_LEN + HTTP_UT_JSON_OVERHEAD)
+
+#define HTTP_UT_AGENT_NAME          "http-ut"
+#define HTTP_UT_SOFTAP_SSID         "wifi-svc-http-ut"
+#define HTTP_UT_SOFTAP_PASSWORD     "testpass"
+#define HTTP_UT_SHORT_PASSWORD      "short"
+#define HTTP_UT_PROFILE_PASSWORD    "http-ut-password"
+#define HTTP_UT_SSID_A              "http-ut-a"
+#define HTTP_UT_SSID_B              "http-ut-b"
+#define HTTP_UT_SSID_C              "http-ut-c"
+#define HTTP_UT_SSID_ENCODED        "ut ap+net/5g"
+#define HTTP_UT_SSID_ENCODED_QUERY  "ssid=ut%20ap%2Bnet%2F5g"
+#define HTTP_UT_JSON_CONTENT_TYPE   "application/json"
+#define HTTP_UT_TEXT_CONTENT_TYPE   "text/plain"
+#define HTTP_UT_RESULT_OK           "\"result\":\"ok\""
+#define HTTP_UT_RESULT_FAILED       "\"result\":\"failed\""
+#define HTTP_UT_PROFILES_PATH       "/prov/profiles"
+#define HTTP_UT_ENABLED_PATH        "/prov/profiles/enabled"
+
+#define HTTP_UT_SCHED_PRIO_URI       "/ut/sched_prio"
+#define HTTP_UT_STOP_PATH            "/prov/stop"
+#define HTTP_UT_STOP_WAIT_MS         5000
+#define HTTP_UT_HTTPD_CORE_OVERRIDE  0
+
+#define HTTP_UT_HTTPD_PRIO_OVERRIDE  (tskIDLE_PRIORITY + 4)
+#define HTTP_UT_STOP_PRIO_OVERRIDE   (tskIDLE_PRIORITY + 2)
+#define HTTP_UT_DNS_PRIO_OVERRIDE    6
+#define HTTP_UT_HTTPD_PRIO_DEFAULT   (tskIDLE_PRIORITY + 5)
+#define HTTP_UT_STOP_PRIO_DEFAULT    (tskIDLE_PRIORITY + 1)
+#define HTTP_UT_DNS_PRIO_DEFAULT     5
+
+static const char *TAG = "wifi_service_ut_http";
+
+typedef struct {
+    char   body[HTTP_UT_BODY_CAP];
+    size_t len;
+    int    status;
+    bool   overflowed;
+} http_ut_response_t;
+
+typedef struct {
+    wifi_service_test_storage_ctx_t  ram;
+    esp_config_storage_t             storage;
+    esp_wifi_service_profile_mgr_t   manager;
+    esp_wifi_service_prov_t          http_prov;
+    esp_wifi_service_t              *service;
+    char                             host[HTTP_UT_HOST_LEN];
+} http_ut_env_t;
+
+static esp_wifi_service_prov_t create_http_agent_with_routes(esp_wifi_service_profile_mgr_t manager, const char *name,
+                                                             const char *softap_password,
+                                                             esp_wifi_service_prov_http_register_cb_t register_cb,
+                                                             void *register_ctx)
+{
+    esp_wifi_service_prov_t prov = NULL;
+    const esp_wifi_service_prov_http_config_t http_cfg = {
+        .name = name,
+        .port = HTTP_UT_SERVER_PORT,
+        .profile_manager = manager,
+        .softap = {
+            .ssid = HTTP_UT_SOFTAP_SSID,
+            .password = softap_password,
+            .channel = HTTP_UT_SOFTAP_CHANNEL,
+            .max_connection = HTTP_UT_SOFTAP_MAX_CONN,
+        },
+        .register_cb = register_cb,
+        .register_ctx = register_ctx,
+        .default_priority = HTTP_UT_PROFILE_PRIORITY,
+    };
+    TEST_ASSERT_EQUAL(ESP_OK, esp_wifi_service_prov_http_create(&http_cfg, &prov));
+    TEST_ASSERT_NOT_NULL(prov);
+    return prov;
+}
+
+static esp_wifi_service_prov_t create_http_agent(esp_wifi_service_profile_mgr_t manager, const char *name,
+                                                 const char *softap_password)
+{
+    return create_http_agent_with_routes(manager, name, softap_password, NULL, NULL);
+}
+
+static void open_http_env_with_routes(http_ut_env_t *env, const char *service_name, const char *softap_password,
+                                      esp_wifi_service_prov_http_register_cb_t register_cb, void *register_ctx)
+{
+    memset(env, 0, sizeof(*env));
+    create_profile_mgr(&env->ram, &env->storage, &env->manager);
+    env->http_prov = create_http_agent_with_routes(env->manager, HTTP_UT_AGENT_NAME, softap_password, register_cb,
+                                                   register_ctx);
+    esp_wifi_service_prov_t prov_list[] = {env->http_prov};
+    const esp_wifi_service_config_t service_cfg = {
+        .name = service_name,
+        .profile_manager = env->manager,
+        .prov_list = prov_list,
+        .prov_num = sizeof(prov_list) / sizeof(prov_list[0]),
+    };
+    TEST_ASSERT_EQUAL(ESP_OK, esp_wifi_service_create(&service_cfg, &env->service));
+}
+
+static void open_http_env(http_ut_env_t *env, const char *service_name, const char *softap_password)
+{
+    open_http_env_with_routes(env, service_name, softap_password, NULL, NULL);
+}
+
+static void close_http_env(http_ut_env_t *env)
+{
+    /* Enabled profiles would make stop_provisioning start the selector, which these tests do not exercise */
+    TEST_ASSERT_EQUAL(ESP_OK, esp_wifi_service_profile_mgr_clear_all(env->manager));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_wifi_service_stop_provisioning(env->service));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_wifi_service_destroy(env->service));
+    esp_wifi_service_prov_http_destroy(env->http_prov);
+    esp_wifi_service_profile_mgr_deinit(env->manager);
+    esp_config_storage_deinit(env->storage);
+}
+
+static void add_http_profile(esp_wifi_service_profile_mgr_t manager, const char *ssid)
+{
+    esp_wifi_service_profile_t profile = {
+        .flags = ESP_WIFI_SERVICE_PROFILE_FLAG_ENABLED,
+        .priority = HTTP_UT_PROFILE_PRIORITY,
+    };
+    strlcpy(profile.ssid, ssid, sizeof(profile.ssid));
+    strlcpy(profile.password, HTTP_UT_PROFILE_PASSWORD, sizeof(profile.password));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_wifi_service_profile_mgr_add(manager, &profile));
+}
+
+static void assert_profile_enabled(esp_wifi_service_profile_mgr_t manager, const char *ssid, bool enabled)
+{
+    esp_wifi_service_profile_t profile = {0};
+    TEST_ASSERT_EQUAL(ESP_OK, esp_wifi_service_profile_mgr_get(manager, ssid, &profile));
+    TEST_ASSERT_EQUAL_UINT8(enabled ? ESP_WIFI_SERVICE_PROFILE_FLAG_ENABLED : 0,
+                            profile.flags & ESP_WIFI_SERVICE_PROFILE_FLAG_ENABLED);
+}
+
+static void assert_profile_missing(esp_wifi_service_profile_mgr_t manager, const char *ssid)
+{
+    esp_wifi_service_profile_t profile = {0};
+    TEST_ASSERT_EQUAL(ESP_ERR_NOT_FOUND, esp_wifi_service_profile_mgr_get(manager, ssid, &profile));
+}
+
+/* The SoftAP netif is brought up by the asynchronous AP-start event, after start_provisioning returns */
+static void wait_ap_netif_up(http_ut_env_t *env)
+{
+    esp_netif_t *ap_netif = esp_netif_get_handle_from_ifkey(HTTP_UT_AP_NETIF_IFKEY);
+    TEST_ASSERT_NOT_NULL(ap_netif);
+    for (int waited = 0; waited < HTTP_UT_NETIF_WAIT_MS; waited += HTTP_UT_NETIF_POLL_MS) {
+        if (esp_netif_is_netif_up(ap_netif)) {
+            esp_netif_ip_info_t ip_info = {0};
+            TEST_ASSERT_EQUAL(ESP_OK, esp_netif_get_ip_info(ap_netif, &ip_info));
+            TEST_ASSERT_NOT_EQUAL_UINT32(0, ip_info.ip.addr);
+            snprintf(env->host, sizeof(env->host), IPSTR, IP2STR(&ip_info.ip));
+            return;
+        }
+        vTaskDelay(pdMS_TO_TICKS(HTTP_UT_NETIF_POLL_MS));
+    }
+    TEST_FAIL_MESSAGE("SoftAP netif did not come up before the loopback request");
+}
+
+static esp_err_t http_ut_on_event(esp_http_client_event_t *evt)
+{
+    http_ut_response_t *response = evt->user_data;
+    if (evt->event_id != HTTP_EVENT_ON_DATA || !response) {
+        return ESP_OK;
+    }
+    if (response->len + (size_t)evt->data_len >= sizeof(response->body)) {
+        response->overflowed = true;
+        return ESP_OK;
+    }
+    memcpy(response->body + response->len, evt->data, (size_t)evt->data_len);
+    response->len += (size_t)evt->data_len;
+    response->body[response->len] = '\0';
+    return ESP_OK;
+}
+
+static esp_err_t http_ut_request(http_ut_env_t *env, esp_http_client_method_t method, const char *path,
+                                 const char *query, const char *content_type, const char *body,
+                                 http_ut_response_t *response)
+{
+    memset(response, 0, sizeof(*response));
+    esp_http_client_config_t cfg = {
+        .host = env->host,
+        .port = HTTP_UT_SERVER_PORT,
+        .path = path,
+        .query = query,
+        .method = method,
+        .timeout_ms = HTTP_UT_TIMEOUT_MS,
+        .event_handler = http_ut_on_event,
+        .user_data = response,
+    };
+    esp_http_client_handle_t client = esp_http_client_init(&cfg);
+    if (!client) {
+        ESP_LOGE(TAG, "Loopback request failed: client init for %s", path);
+        return ESP_FAIL;
+    }
+    if (content_type) {
+        esp_http_client_set_header(client, "Content-Type", content_type);
+    }
+    if (body) {
+        esp_http_client_set_post_field(client, body, (int)strlen(body));
+    }
+    esp_err_t ret = esp_http_client_perform(client);
+    if (ret == ESP_OK && response->overflowed) {
+        ESP_LOGE(TAG, "Loopback response exceeded %u bytes for %s", (unsigned)sizeof(response->body), path);
+        ret = ESP_ERR_NO_MEM;
+    } else if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Loopback request failed: %s, err=%s", path, esp_err_to_name(ret));
+    }
+    if (ret == ESP_OK) {
+        response->status = esp_http_client_get_status_code(client);
+    }
+    esp_http_client_cleanup(client);
+    return ret;
+}
+
+static void http_ut_get(http_ut_env_t *env, const char *path, http_ut_response_t *response)
+{
+    TEST_ASSERT_EQUAL(ESP_OK, http_ut_request(env, HTTP_METHOD_GET, path, NULL, NULL, NULL, response));
+}
+
+static void http_ut_post(http_ut_env_t *env, const char *path, const char *content_type, const char *body,
+                         http_ut_response_t *response)
+{
+    TEST_ASSERT_EQUAL(ESP_OK, http_ut_request(env, HTTP_METHOD_POST, path, NULL, content_type, body, response));
+}
+
+static void http_ut_delete(http_ut_env_t *env, const char *query, http_ut_response_t *response)
+{
+    TEST_ASSERT_EQUAL(ESP_OK, http_ut_request(env, HTTP_METHOD_DELETE, HTTP_UT_PROFILES_PATH, query, NULL, NULL,
+                                              response));
+}
+
+static const cJSON *json_item(const cJSON *object, const char *name)
+{
+    const cJSON *item = cJSON_GetObjectItemCaseSensitive(object, name);
+    TEST_ASSERT_NOT_NULL(item);
+    return item;
+}
+
+static cJSON *get_profile_list(http_ut_env_t *env)
+{
+    http_ut_response_t response;
+    http_ut_get(env, HTTP_UT_PROFILES_PATH, &response);
+    TEST_ASSERT_EQUAL(HTTP_STATUS_OK, response.status);
+    cJSON *list = cJSON_Parse(response.body);
+    TEST_ASSERT_NOT_NULL(list);
+    return list;
+}
+
+static void assert_profile_list(const cJSON *list, const char *const *ssids, size_t count)
+{
+    TEST_ASSERT_EQUAL((int)count, json_item(list, "count")->valueint);
+    const cJSON *profiles = json_item(list, "profiles");
+    TEST_ASSERT_TRUE(cJSON_IsArray(profiles));
+    TEST_ASSERT_EQUAL((int)count, cJSON_GetArraySize(profiles));
+    for (size_t i = 0; i < count; ++i) {
+        const cJSON *item = cJSON_GetArrayItem(profiles, (int)i);
+        TEST_ASSERT_NOT_NULL(item);
+        TEST_ASSERT_EQUAL((int)i, json_item(item, "index")->valueint);
+        TEST_ASSERT_EQUAL_STRING(ssids[i], json_item(item, "ssid")->valuestring);
+    }
+}
+
+typedef enum {
+    HTTP_UT_THREAD_NONE = -1,
+    HTTP_UT_THREAD_HTTPD = 0,
+    HTTP_UT_THREAD_SOFTAP_DNS,
+    HTTP_UT_THREAD_HTTP_STOP,
+    HTTP_UT_THREAD_COUNT,
+} http_ut_thread_t;
+
+typedef struct {
+    volatile uint32_t     queries[HTTP_UT_THREAD_COUNT];
+    volatile UBaseType_t  httpd_priority;
+    volatile BaseType_t   httpd_core;
+} http_ut_sched_ctx_t;
+
+static http_ut_thread_t http_ut_sched_thread_of(const esp_service_thread_request_t *request)
+{
+    if (!ESP_SERVICE_SCHEDULER_SERVICE_NAME_IS(request, HTTP_UT_AGENT_NAME)) {
+        return HTTP_UT_THREAD_NONE;
+    }
+    if (ESP_SERVICE_SCHEDULER_THREAD_NAME_IS(request, ESP_WIFI_SERVICE_SCHED_TASK_HTTPD)) {
+        return HTTP_UT_THREAD_HTTPD;
+    }
+    if (ESP_SERVICE_SCHEDULER_THREAD_NAME_IS(request, ESP_WIFI_SERVICE_SCHED_TASK_SOFTAP_DNS)) {
+        return HTTP_UT_THREAD_SOFTAP_DNS;
+    }
+    if (ESP_SERVICE_SCHEDULER_THREAD_NAME_IS(request, ESP_WIFI_SERVICE_SCHED_TASK_HTTP_STOP)) {
+        return HTTP_UT_THREAD_HTTP_STOP;
+    }
+    return HTTP_UT_THREAD_NONE;
+}
+
+static esp_err_t http_ut_sched_override_cb(const esp_service_thread_request_t *request,
+                                           esp_service_thread_cfg_t *cfg, void *ctx)
+{
+    http_ut_sched_ctx_t *sched = ctx;
+    http_ut_thread_t thread = http_ut_sched_thread_of(request);
+
+    if (thread == HTTP_UT_THREAD_NONE) {
+        return ESP_ERR_NOT_FOUND;
+    }
+    sched->queries[thread]++;
+    if (thread == HTTP_UT_THREAD_HTTPD) {
+        cfg->priority = HTTP_UT_HTTPD_PRIO_OVERRIDE;
+        cfg->core_id = HTTP_UT_HTTPD_CORE_OVERRIDE;
+    } else if (thread == HTTP_UT_THREAD_SOFTAP_DNS) {
+        cfg->priority = HTTP_UT_DNS_PRIO_OVERRIDE;
+    } else {
+        cfg->priority = HTTP_UT_STOP_PRIO_OVERRIDE;
+    }
+    return ESP_OK;
+}
+
+static esp_err_t http_ut_sched_no_entry_cb(const esp_service_thread_request_t *request,
+                                           esp_service_thread_cfg_t *cfg, void *ctx)
+{
+    http_ut_sched_ctx_t *sched = ctx;
+    http_ut_thread_t thread = http_ut_sched_thread_of(request);
+
+    if (thread != HTTP_UT_THREAD_NONE) {
+        sched->queries[thread]++;
+    }
+    return ESP_ERR_NOT_FOUND;
+}
+
+static esp_err_t http_ut_sched_prio_get(httpd_req_t *req)
+{
+    http_ut_sched_ctx_t *sched = (http_ut_sched_ctx_t *)req->user_ctx;
+    sched->httpd_priority = uxTaskPriorityGet(NULL);
+    sched->httpd_core = xPortGetCoreID();
+    return httpd_resp_sendstr(req, "ok");
+}
+
+static esp_err_t http_ut_register_sched_probe(void *httpd_handle, void *user_ctx)
+{
+    const httpd_uri_t route = {
+        .uri = HTTP_UT_SCHED_PRIO_URI,
+        .method = HTTP_GET,
+        .handler = http_ut_sched_prio_get,
+        .user_ctx = user_ctx,
+    };
+    return httpd_register_uri_handler((httpd_handle_t)httpd_handle, &route);
+}
+
+static void wait_provisioning_stopped(http_ut_env_t *env)
+{
+    for (int waited = 0; waited < HTTP_UT_STOP_WAIT_MS; waited += HTTP_UT_NETIF_POLL_MS) {
+        bool running = true;
+        TEST_ASSERT_EQUAL(ESP_OK, esp_wifi_service_is_provisioning_running(env->service, &running));
+        if (!running) {
+            return;
+        }
+        vTaskDelay(pdMS_TO_TICKS(HTTP_UT_NETIF_POLL_MS));
+    }
+    TEST_FAIL_MESSAGE("Deferred HTTP stop did not stop provisioning before the timeout");
+}
+
+static void check_http_thread_priorities(http_ut_env_t *env, http_ut_sched_ctx_t *sched, UBaseType_t httpd_priority,
+                                         UBaseType_t dns_priority, UBaseType_t stop_priority)
+{
+    TaskHandle_t dns_task = xTaskGetHandle(ESP_WIFI_SERVICE_SCHED_TASK_SOFTAP_DNS);
+    TEST_ASSERT_NOT_NULL(dns_task);
+    TEST_ASSERT_EQUAL(dns_priority, uxTaskPriorityGet(dns_task));
+
+    http_ut_response_t response;
+    http_ut_get(env, HTTP_UT_SCHED_PRIO_URI, &response);
+    TEST_ASSERT_EQUAL(HTTP_STATUS_OK, response.status);
+    TEST_ASSERT_EQUAL(httpd_priority, sched->httpd_priority);
+
+    http_ut_post(env, HTTP_UT_STOP_PATH, NULL, NULL, &response);
+    TEST_ASSERT_EQUAL(HTTP_STATUS_OK, response.status);
+    TEST_ASSERT_NOT_NULL(strstr(response.body, HTTP_UT_RESULT_OK));
+    /* The stop task deletes itself 500 ms after the request (HTTP_STOP_TASK_DELAY_MS), so look it up at once */
+    TaskHandle_t stop_task = xTaskGetHandle(ESP_WIFI_SERVICE_SCHED_TASK_HTTP_STOP);
+    TEST_ASSERT_NOT_NULL(stop_task);
+    TEST_ASSERT_EQUAL(stop_priority, uxTaskPriorityGet(stop_task));
+    wait_provisioning_stopped(env);
+    TEST_ASSERT_GREATER_THAN(0, sched->queries[HTTP_UT_THREAD_HTTPD]);
+    TEST_ASSERT_GREATER_THAN(0, sched->queries[HTTP_UT_THREAD_SOFTAP_DNS]);
+    TEST_ASSERT_GREATER_THAN(0, sched->queries[HTTP_UT_THREAD_HTTP_STOP]);
+}
+
+void tearDown(void)
+{
+    esp_service_scheduler_set_cb(NULL, NULL);
+}
+
 TEST_CASE("http provisioning - started and stopped by wifi service: running state follows each call",
           "[wifi_service][prov][http][timeout=60]")
 {
@@ -97,6 +509,234 @@ TEST_CASE("http provisioning - started and stopped by wifi service: running stat
     esp_wifi_service_prov_http_destroy(http_prov);
     esp_wifi_service_profile_mgr_deinit(manager);
     esp_config_storage_deinit(storage);
+}
+
+TEST_CASE("http provisioning - POST /prov/profiles/enabled: toggles the profile by SSID",
+          "[wifi_service][prov][http][timeout=60]")
+{
+    http_ut_env_t env;
+    open_http_env(&env, "wifi-service-http-toggle-ut", HTTP_UT_SOFTAP_PASSWORD);
+    TEST_ASSERT_EQUAL(ESP_OK, esp_wifi_service_start_provisioning(env.service));
+    add_http_profile(env.manager, HTTP_UT_SSID_A);
+    add_http_profile(env.manager, HTTP_UT_SSID_B);
+    wait_ap_netif_up(&env);
+    http_ut_response_t response;
+
+    http_ut_post(&env, HTTP_UT_ENABLED_PATH, HTTP_UT_JSON_CONTENT_TYPE,
+                 "{\"ssid\":\"" HTTP_UT_SSID_A "\",\"enabled\":false}", &response);
+    TEST_ASSERT_EQUAL(HTTP_STATUS_OK, response.status);
+    TEST_ASSERT_NOT_NULL(strstr(response.body, HTTP_UT_RESULT_OK));
+    assert_profile_enabled(env.manager, HTTP_UT_SSID_A, false);
+    assert_profile_enabled(env.manager, HTTP_UT_SSID_B, true);
+
+    http_ut_post(&env, HTTP_UT_ENABLED_PATH, HTTP_UT_JSON_CONTENT_TYPE,
+                 "{\"ssid\":\"" HTTP_UT_SSID_A "\",\"enabled\":true}", &response);
+    TEST_ASSERT_EQUAL(HTTP_STATUS_OK, response.status);
+    assert_profile_enabled(env.manager, HTTP_UT_SSID_A, true);
+    assert_profile_enabled(env.manager, HTTP_UT_SSID_B, true);
+
+    http_ut_post(&env, HTTP_UT_ENABLED_PATH, HTTP_UT_JSON_CONTENT_TYPE,
+                 "{\"ssid\":\"http-ut-missing\",\"enabled\":false}", &response);
+    TEST_ASSERT_EQUAL(HTTP_STATUS_SERVER_ERROR, response.status);
+    TEST_ASSERT_NOT_NULL(strstr(response.body, HTTP_UT_RESULT_FAILED));
+    assert_profile_enabled(env.manager, HTTP_UT_SSID_A, true);
+    assert_profile_enabled(env.manager, HTTP_UT_SSID_B, true);
+
+    close_http_env(&env);
+}
+
+TEST_CASE("http provisioning - DELETE /prov/profiles by index or encoded SSID: profile removed, bad indexes rejected",
+          "[wifi_service][prov][http][timeout=90]")
+{
+    http_ut_env_t env;
+    open_http_env(&env, "wifi-service-http-delete-ut", HTTP_UT_SOFTAP_PASSWORD);
+    TEST_ASSERT_EQUAL(ESP_OK, esp_wifi_service_start_provisioning(env.service));
+    add_http_profile(env.manager, HTTP_UT_SSID_A);
+    add_http_profile(env.manager, HTTP_UT_SSID_B);
+    add_http_profile(env.manager, HTTP_UT_SSID_C);
+    wait_ap_netif_up(&env);
+
+    const char *const three[] = {HTTP_UT_SSID_A, HTTP_UT_SSID_B, HTTP_UT_SSID_C};
+    const char *const two[] = {HTTP_UT_SSID_A, HTTP_UT_SSID_C};
+    const size_t three_count = sizeof(three) / sizeof(three[0]);
+    const size_t two_count = sizeof(two) / sizeof(two[0]);
+    cJSON *list = get_profile_list(&env);
+    assert_profile_list(list, three, three_count);
+    cJSON_Delete(list);
+
+    http_ut_response_t response;
+    http_ut_delete(&env, "index=1", &response);
+    TEST_ASSERT_EQUAL(HTTP_STATUS_OK, response.status);
+    TEST_ASSERT_NOT_NULL(strstr(response.body, HTTP_UT_RESULT_OK));
+    assert_profile_missing(env.manager, HTTP_UT_SSID_B);
+    list = get_profile_list(&env);
+    assert_profile_list(list, two, two_count);
+    cJSON_Delete(list);
+
+    http_ut_delete(&env, "index=99", &response);
+    TEST_ASSERT_EQUAL(HTTP_STATUS_BAD_REQUEST, response.status);
+    http_ut_delete(&env, "index=abc", &response);
+    TEST_ASSERT_EQUAL(HTTP_STATUS_BAD_REQUEST, response.status);
+    http_ut_delete(&env, "index=-1", &response);
+    TEST_ASSERT_EQUAL(HTTP_STATUS_BAD_REQUEST, response.status);
+    list = get_profile_list(&env);
+    assert_profile_list(list, two, two_count);
+    cJSON_Delete(list);
+
+    add_http_profile(env.manager, HTTP_UT_SSID_ENCODED);
+    http_ut_delete(&env, HTTP_UT_SSID_ENCODED_QUERY, &response);
+    TEST_ASSERT_EQUAL(HTTP_STATUS_OK, response.status);
+    assert_profile_missing(env.manager, HTTP_UT_SSID_ENCODED);
+    http_ut_delete(&env, "ssid=ab%2", &response);
+    TEST_ASSERT_EQUAL(HTTP_STATUS_BAD_REQUEST, response.status);
+    http_ut_delete(&env, "ssid=http-ut-missing", &response);
+    TEST_ASSERT_EQUAL(HTTP_STATUS_BAD_REQUEST, response.status);
+    list = get_profile_list(&env);
+    assert_profile_list(list, two, two_count);
+    cJSON_Delete(list);
+
+    close_http_env(&env);
+}
+
+TEST_CASE("http provisioning - POST /prov/profiles with an over-long SSID or password: answers 400",
+          "[wifi_service][prov][http][timeout=60]")
+{
+    http_ut_env_t env;
+    open_http_env(&env, "wifi-service-http-overlong-ut", HTTP_UT_SOFTAP_PASSWORD);
+    TEST_ASSERT_EQUAL(ESP_OK, esp_wifi_service_start_provisioning(env.service));
+    wait_ap_netif_up(&env);
+
+    char overlong_ssid[ESP_WIFI_SERVICE_PROFILE_SSID_MAX_LEN + 2] = {0};
+    char overlong_password[ESP_WIFI_SERVICE_PROFILE_PASS_MAX_LEN + 2] = {0};
+    memset(overlong_ssid, 's', sizeof(overlong_ssid) - 1);
+    memset(overlong_password, 'p', sizeof(overlong_password) - 1);
+    char body[HTTP_UT_CREDENTIAL_BODY_CAP] = {0};
+    http_ut_response_t response;
+
+    snprintf(body, sizeof(body), "{\"ssid\":\"%s\",\"password\":\"%s\"}", overlong_ssid, HTTP_UT_PROFILE_PASSWORD);
+    http_ut_post(&env, HTTP_UT_PROFILES_PATH, HTTP_UT_JSON_CONTENT_TYPE, body, &response);
+    TEST_ASSERT_EQUAL(HTTP_STATUS_BAD_REQUEST, response.status);
+
+    snprintf(body, sizeof(body), "{\"ssid\":\"%s\",\"password\":\"%s\"}", HTTP_UT_SSID_A, overlong_password);
+    http_ut_post(&env, HTTP_UT_PROFILES_PATH, HTTP_UT_JSON_CONTENT_TYPE, body, &response);
+    TEST_ASSERT_EQUAL(HTTP_STATUS_BAD_REQUEST, response.status);
+
+    uint8_t count = 1;
+    TEST_ASSERT_EQUAL(ESP_OK, esp_wifi_service_profile_mgr_count(env.manager, &count));
+    TEST_ASSERT_EQUAL_UINT8(0, count);
+    bool running = false;
+    TEST_ASSERT_EQUAL(ESP_OK, esp_wifi_service_is_provisioning_running(env.service, &running));
+    TEST_ASSERT_TRUE(running);
+
+    close_http_env(&env);
+}
+
+TEST_CASE("http provisioning - POST /prov/profiles/enabled without JSON content type: answers 400",
+          "[wifi_service][prov][http][timeout=60]")
+{
+    http_ut_env_t env;
+    open_http_env(&env, "wifi-service-http-content-type-ut", HTTP_UT_SOFTAP_PASSWORD);
+    TEST_ASSERT_EQUAL(ESP_OK, esp_wifi_service_start_provisioning(env.service));
+    add_http_profile(env.manager, HTTP_UT_SSID_A);
+    wait_ap_netif_up(&env);
+
+    const char *body = "{\"ssid\":\"" HTTP_UT_SSID_A "\",\"enabled\":false}";
+    http_ut_response_t response;
+    http_ut_post(&env, HTTP_UT_ENABLED_PATH, HTTP_UT_TEXT_CONTENT_TYPE, body, &response);
+    TEST_ASSERT_EQUAL(HTTP_STATUS_BAD_REQUEST, response.status);
+    http_ut_post(&env, HTTP_UT_ENABLED_PATH, NULL, body, &response);
+    TEST_ASSERT_EQUAL(HTTP_STATUS_BAD_REQUEST, response.status);
+    assert_profile_enabled(env.manager, HTTP_UT_SSID_A, true);
+
+    close_http_env(&env);
+}
+
+TEST_CASE("http provisioning - invalid SoftAP password: start fails with ESP_ERR_INVALID_ARG",
+          "[wifi_service][prov][http][timeout=60]")
+{
+    http_ut_env_t env;
+    open_http_env(&env, "wifi-service-http-bad-password-ut", HTTP_UT_SHORT_PASSWORD);
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, esp_wifi_service_start_provisioning(env.service));
+    bool running = true;
+    TEST_ASSERT_EQUAL(ESP_OK, esp_wifi_service_is_provisioning_running(env.service, &running));
+    TEST_ASSERT_FALSE(running);
+    TEST_ASSERT_NULL(esp_netif_get_handle_from_ifkey(HTTP_UT_AP_NETIF_IFKEY));
+    wifi_mode_t mode = WIFI_MODE_MAX;
+    TEST_ASSERT_EQUAL(ESP_OK, esp_wifi_get_mode(&mode));
+    TEST_ASSERT_EQUAL(WIFI_MODE_STA, mode);
+
+    close_http_env(&env);
+}
+
+TEST_CASE("http provisioning - empty SoftAP password: AP is open", "[wifi_service][prov][http][timeout=60]")
+{
+    http_ut_env_t env;
+    open_http_env(&env, "wifi-service-http-open-ap-ut", "");
+    TEST_ASSERT_EQUAL(ESP_OK, esp_wifi_service_start_provisioning(env.service));
+
+    wifi_config_t ap_cfg = {0};
+    TEST_ASSERT_EQUAL(ESP_OK, esp_wifi_get_config(WIFI_IF_AP, &ap_cfg));
+    TEST_ASSERT_EQUAL(WIFI_AUTH_OPEN, ap_cfg.ap.authmode);
+    TEST_ASSERT_EQUAL_UINT8(0, ap_cfg.ap.password[0]);
+    TEST_ASSERT_EQUAL_UINT8(strlen(HTTP_UT_SOFTAP_SSID), ap_cfg.ap.ssid_len);
+    TEST_ASSERT_EQUAL_MEMORY(HTTP_UT_SOFTAP_SSID, ap_cfg.ap.ssid, strlen(HTTP_UT_SOFTAP_SSID));
+    TEST_ASSERT_EQUAL_UINT8(HTTP_UT_SOFTAP_CHANNEL, ap_cfg.ap.channel);
+    TEST_ASSERT_NOT_NULL(esp_netif_get_handle_from_ifkey(HTTP_UT_AP_NETIF_IFKEY));
+
+    close_http_env(&env);
+}
+
+TEST_CASE("http provisioning - second HTTP agent while the SoftAP is up: start fails with ESP_ERR_INVALID_STATE",
+          "[wifi_service][prov][http][timeout=60]")
+{
+    http_ut_env_t env;
+    open_http_env(&env, "wifi-service-http-second-ut", HTTP_UT_SOFTAP_PASSWORD);
+    TEST_ASSERT_EQUAL(ESP_OK, esp_wifi_service_start_provisioning(env.service));
+
+    esp_wifi_service_prov_t second_prov = create_http_agent(env.manager, "http-ut-second", HTTP_UT_SOFTAP_PASSWORD);
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, esp_wifi_service_prov_start(second_prov));
+    bool running = false;
+    TEST_ASSERT_EQUAL(ESP_OK, esp_wifi_service_is_provisioning_running(env.service, &running));
+    TEST_ASSERT_TRUE(running);
+    TEST_ASSERT_NOT_NULL(esp_netif_get_handle_from_ifkey(HTTP_UT_AP_NETIF_IFKEY));
+    esp_wifi_service_prov_http_destroy(second_prov);
+
+    TEST_ASSERT_EQUAL(ESP_OK, esp_wifi_service_stop_provisioning(env.service));
+    TEST_ASSERT_NULL(esp_netif_get_handle_from_ifkey(HTTP_UT_AP_NETIF_IFKEY));
+    close_http_env(&env);
+}
+
+TEST_CASE("http provisioning - scheduler override: httpd, SoftAP DNS and stop task use the supplied settings",
+          "[wifi_service][prov][http][timeout=60]")
+{
+    http_ut_sched_ctx_t sched = {0};
+    http_ut_env_t env;
+    open_http_env_with_routes(&env, "wifi-service-http-sched-override-ut", HTTP_UT_SOFTAP_PASSWORD,
+                              http_ut_register_sched_probe, &sched);
+    TEST_ASSERT_EQUAL(ESP_OK, esp_service_scheduler_set_cb(http_ut_sched_override_cb, &sched));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_wifi_service_start_provisioning(env.service));
+    wait_ap_netif_up(&env);
+
+    check_http_thread_priorities(&env, &sched, HTTP_UT_HTTPD_PRIO_OVERRIDE, HTTP_UT_DNS_PRIO_OVERRIDE,
+                                 HTTP_UT_STOP_PRIO_OVERRIDE);
+    TEST_ASSERT_EQUAL(HTTP_UT_HTTPD_CORE_OVERRIDE, sched.httpd_core);
+    close_http_env(&env);
+}
+
+TEST_CASE("http provisioning - scheduler without entry: thread settings keep their defaults",
+          "[wifi_service][prov][http][timeout=60]")
+{
+    http_ut_sched_ctx_t sched = {0};
+    http_ut_env_t env;
+    open_http_env_with_routes(&env, "wifi-service-http-sched-default-ut", HTTP_UT_SOFTAP_PASSWORD,
+                              http_ut_register_sched_probe, &sched);
+    TEST_ASSERT_EQUAL(ESP_OK, esp_service_scheduler_set_cb(http_ut_sched_no_entry_cb, &sched));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_wifi_service_start_provisioning(env.service));
+    wait_ap_netif_up(&env);
+
+    check_http_thread_priorities(&env, &sched, HTTP_UT_HTTPD_PRIO_DEFAULT, HTTP_UT_DNS_PRIO_DEFAULT,
+                                 HTTP_UT_STOP_PRIO_DEFAULT);
+    close_http_env(&env);
 }
 #endif  /* CONFIG_WIFI_SERVICE_PROV_HTTP_ENABLE */
 

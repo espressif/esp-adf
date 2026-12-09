@@ -49,13 +49,14 @@ typedef enum {
  * @param[in]  data       Payload pointer; lifetime is bounded by the callback
  * @param[in]  user_data  User data supplied in ::esp_wifi_service_selector_config_t
  */
-typedef void (*esp_wifi_service_selector_event_cb_t)(esp_wifi_service_selector_event_t evt, void *data, void *user_data);
+typedef void (*esp_wifi_service_selector_event_cb_t)(esp_wifi_service_selector_event_t evt, void *data,
+                                                     void *user_data);
 
 /**
  * @brief  Initialization parameters for ::esp_wifi_service_selector_init
  */
 typedef struct {
-    esp_wifi_service_profile_mgr_t         profile_manager;  /*!< Profile manager from ::esp_wifi_service_profile_mgr_init */
+    esp_wifi_service_profile_mgr_t         profile_manager;  /*!< From ::esp_wifi_service_profile_mgr_init */
     const esp_wifi_service_selector_cfg_t *selector_cfg;     /*!< Selector configuration; NULL uses built-in defaults */
     esp_wifi_service_scan_handle_t         scan_agent;       /*!< Shared Wi-Fi scan agent */
     esp_wifi_service_selector_event_cb_t   event_cb;         /*!< Selector event callback */
@@ -75,11 +76,23 @@ typedef struct {
 esp_err_t esp_wifi_service_selector_init(const esp_wifi_service_selector_config_t *cfg,
                                          esp_wifi_service_selector_handle_t *out_handle);
 
+/**
+ * @brief  Set or clear the shared Wi-Fi scan agent used by the selector
+ *
+ * @param[in]  handle      Selector handle from ::esp_wifi_service_selector_init
+ * @param[in]  scan_agent  Scan agent handle; NULL detaches the current agent
+ *
+ * @return
+ *       - ESP_OK               On success
+ *       - ESP_ERR_INVALID_ARG  If @p handle is NULL or not initialized
+ */
 esp_err_t esp_wifi_service_selector_set_scan_agent(esp_wifi_service_selector_handle_t handle,
                                                    esp_wifi_service_scan_handle_t scan_agent);
 
 /**
  * @brief  Stop selector if started, unregister handlers, free controller
+ *
+ * @note   Must not be called from inside a selector event callback.
  *
  * @param[in]  handle  Selector handle from ::esp_wifi_service_selector_init
  */
@@ -98,6 +111,9 @@ esp_err_t esp_wifi_service_selector_start(esp_wifi_service_selector_handle_t han
 
 /**
  * @brief  Stop timers, unregister WIFI / IP handlers, and tear down connectivity probe
+ *
+ * @note   Waits (bounded) for an in-flight check timer callback before removing the scan callback;
+ *         must not be called from inside a selector event callback.
  *
  * @param[in]  handle  Selector handle
  */

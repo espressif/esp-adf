@@ -63,7 +63,8 @@ esp_err_t esp_wifi_service_prov_blufi_hub_release(void);
  *       - ESP_ERR_INVALID_ARG    Invalid arguments
  *       - ESP_ERR_NO_MEM         Out of memory
  */
-esp_err_t esp_wifi_service_prov_blufi_create(const esp_wifi_service_prov_blufi_config_t *config, esp_wifi_service_prov_t *out_prov);
+esp_err_t esp_wifi_service_prov_blufi_create(const esp_wifi_service_prov_blufi_config_t *config,
+                                             esp_wifi_service_prov_t *out_prov);
 
 /**
  * @brief  Destroy BLUFI provisioning instance

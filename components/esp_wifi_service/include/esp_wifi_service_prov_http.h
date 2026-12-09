@@ -41,7 +41,8 @@ typedef struct {
  */
 typedef struct {
     const char *ssid;            /*!< Optional SoftAP SSID; NULL uses ESP_SVC_XXXXXX */
-    const char *password;        /*!< Optional SoftAP password; invalid/empty clears password */
+    const char *password;        /*!< Optional SoftAP password (8..63 printable ASCII); NULL keeps current setting,
+                                      empty string opens the AP, other values fail start with ESP_ERR_INVALID_ARG */
     uint8_t     channel;         /*!< Optional SoftAP channel; 0 keeps default/current value */
     uint8_t     max_connection;  /*!< Optional max station count; 0 keeps default/current value */
 } esp_wifi_service_prov_softap_config_t;
@@ -52,7 +53,7 @@ typedef struct {
 typedef struct {
     const char                               *name;              /*!< Provisioning name; NULL uses default */
     uint16_t                                  port;              /*!< HTTP listen port; 0 uses default */
-    esp_wifi_service_profile_mgr_t            profile_manager;   /*!< Profile manager handle; created and owned by caller */
+    esp_wifi_service_profile_mgr_t            profile_manager;   /*!< Profile manager; created and owned by caller */
     esp_wifi_service_prov_softap_config_t     softap;            /*!< SoftAP options for provisioning */
     esp_wifi_service_prov_http_register_cb_t  register_cb;       /*!< Optional callback to register custom routes */
     void                                     *register_ctx;      /*!< User context for @c register_cb */
@@ -71,10 +72,13 @@ typedef struct {
  *       - ESP_ERR_INVALID_ARG  Invalid arguments
  *       - ESP_ERR_NO_MEM       Out of memory
  */
-esp_err_t esp_wifi_service_prov_http_create(const esp_wifi_service_prov_http_config_t *config, esp_wifi_service_prov_t *out_prov);
+esp_err_t esp_wifi_service_prov_http_create(const esp_wifi_service_prov_http_config_t *config,
+                                            esp_wifi_service_prov_t *out_prov);
 
 /**
  * @brief  Destroy HTTP provisioning instance
+ *
+ * @note   Must not be called from inside a provisioning event callback.
  *
  * @param[in]  prov  HTTP provisioning handle
  */

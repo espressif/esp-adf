@@ -65,29 +65,34 @@ static const char *TAG = "WIFI_PROV_NET";
  * @brief  Runtime state for the network provisioning agent
  */
 typedef struct {
-    struct esp_wifi_service_prov_base         base;                                                  /*!< Common provisioning base; must be first */
-    esp_wifi_service_profile_mgr_t            profile_manager;                                       /*!< Profile manager for credential storage */
-    esp_wifi_service_prov_network_scheme_t    scheme;                                                /*!< Selected transport scheme */
-    esp_wifi_service_prov_network_security_t  security;                                              /*!< Selected security version */
-    const char                               *pop;                                                   /*!< PoP string for security 1 */
-    const char                               *service_name;                                          /*!< SoftAP SSID or BLE device name */
-    const char                               *service_key;                                           /*!< SoftAP WPA2 password */
-    esp_netif_t                              *ap_netif;                                              /*!< AP netif created for the SoftAP scheme */
-    bool                                      ap_netif_owned;                                        /*!< True when this agent created ap_netif */
-    bool                                      keep_ble_on;                                           /*!< Keep BLE stack on after provisioning */
-    uint8_t                                   default_priority;                                      /*!< Default credential priority */
-    char                                      service_name_buf[NET_PROV_SERVICE_NAME_MAX];           /*!< Generated PROV_XXXXXX */
-    char                                     *sec2_salt;                                             /*!< Generated or borrowed salt for security 2 */
-    int                                       sec2_salt_len;                                         /*!< Length of sec2_salt */
-    char                                     *sec2_verifier;                                         /*!< Generated or borrowed verifier for security 2 */
-    int                                       sec2_verifier_len;                                     /*!< Length of sec2_verifier */
-    bool                                      sec2_owned;                                            /*!< True when salt/verifier were generated and must be freed */
-    EventGroupHandle_t                        events;                                                /*!< State-machine event bits */
-    esp_timer_handle_t                        reset_timer;                                           /*!< Rearm provisioning after a failed attempt */
-    atomic_int                                running;                                               /*!< 1 while provisioning is active */
-    bool                                      mgr_live;                                              /*!< Manager, IP handler and SoftAP netif are still held */
-    char                                      recv_ssid[ESP_WIFI_SERVICE_PROFILE_SSID_MAX_LEN + 1];  /*!< SSID from CRED_RECV */
-    char                                      recv_pass[ESP_WIFI_SERVICE_PROFILE_PASS_MAX_LEN + 1];  /*!< Password from CRED_RECV */
+    struct esp_wifi_service_prov_base         base;               /*!< Common provisioning base; must be first */
+    esp_wifi_service_profile_mgr_t            profile_manager;    /*!< Profile manager for credential storage */
+    esp_wifi_service_prov_network_scheme_t    scheme;             /*!< Selected transport scheme */
+    esp_wifi_service_prov_network_security_t  security;           /*!< Selected security version */
+    const char                               *pop;                /*!< PoP string for security 1 */
+    const char                               *service_name;       /*!< SoftAP SSID or BLE device name */
+    const char                               *service_key;        /*!< SoftAP WPA2 password */
+    esp_netif_t                              *ap_netif;           /*!< AP netif created for the SoftAP scheme */
+    bool                                      ap_netif_owned;     /*!< True when this agent created ap_netif */
+    bool                                      keep_ble_on;        /*!< Keep BLE stack on after provisioning */
+    uint8_t                                   default_priority;   /*!< Default credential priority */
+    /** Generated PROV_XXXXXX */
+    char                                      service_name_buf[NET_PROV_SERVICE_NAME_MAX];
+    char                                     *sec2_salt;          /*!< Generated or borrowed salt for security 2 */
+    int                                       sec2_salt_len;      /*!< Length of sec2_salt */
+    char                                     *sec2_verifier;      /*!< Generated or borrowed verifier for security 2 */
+    int                                       sec2_verifier_len;  /*!< Length of sec2_verifier */
+    bool                                      sec2_owned;         /*!< True when salt/verifier were generated
+                                                                       and must be freed */
+    EventGroupHandle_t                        events;             /*!< State-machine event bits */
+    esp_timer_handle_t                        reset_timer;        /*!< Rearm provisioning after a failed attempt */
+    atomic_int                                running;            /*!< 1 while provisioning is active */
+    bool                                      mgr_live;           /*!< Manager, IP handler and SoftAP netif
+                                                                       are still held */
+    /** SSID from CRED_RECV */
+    char                                      recv_ssid[ESP_WIFI_SERVICE_PROFILE_SSID_MAX_LEN + 1];
+    /** Password from CRED_RECV */
+    char                                      recv_pass[ESP_WIFI_SERVICE_PROFILE_PASS_MAX_LEN + 1];
 } wifi_prov_network_t;
 
 static void net_reset_sm_timer_cb(void *arg)

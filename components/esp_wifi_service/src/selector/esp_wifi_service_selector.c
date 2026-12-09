@@ -36,6 +36,7 @@
 #define WIFI_SELECTOR_DEFAULT_PROBE_TIMEOUT_MS        (5000U)
 #define WIFI_SELECTOR_DEFAULT_PROBE_EXPECTED_STATUS   (204U)
 #define WIFI_SELECTOR_DEFAULT_PROBE_BLOCKED_SECONDS   (15U)
+#define WIFI_SELECTOR_TICK_EXIT_WAIT_MS               (2000U)
 
 #define WIFI_SELECTOR_LOG_BSSID_FMT               "%02x:%02x:%02x:%02x:%02x:%02x"
 #define WIFI_SELECTOR_LOG_BSSID_ARG(bssid_bytes)  (bssid_bytes)[0], (bssid_bytes)[1], (bssid_bytes)[2],  \
@@ -90,6 +91,8 @@ typedef struct {
     bool                              direct_disconnect_pending;
     wifi_config_t                     pending_cfg;
     SemaphoreHandle_t                 lock;
+    bool                              tick_active;  /*!< True while wifi_selector_check_tick runs; guarded by lock */
+    SemaphoreHandle_t                 tick_done;    /*!< Given by the check tick once it has left a stopped selector */
 } wifi_selector_ctx_t;
 
 static const uint32_t s_default_reeval_scan_retry_ms[] = {1000, 5000, 10000, 20000, 30000};
@@ -240,8 +243,8 @@ static void wifi_selector_mark_current_profile_working(wifi_selector_ctx_t *sele
     wifi_selector_ap_ssid_to_cstr(ap.ssid, sizeof(ap.ssid), ssid_c);
 
     char prev_ssid[ESP_WIFI_SERVICE_PROFILE_SSID_MAX_LEN + 1] = {0};
-    bool has_prev = (esp_wifi_service_profile_mgr_get_last_working(selector->profile_manager, prev_ssid, sizeof(prev_ssid))
-                     == ESP_OK);
+    bool has_prev = (esp_wifi_service_profile_mgr_get_last_working(selector->profile_manager, prev_ssid,
+                                                                   sizeof(prev_ssid)) == ESP_OK);
     if (has_prev && strcmp(prev_ssid, ssid_c) == 0) {
         return;
     }
@@ -260,13 +263,13 @@ static bool wifi_selector_profile_ap_compatible(const esp_wifi_service_profile_t
         return false;
     }
     if (profile->password[0] == '\0') {
-        return ap_auth == WIFI_AUTH_OPEN;
+        return ap_auth == WIFI_AUTH_OPEN || ap_auth == WIFI_AUTH_OWE;
     }
     if (ap_auth == WIFI_AUTH_WPA2_ENTERPRISE || ap_auth == WIFI_AUTH_WPA3_ENTERPRISE ||
         ap_auth == WIFI_AUTH_WPA2_WPA3_ENTERPRISE) {
         return false;
     }
-    return ap_auth != WIFI_AUTH_OPEN && ap_auth != WIFI_AUTH_WEP;
+    return ap_auth != WIFI_AUTH_OPEN && ap_auth != WIFI_AUTH_WEP && ap_auth != WIFI_AUTH_OWE;
 }
 
 static bool wifi_selector_has_enabled_profile_cb(const esp_wifi_service_profile_t *p, void *ctx)
@@ -467,7 +470,7 @@ static esp_err_t wifi_selector_apply_connect(wifi_selector_ctx_t *selector, cons
                                              const wifi_ap_record_t *ap, bool pin_bssid)
 {
     wifi_config_t cfg = {0};
-    strlcpy((char *)cfg.sta.ssid, profile->ssid, sizeof(cfg.sta.ssid));
+    esp_wifi_service_copy_sta_field(cfg.sta.ssid, sizeof(cfg.sta.ssid), profile->ssid);
     cfg.sta.channel = 0;
     cfg.sta.bssid_set = false;
     memset(cfg.sta.bssid, 0, sizeof(cfg.sta.bssid));
@@ -478,7 +481,7 @@ static esp_err_t wifi_selector_apply_connect(wifi_selector_ctx_t *selector, cons
         memcpy(cfg.sta.bssid, ap->bssid, 6);
     }
 
-    strlcpy((char *)cfg.sta.password, profile->password, sizeof(cfg.sta.password));
+    esp_wifi_service_copy_sta_field(cfg.sta.password, sizeof(cfg.sta.password), profile->password);
     cfg.sta.threshold.authmode = ap->authmode;
 
     ESP_RETURN_ON_ERROR(wifi_selector_dispatch_sta_config(selector, &cfg),
@@ -493,8 +496,8 @@ static esp_err_t wifi_selector_apply_direct_connect(wifi_selector_ctx_t *selecto
                                                     const esp_wifi_service_profile_t *profile, bool connected)
 {
     wifi_config_t cfg = {0};
-    strlcpy((char *)cfg.sta.ssid, profile->ssid, sizeof(cfg.sta.ssid));
-    strlcpy((char *)cfg.sta.password, profile->password, sizeof(cfg.sta.password));
+    esp_wifi_service_copy_sta_field(cfg.sta.ssid, sizeof(cfg.sta.ssid), profile->ssid);
+    esp_wifi_service_copy_sta_field(cfg.sta.password, sizeof(cfg.sta.password), profile->password);
 
     ESP_RETURN_ON_ERROR(wifi_selector_dispatch_sta_config(selector, &cfg),
                         TAG, "Direct connect failed: STA config event failed");
@@ -529,18 +532,57 @@ static esp_err_t wifi_selector_apply_direct_connect(wifi_selector_ctx_t *selecto
     return ESP_OK;
 }
 
-static void wifi_selector_handle_scan_done(esp_err_t scan_err, uint16_t ap_count, const wifi_ap_record_t *aps, void *ctx);
+static void wifi_selector_handle_scan_done(esp_err_t scan_err, uint16_t ap_count, const wifi_ap_record_t *aps,
+                                           void *ctx);
+
+static bool wifi_selector_is_started(wifi_selector_ctx_t *selector)
+{
+    xSemaphoreTake(selector->lock, portMAX_DELAY);
+    const bool started = selector->started;
+    xSemaphoreGive(selector->lock);
+    return started;
+}
+
+static esp_wifi_service_scan_handle_t wifi_selector_scan_agent_if_started(wifi_selector_ctx_t *selector)
+{
+    esp_wifi_service_scan_handle_t scan_agent = NULL;
+    xSemaphoreTake(selector->lock, portMAX_DELAY);
+    if (selector->started) {
+        scan_agent = selector->scan_agent;
+    }
+    xSemaphoreGive(selector->lock);
+    return scan_agent;
+}
 
 static esp_err_t wifi_selector_begin_scan(wifi_selector_ctx_t *selector)
 {
-    if (!selector->started || !selector->scan_agent) {
+    esp_wifi_service_scan_handle_t scan_agent = wifi_selector_scan_agent_if_started(selector);
+    if (!scan_agent) {
         return ESP_ERR_INVALID_STATE;
     }
     if (!wifi_selector_has_enabled_profile(selector)) {
         return ESP_ERR_NOT_FOUND;
     }
     ESP_LOGI(TAG, "Reeval: starting active scan");
-    return esp_wifi_service_scan_request(selector->scan_agent, NULL, wifi_selector_handle_scan_done, selector);
+    if (wifi_selector_scan_agent_if_started(selector) != scan_agent) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    /* Lock-free call: a failed scan start makes the scan agent call wifi_selector_handle_scan_done in this task */
+    const esp_err_t err = esp_wifi_service_scan_request(scan_agent, NULL, wifi_selector_handle_scan_done, selector);
+    if (err == ESP_OK && !wifi_selector_is_started(selector)) {
+        esp_wifi_service_scan_remove_cb(scan_agent, wifi_selector_handle_scan_done);
+        return ESP_ERR_INVALID_STATE;
+    }
+    return err;
+}
+
+static void wifi_selector_timer_stop(esp_timer_handle_t timer)
+{
+    esp_err_t err = esp_timer_stop(timer);
+    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+        ESP_LOGW(TAG, "Check timer stop failed (%s)", esp_err_to_name(err));
+    }
 }
 
 static void wifi_selector_stop_check_timer(wifi_selector_ctx_t *selector)
@@ -548,11 +590,8 @@ static void wifi_selector_stop_check_timer(wifi_selector_ctx_t *selector)
     if (!selector || !selector->t_check) {
         return;
     }
-    esp_err_t err = esp_timer_stop(selector->t_check);
-    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
-        ESP_LOGW(TAG, "Check timer stop failed (%s)", esp_err_to_name(err));
-    }
     xSemaphoreTake(selector->lock, portMAX_DELAY);
+    wifi_selector_timer_stop(selector->t_check);
     selector->check_timer_mode = WIFI_SELECTOR_CHECK_TIMER_IDLE;
     xSemaphoreGive(selector->lock);
 }
@@ -564,19 +603,20 @@ static esp_err_t wifi_selector_start_check_timer(wifi_selector_ctx_t *selector, 
         return ESP_ERR_INVALID_STATE;
     }
 
-    wifi_selector_stop_check_timer(selector);
-
-    xSemaphoreTake(selector->lock, portMAX_DELAY);
-    selector->check_timer_mode = mode;
-    xSemaphoreGive(selector->lock);
-
     const uint64_t timeout_us = (uint64_t)interval_ms * 1000ULL;
-    esp_err_t err = periodic ? esp_timer_start_periodic(selector->t_check, timeout_us) : esp_timer_start_once(selector->t_check, timeout_us);
-    if (err != ESP_OK) {
-        xSemaphoreTake(selector->lock, portMAX_DELAY);
-        selector->check_timer_mode = WIFI_SELECTOR_CHECK_TIMER_IDLE;
+    xSemaphoreTake(selector->lock, portMAX_DELAY);
+    if (!selector->started) {
         xSemaphoreGive(selector->lock);
+        return ESP_ERR_INVALID_STATE;
     }
+    wifi_selector_timer_stop(selector->t_check);
+    selector->check_timer_mode = mode;
+    esp_err_t err = periodic ? esp_timer_start_periodic(selector->t_check, timeout_us)
+                             : esp_timer_start_once(selector->t_check, timeout_us);
+    if (err != ESP_OK) {
+        selector->check_timer_mode = WIFI_SELECTOR_CHECK_TIMER_IDLE;
+    }
+    xSemaphoreGive(selector->lock);
     return err;
 }
 
@@ -642,7 +682,8 @@ static void wifi_selector_start_next_check(wifi_selector_ctx_t *selector)
 
     const uint32_t interval_ms = selector->reeval_scan_retry_ms[0];
     ESP_LOGI(TAG, "Reeval: no connected AP, scheduling scan in %" PRIu32 " ms", interval_ms);
-    esp_err_t err = wifi_selector_start_check_timer(selector, WIFI_SELECTOR_CHECK_TIMER_REEVAL_SCAN, interval_ms, false);
+    esp_err_t err =
+        wifi_selector_start_check_timer(selector, WIFI_SELECTOR_CHECK_TIMER_REEVAL_SCAN, interval_ms, false);
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "Reeval: schedule disconnected scan failed (%s)", esp_err_to_name(err));
     }
@@ -743,7 +784,8 @@ static void wifi_selector_schedule_reeval_scan_retry(wifi_selector_ctx_t *select
 
     const uint32_t interval_ms = selector->reeval_scan_retry_ms[retry_idx];
     ESP_LOGW(TAG, "Reeval: no profile AP found, retry scan in %" PRIu32 " ms", interval_ms);
-    esp_err_t err = wifi_selector_start_check_timer(selector, WIFI_SELECTOR_CHECK_TIMER_REEVAL_SCAN, interval_ms, false);
+    esp_err_t err =
+        wifi_selector_start_check_timer(selector, WIFI_SELECTOR_CHECK_TIMER_REEVAL_SCAN, interval_ms, false);
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "Reeval: schedule retry scan failed (%s)", esp_err_to_name(err));
         wifi_selector_complete_reeval(selector);
@@ -831,8 +873,9 @@ static bool wifi_selector_rank_for_bssid(wifi_selector_ctx_t *selector, const wi
                                          const uint8_t *bssid, wifi_selector_rank_t *out_rank)
 {
     char last_working_ssid[ESP_WIFI_SERVICE_PROFILE_SSID_MAX_LEN + 1] = {0};
-    bool has_last_working = (esp_wifi_service_profile_mgr_get_last_working(selector->profile_manager, last_working_ssid, sizeof(last_working_ssid))
-                             == ESP_OK);
+    bool has_last_working =
+        (esp_wifi_service_profile_mgr_get_last_working(selector->profile_manager, last_working_ssid,
+                                                       sizeof(last_working_ssid)) == ESP_OK);
     const char *lw = has_last_working ? last_working_ssid : NULL;
 
     for (uint16_t i = 0; i < ap_count; ++i) {
@@ -870,19 +913,22 @@ static wifi_selector_action_t wifi_selector_choose_action(wifi_selector_ctx_t *s
     if (!wifi_selector_rank_for_bssid(selector, aps, ap_count, curr_ap->bssid, &curr_rank)) {
         return WIFI_SELECTOR_ACTION_SWITCH;
     }
-    return (wifi_selector_compare_rank(selector, cand_rank, &curr_rank) > 0) ? WIFI_SELECTOR_ACTION_SWITCH : WIFI_SELECTOR_ACTION_STAY;
+    return (wifi_selector_compare_rank(selector, cand_rank, &curr_rank) > 0) ? WIFI_SELECTOR_ACTION_SWITCH
+                                                                             : WIFI_SELECTOR_ACTION_STAY;
 }
 
 static void wifi_selector_stage_pending_switch(wifi_selector_ctx_t *selector, const esp_wifi_service_profile_t *profile,
                                                const wifi_ap_record_t *ap)
 {
     memset(&selector->pending_cfg, 0, sizeof(selector->pending_cfg));
-    strlcpy((char *)selector->pending_cfg.sta.ssid, profile->ssid, sizeof(selector->pending_cfg.sta.ssid));
+    esp_wifi_service_copy_sta_field(selector->pending_cfg.sta.ssid, sizeof(selector->pending_cfg.sta.ssid),
+                                    profile->ssid);
     selector->pending_cfg.sta.channel = ap->primary;
     selector->pending_cfg.sta.bssid_set = true;
     memcpy(selector->pending_cfg.sta.bssid, ap->bssid, 6);
     selector->pending_cfg.sta.threshold.authmode = ap->authmode;
-    strlcpy((char *)selector->pending_cfg.sta.password, profile->password, sizeof(selector->pending_cfg.sta.password));
+    esp_wifi_service_copy_sta_field(selector->pending_cfg.sta.password, sizeof(selector->pending_cfg.sta.password),
+                                    profile->password);
     selector->pending_switch = true;
 }
 
@@ -895,10 +941,11 @@ static bool wifi_selector_reeval_inflight(wifi_selector_ctx_t *selector)
     return inflight;
 }
 
-static void wifi_selector_handle_scan_done(esp_err_t scan_err, uint16_t ap_count, const wifi_ap_record_t *aps, void *ctx)
+static void wifi_selector_handle_scan_done(esp_err_t scan_err, uint16_t ap_count, const wifi_ap_record_t *aps,
+                                           void *ctx)
 {
     wifi_selector_ctx_t *selector = (wifi_selector_ctx_t *)ctx;
-    if (!selector || !selector->started) {
+    if (!selector || !wifi_selector_is_started(selector)) {
         return;
     }
     if (!wifi_selector_reeval_inflight(selector)) {
@@ -962,6 +1009,10 @@ static void wifi_selector_handle_scan_done(esp_err_t scan_err, uint16_t ap_count
     if (action == WIFI_SELECTOR_ACTION_STAY) {
         ESP_LOGI(TAG, "Reeval: staying on current AP");
         wifi_selector_complete_reeval(selector);
+        return;
+    }
+
+    if (!wifi_selector_is_started(selector)) {
         return;
     }
 
@@ -1060,6 +1111,28 @@ static void wifi_selector_check_rssi(wifi_selector_ctx_t *selector)
     }
 }
 
+static bool wifi_selector_tick_active(wifi_selector_ctx_t *selector)
+{
+    xSemaphoreTake(selector->lock, portMAX_DELAY);
+    const bool tick_active = selector->tick_active;
+    xSemaphoreGive(selector->lock);
+    return tick_active;
+}
+
+static void wifi_selector_wait_tick_idle(wifi_selector_ctx_t *selector)
+{
+    esp_wifi_service_timer_wait_idle();
+    while (wifi_selector_tick_active(selector)) {
+        const bool exited =
+            (xSemaphoreTake(selector->tick_done, pdMS_TO_TICKS(WIFI_SELECTOR_TICK_EXIT_WAIT_MS)) == pdTRUE);
+        if (wifi_selector_tick_active(selector) && !exited) {
+            ESP_LOGE(TAG, "Tick wait failed: check tick still running after %" PRIu32 " ms",
+                     (uint32_t)WIFI_SELECTOR_TICK_EXIT_WAIT_MS);
+            break;
+        }
+    }
+}
+
 static void wifi_selector_check_tick(void *arg)
 {
     wifi_selector_ctx_t *selector = (wifi_selector_ctx_t *)arg;
@@ -1069,6 +1142,9 @@ static void wifi_selector_check_tick(void *arg)
 
     xSemaphoreTake(selector->lock, portMAX_DELAY);
     const bool started = selector->started;
+    if (started) {
+        selector->tick_active = true;
+    }
     const wifi_selector_check_timer_mode_t mode = selector->check_timer_mode;
     xSemaphoreGive(selector->lock);
 
@@ -1109,6 +1185,13 @@ static void wifi_selector_check_tick(void *arg)
         default:
             break;
     }
+
+    xSemaphoreTake(selector->lock, portMAX_DELAY);
+    selector->tick_active = false;
+    if (!selector->started) {
+        xSemaphoreGive(selector->tick_done);
+    }
+    xSemaphoreGive(selector->lock);
 }
 
 #if CONFIG_WIFI_SERVICE_SELECTOR_PROBE_ENABLE
@@ -1360,7 +1443,8 @@ static void wifi_selector_cfg_fill_defaults(esp_wifi_service_selector_cfg_t *out
     };
 }
 
-esp_err_t esp_wifi_service_selector_init(const esp_wifi_service_selector_config_t *cfg, esp_wifi_service_selector_handle_t *out_handle)
+esp_err_t esp_wifi_service_selector_init(const esp_wifi_service_selector_config_t *cfg,
+                                         esp_wifi_service_selector_handle_t *out_handle)
 {
     ESP_RETURN_ON_FALSE(cfg && out_handle && cfg->profile_manager, ESP_ERR_INVALID_ARG, TAG,
                         "Init failed: invalid argument");
@@ -1408,8 +1492,36 @@ esp_err_t esp_wifi_service_selector_init(const esp_wifi_service_selector_config_
         return ESP_ERR_NO_MEM;
     }
 
+    const esp_timer_create_args_t timer_args = {
+        .callback = wifi_selector_check_tick,
+        .arg = selector,
+        .name = "wifi_sel_check",
+    };
+    err = esp_timer_create(&timer_args, &selector->t_check);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Init failed: create check timer failed (%s)", esp_err_to_name(err));
+        vSemaphoreDeleteWithCaps(selector->lock);
+        wifi_selector_free_retry_policy(selector);
+        wifi_selector_free_policy_urls(selector);
+        heap_caps_free(selector);
+        return err;
+    }
+
+    selector->tick_done = xSemaphoreCreateBinaryWithCaps(ESP_WIFI_SERVICE_CAPS);
+    if (!selector->tick_done) {
+        ESP_LOGE(TAG, "Init failed: create tick done semaphore failed");
+        esp_timer_delete(selector->t_check);
+        vSemaphoreDeleteWithCaps(selector->lock);
+        wifi_selector_free_retry_policy(selector);
+        wifi_selector_free_policy_urls(selector);
+        heap_caps_free(selector);
+        return ESP_ERR_NO_MEM;
+    }
+
     err = wifi_sel_blacklist_init(&selector->blacklist);
     if (err != ESP_OK) {
+        vSemaphoreDeleteWithCaps(selector->tick_done);
+        esp_timer_delete(selector->t_check);
         vSemaphoreDeleteWithCaps(selector->lock);
         wifi_selector_free_retry_policy(selector);
         wifi_selector_free_policy_urls(selector);
@@ -1441,6 +1553,16 @@ void esp_wifi_service_selector_deinit(esp_wifi_service_selector_handle_t handle)
         return;
     }
     esp_wifi_service_selector_stop(selector);
+    if (selector->t_check) {
+        esp_timer_stop(selector->t_check);
+        wifi_selector_wait_tick_idle(selector);
+        esp_timer_delete(selector->t_check);
+        selector->t_check = NULL;
+    }
+    if (selector->tick_done) {
+        vSemaphoreDeleteWithCaps(selector->tick_done);
+        selector->tick_done = NULL;
+    }
     if (selector->blacklist) {
         wifi_sel_blacklist_deinit(selector->blacklist);
     }
@@ -1469,17 +1591,6 @@ esp_err_t esp_wifi_service_selector_start(esp_wifi_service_selector_handle_t han
     esp_err_t err = wifi_selector_register_event_handlers(selector);
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "Selector start failed: register event handlers failed (%s)", esp_err_to_name(err));
-        goto error;
-    }
-
-    const esp_timer_create_args_t timer_args = {
-        .callback = wifi_selector_check_tick,
-        .arg = selector,
-        .name = "wifi_sel_check",
-    };
-    err = esp_timer_create(&timer_args, &selector->t_check);
-    if (err != ESP_OK) {
-        ESP_LOGW(TAG, "Selector start failed: create check timer failed (%s)", esp_err_to_name(err));
         goto error;
     }
 
@@ -1557,6 +1668,9 @@ error:
     selector->connect_retry_count = 0;
     selector->connect_attempt_pending = false;
     xSemaphoreGive(selector->lock);
+    wifi_selector_unregister_event_handlers(selector);
+    wifi_selector_stop_check_timer(selector);
+    esp_wifi_service_scan_remove_cb(selector->scan_agent, wifi_selector_handle_scan_done);
 #if CONFIG_WIFI_SERVICE_SELECTOR_THROUGHPUT_ENABLE
     if (selector->throughput) {
         wifi_sel_throughput_deinit(selector->throughput);
@@ -1569,12 +1683,6 @@ error:
         selector->probe = NULL;
     }
 #endif  /* CONFIG_WIFI_SERVICE_SELECTOR_PROBE_ENABLE */
-    if (selector->t_check) {
-        esp_timer_stop(selector->t_check);
-        esp_timer_delete(selector->t_check);
-        selector->t_check = NULL;
-    }
-    wifi_selector_unregister_event_handlers(selector);
     return err;
 }
 
@@ -1612,14 +1720,15 @@ void esp_wifi_service_selector_stop(esp_wifi_service_selector_handle_t handle)
     selector->direct_disconnect_pending = false;
     selector->connect_retry_count = 0;
     selector->connect_attempt_pending = false;
-    xSemaphoreGive(selector->lock);
-    esp_wifi_service_scan_remove_cb(selector->scan_agent, wifi_selector_handle_scan_done);
-
     if (selector->t_check) {
         esp_timer_stop(selector->t_check);
-        esp_timer_delete(selector->t_check);
-        selector->t_check = NULL;
     }
+    xSemaphoreGive(selector->lock);
+
+    wifi_selector_unregister_event_handlers(selector);
+    wifi_selector_stop_check_timer(selector);
+    wifi_selector_wait_tick_idle(selector);
+    esp_wifi_service_scan_remove_cb(selector->scan_agent, wifi_selector_handle_scan_done);
 #if CONFIG_WIFI_SERVICE_SELECTOR_PROBE_ENABLE
     if (selector->probe) {
         wifi_sel_probe_deinit(selector->probe);
@@ -1632,7 +1741,6 @@ void esp_wifi_service_selector_stop(esp_wifi_service_selector_handle_t handle)
         selector->throughput = NULL;
     }
 #endif  /* CONFIG_WIFI_SERVICE_SELECTOR_THROUGHPUT_ENABLE */
-    wifi_selector_unregister_event_handlers(selector);
 }
 
 esp_err_t esp_wifi_service_selector_request_connect(esp_wifi_service_selector_handle_t handle, const char *ssid)

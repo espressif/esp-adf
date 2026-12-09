@@ -103,6 +103,11 @@ static void wifi_profile_normalize_image(esp_wifi_service_profile_image_t *image
     if (image->last_working_idx != 0xFF && image->last_working_idx >= image->profile_count) {
         image->last_working_idx = 0xFF;
     }
+    /* Loaded from storage: termination is untrusted, and lookups rely on strcmp() */
+    for (unsigned i = 0; i < image->profile_count; ++i) {
+        image->profiles[i].ssid[ESP_WIFI_SERVICE_PROFILE_SSID_MAX_LEN] = '\0';
+        image->profiles[i].password[ESP_WIFI_SERVICE_PROFILE_PASS_MAX_LEN] = '\0';
+    }
     image->schema_version = ESP_WIFI_SERVICE_PROFILE_STORE_SCHEMA_VERSION;
 }
 
@@ -112,12 +117,24 @@ static esp_err_t wifi_profile_process_with_store(esp_wifi_service_profile_mgr_t 
 {
     ESP_RETURN_ON_FALSE(handle && proc, ESP_ERR_INVALID_ARG, TAG, "Invalid arguments");
     wifi_profile_manager_ctx_t *profile_manager = handle;
+    esp_wifi_service_profile_image_t *snapshot = (esp_wifi_service_profile_image_t *)heap_caps_malloc_prefer(
+        profile_manager->default_image_size, 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_DEFAULT);
+    ESP_RETURN_ON_FALSE(snapshot, ESP_ERR_NO_MEM, TAG, "Store profile change failed: snapshot allocation failed");
     xSemaphoreTake(profile_manager->lock, portMAX_DELAY);
+    memcpy(snapshot, profile_manager->image, profile_manager->default_image_size);
     esp_err_t ret = proc(profile_manager, ctx);
     if (ret == ESP_OK) {
-        ret = esp_config_manager_save(profile_manager->cfg_mgr, profile_manager->image, (int)profile_manager->default_image_size);
+        ret = esp_config_manager_save(profile_manager->cfg_mgr, profile_manager->image,
+                                      (int)profile_manager->default_image_size);
+        if (ret != ESP_OK) {
+            ESP_LOGE(TAG, "Save profile store failed: %s, change rolled back", esp_err_to_name(ret));
+        }
+    }
+    if (ret != ESP_OK) {
+        memcpy(profile_manager->image, snapshot, profile_manager->default_image_size);
     }
     xSemaphoreGive(profile_manager->lock);
+    heap_caps_free(snapshot);
     return ret;
 }
 
@@ -248,7 +265,8 @@ esp_err_t esp_wifi_service_profile_mgr_init(const esp_wifi_service_profile_mgr_c
     size_t store_sz = 0;
     ESP_RETURN_ON_FALSE(wifi_profile_image_size(cfg->max_profiles, &store_sz), ESP_ERR_INVALID_ARG, TAG,
                         "Invalid profile capacity");
-    wifi_profile_manager_ctx_t *pm = heap_caps_calloc_prefer(1, sizeof(*pm), 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_DEFAULT);
+    wifi_profile_manager_ctx_t *pm =
+        heap_caps_calloc_prefer(1, sizeof(*pm), 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_DEFAULT);
     ESP_RETURN_ON_FALSE(pm, ESP_ERR_NO_MEM, TAG, "Allocation failed");
     pm->default_image_size = store_sz;
     pm->max_profiles = cfg->max_profiles;
@@ -258,6 +276,7 @@ esp_err_t esp_wifi_service_profile_mgr_init(const esp_wifi_service_profile_mgr_c
     pm->default_image = (esp_wifi_service_profile_image_t *)heap_caps_calloc_prefer(
         1, pm->default_image_size, 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_DEFAULT);
     if (!pm->image || !pm->default_image) {
+        ESP_LOGE(TAG, "Allocate profile images failed: %s", esp_err_to_name(ESP_ERR_NO_MEM));
         heap_caps_free(pm->image);
         heap_caps_free(pm->default_image);
         heap_caps_free(pm);
@@ -268,6 +287,7 @@ esp_err_t esp_wifi_service_profile_mgr_init(const esp_wifi_service_profile_mgr_c
 
     pm->lock = xSemaphoreCreateMutexWithCaps(ESP_WIFI_SERVICE_CAPS);
     if (!pm->lock) {
+        ESP_LOGE(TAG, "Create profile lock failed: %s", esp_err_to_name(ESP_ERR_NO_MEM));
         heap_caps_free(pm->image);
         heap_caps_free(pm->default_image);
         heap_caps_free(pm);
@@ -291,7 +311,8 @@ esp_err_t esp_wifi_service_profile_mgr_init(const esp_wifi_service_profile_mgr_c
     }
     ret = esp_config_manager_load(pm->cfg_mgr, pm->image, NULL);
     if (ret != ESP_OK) {
-        ESP_LOGW(TAG, "Load profile store failed: %s", esp_err_to_name(ret));
+        ESP_LOGE(TAG, "Load profile store failed: %s, starting empty (next write replaces stored profiles)",
+                 esp_err_to_name(ret));
         wifi_profile_image_set_defaults(pm->image, pm->default_image_size);
     } else {
         wifi_profile_normalize_image(pm->image, pm->max_profiles);
@@ -341,7 +362,8 @@ esp_err_t esp_wifi_service_profile_mgr_count(esp_wifi_service_profile_mgr_t hand
 }
 
 esp_err_t esp_wifi_service_profile_mgr_foreach(esp_wifi_service_profile_mgr_t handle,
-                                               bool (*callback)(const esp_wifi_service_profile_t *profile, void *user_ctx),
+                                               bool (*callback)(const esp_wifi_service_profile_t *profile,
+                                                                void *user_ctx),
                                                void *user_ctx)
 {
     ESP_RETURN_ON_FALSE(handle && callback, ESP_ERR_INVALID_ARG, TAG, "Invalid arguments");
@@ -356,7 +378,8 @@ esp_err_t esp_wifi_service_profile_mgr_foreach(esp_wifi_service_profile_mgr_t ha
     return ESP_OK;
 }
 
-esp_err_t esp_wifi_service_profile_mgr_get(esp_wifi_service_profile_mgr_t handle, const char *ssid, esp_wifi_service_profile_t *profile_out)
+esp_err_t esp_wifi_service_profile_mgr_get(esp_wifi_service_profile_mgr_t handle, const char *ssid,
+                                           esp_wifi_service_profile_t *profile_out)
 {
     ESP_RETURN_ON_FALSE(handle && profile_out, ESP_ERR_INVALID_ARG, TAG, "Invalid arguments");
     ESP_RETURN_ON_FALSE(ssid, ESP_ERR_INVALID_ARG, TAG, "ssid");
@@ -370,7 +393,8 @@ esp_err_t esp_wifi_service_profile_mgr_get(esp_wifi_service_profile_mgr_t handle
     return (idx >= 0) ? ESP_OK : ESP_ERR_NOT_FOUND;
 }
 
-esp_err_t esp_wifi_service_profile_mgr_set_enabled(esp_wifi_service_profile_mgr_t handle, const char *ssid, bool enabled)
+esp_err_t esp_wifi_service_profile_mgr_set_enabled(esp_wifi_service_profile_mgr_t handle, const char *ssid,
+                                                   bool enabled)
 {
     ESP_RETURN_ON_FALSE(handle && ssid, ESP_ERR_INVALID_ARG, TAG, "Invalid arguments");
     wifi_profile_set_enabled_ctx_t ctx = {
@@ -389,10 +413,12 @@ esp_err_t esp_wifi_service_profile_mgr_set_last_working(esp_wifi_service_profile
     return wifi_profile_process_with_store(handle, wifi_profile_set_last_working_proc, &ctx);
 }
 
-esp_err_t esp_wifi_service_profile_mgr_get_last_working(esp_wifi_service_profile_mgr_t handle, char *ssid, size_t ssid_len)
+esp_err_t esp_wifi_service_profile_mgr_get_last_working(esp_wifi_service_profile_mgr_t handle, char *ssid,
+                                                        size_t ssid_len)
 {
     ESP_RETURN_ON_FALSE(handle && ssid, ESP_ERR_INVALID_ARG, TAG, "Invalid arguments");
-    ESP_RETURN_ON_FALSE(ssid_len > ESP_WIFI_SERVICE_PROFILE_SSID_MAX_LEN, ESP_ERR_INVALID_ARG, TAG, "ssid_len too small");
+    ESP_RETURN_ON_FALSE(ssid_len > ESP_WIFI_SERVICE_PROFILE_SSID_MAX_LEN, ESP_ERR_INVALID_ARG, TAG,
+                        "ssid_len too small");
     wifi_profile_manager_ctx_t *pm = handle;
     xSemaphoreTake(pm->lock, portMAX_DELAY);
     const uint8_t idx = pm->image->last_working_idx;

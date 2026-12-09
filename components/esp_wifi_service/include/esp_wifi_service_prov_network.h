@@ -58,13 +58,16 @@ typedef struct {
     const char                               *name;              /*!< Provisioning name; NULL uses default "network" */
     esp_wifi_service_prov_network_scheme_t    scheme;            /*!< Transport scheme */
     esp_wifi_service_prov_network_security_t  security;          /*!< Security version */
-    const char                               *pop;               /*!< Proof of possession for security 1; NULL for none */
-    esp_wifi_service_prov_network_sec2_t      sec2;              /*!< Security 2 parameters; ignored unless @c security is SEC_2 */
-    const char                               *service_name;      /*!< SoftAP SSID or BLE device name; NULL uses PROV_XXXXXX */
-    const char                               *service_key;       /*!< SoftAP WPA2 password; NULL for open AP, ignored for BLE */
-    bool                                      keep_ble_on;       /*!< Keep BLE stack on after provisioning (BLE scheme only) */
+    const char                               *pop;               /*!< PoP for security 1; NULL for none */
+    esp_wifi_service_prov_network_sec2_t      sec2;              /*!< Security 2 parameters; ignored unless
+                                                                      @c security is SEC_2 */
+    const char                               *service_name;      /*!< SoftAP SSID or BLE device name;
+                                                                      NULL uses PROV_XXXXXX */
+    const char                               *service_key;       /*!< SoftAP WPA2 password; NULL for open AP,
+                                                                      ignored for BLE */
+    bool                                      keep_ble_on;       /*!< Keep BLE on after provisioning (BLE only) */
     uint8_t                                   default_priority;  /*!< Default priority for submitted credentials */
-    esp_wifi_service_profile_mgr_t            profile_manager;   /*!< Profile manager handle; created and owned by caller */
+    esp_wifi_service_profile_mgr_t            profile_manager;   /*!< Profile manager; created and owned by caller */
 } esp_wifi_service_prov_network_config_t;
 
 /**

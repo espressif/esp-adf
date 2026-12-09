@@ -43,6 +43,8 @@ Profile 存储支持多种存储介质，常见包括：
 - 双分区原始 flash
 - 用户自定义存储适配层
 
+支持的安全类型：密码为空的 profile 匹配 Open 和 OWE（Enhanced Open）网络，带密码的 profile 匹配 WPA/WPA2/WPA3 Personal 网络；不支持 WEP 和 Enterprise（802.1X）网络，选择器不会选中这类网络。
+
 ### 可选加密存储
 
 存储层支持加密回调：
@@ -84,7 +86,7 @@ BLUFI 凭据提交会通过 service 事件上报：
 
 ### HTTP API
 
-HTTP 配网会启动 SoftAP、DNS captive portal 辅助功能、HTTP server、周期性扫描缓存，以及默认或自定义 Web UI。未配置 SoftAP SSID 时，默认名称为 `ESP_SVC_XXXXXX`，其中 `XXXXXX` 来自设备 SoftAP MAC 地址。它提供状态查询、配置管理、扫描结果和停止配网 API。
+HTTP 配网会启动 SoftAP、DNS captive portal 辅助功能、HTTP server、周期性扫描缓存，以及默认或自定义 Web UI。未配置 SoftAP SSID 时，默认名称为 `ESP_SVC_XXXXXX`，其中 `XXXXXX` 来自设备 SoftAP MAC 地址。SoftAP 密码须为 8..63 个可打印 ASCII 字符：空字符串表示开放热点，无效取值会使启动以 `ESP_ERR_INVALID_ARG` 失败。它提供状态查询、配置管理、扫描结果和停止配网 API。
 
 #### 默认 API
 
@@ -113,15 +115,15 @@ HTTP 配网会启动 SoftAP、DNS captive portal 辅助功能、HTTP server、�
   - 先连接提交的 AP，连接成功后添加或更新凭据
   - 要求 `Content-Type: application/json`
   - 请求字段：
-    - `ssid`（必填）：目标网络名称；空值会返回错误
-    - `password`（可选）：网络密码；开放网络可为空字符串
+    - `ssid`（必填）：目标网络名称；空值会返回错误，超过 32 字节返回 `400`
+    - `password`（可选）：网络密码；开放网络可为空字符串，超过 64 字节返回 `400`
     - `priority`（可选）：优先级；超出范围的值会被限制到 `0~20`
   - JSON 请求示例：`{"ssid":"Office","password":"12345678","priority":10}`
   - 成功响应包含当前状态：`{"result":"ok","message":"Connected and profile saved.","status":{...}}`
 - `DELETE /prov/profiles?ssid=...` 或 `DELETE /prov/profiles?index=...`
   - 按 SSID 或索引删除一个配置
   - 参数：
-    - `ssid`：按网络名称删除（与 `index` 互斥）
+    - `ssid`：按网络名称删除，取值需 URL 编码（与 `index` 互斥）
     - `index`：按配置索引删除（与 `ssid` 互斥）
   - 成功响应：`{"result":"ok"}`
 - `POST /prov/profiles/clear`
@@ -129,6 +131,7 @@ HTTP 配网会启动 SoftAP、DNS captive portal 辅助功能、HTTP server、�
   - 成功响应：`{"result":"ok"}`
 - `POST /prov/profiles/enabled`
   - 启用或禁用指定配置
+  - 要求 `Content-Type: application/json`
   - JSON 示例：`{"ssid":"Office","enabled":true}`
   - 字段：
     - `ssid`：目标网络名称
@@ -357,6 +360,8 @@ flowchart TD
 ```
 
 ## 用法
+
+服务持有 Wi-Fi 驱动和默认 STA netif，因此每个应用只能存在一个实例；若它们已存在，`esp_wifi_service_create()` 会以 `ESP_ERR_INVALID_STATE` 失败。
 
 最小初始化示例（NVS profile store + HTTP 配网 + selector 策略）：
 

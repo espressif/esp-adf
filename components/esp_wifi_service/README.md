@@ -43,6 +43,8 @@ Profile storage supports multiple storage media, commonly including:
 - Raw dual-partition flash
 - User-defined storage adapter layer
 
+Supported security types: a profile with an empty password matches Open and OWE (Enhanced Open) networks, and a profile with a password matches WPA/WPA2/WPA3 Personal networks; WEP and Enterprise (802.1X) networks are not supported and are never selected.
+
 ### Optional Encrypted Storage
 
 The storage layer supports encryption callbacks:
@@ -84,7 +86,7 @@ When `WIFI_SERVICE_PROV_BLUFI_BLE_SMP_ENABLE` is enabled, set `pairing_auto_repl
 
 ### HTTP API
 
-HTTP provisioning starts a SoftAP, DNS captive portal helper, HTTP server, periodic scan cache, and default or custom Web UI. If no SoftAP SSID is configured, the default name is `ESP_SVC_XXXXXX`, where `XXXXXX` comes from the device SoftAP MAC address. It exposes status, profile management, scan result, and stop APIs.
+HTTP provisioning starts a SoftAP, DNS captive portal helper, HTTP server, periodic scan cache, and default or custom Web UI. If no SoftAP SSID is configured, the default name is `ESP_SVC_XXXXXX`, where `XXXXXX` comes from the device SoftAP MAC address. A SoftAP password must be 8..63 printable ASCII characters: an empty string opens the AP, and an invalid value fails the start with `ESP_ERR_INVALID_ARG`. It exposes status, profile management, scan result, and stop APIs.
 
 #### Default APIs
 
@@ -113,15 +115,15 @@ Default API prefix: `/prov`. The following APIs are registered:
   - Connects to the submitted AP, then adds or updates credentials if connection succeeds
   - Requires `Content-Type: application/json`
   - Request fields:
-    - `ssid` (required): Target network name; an empty value returns an error
-    - `password` (optional): Network password; open networks can use an empty string
+    - `ssid` (required): Target network name; an empty value returns an error, more than 32 bytes returns `400`
+    - `password` (optional): Network password; open networks can use an empty string, more than 64 bytes returns `400`
     - `priority` (optional): Priority; out-of-range values are clamped to `0~20`
   - Example JSON request: `{"ssid":"Office","password":"12345678","priority":10}`
   - Success response includes current status: `{"result":"ok","message":"Connected and profile saved.","status":{...}}`
 - `DELETE /prov/profiles?ssid=...` or `DELETE /prov/profiles?index=...`
   - Deletes one profile by SSID or index
   - Parameters:
-    - `ssid`: Delete by network name (mutually exclusive with `index`)
+    - `ssid`: Delete by network name; URL-encode the value (mutually exclusive with `index`)
     - `index`: Delete by profile index (mutually exclusive with `ssid`)
   - Success response: `{"result":"ok"}`
 - `POST /prov/profiles/clear`
@@ -129,6 +131,7 @@ Default API prefix: `/prov`. The following APIs are registered:
   - Success response: `{"result":"ok"}`
 - `POST /prov/profiles/enabled`
   - Enables or disables a specific profile
+  - Requires `Content-Type: application/json`
   - Example JSON: `{"ssid":"Office","enabled":true}`
   - Fields:
     - `ssid`: Target network name
@@ -357,6 +360,8 @@ flowchart TD
 ```
 
 ## Usage
+
+The service owns the Wi-Fi driver and the default STA netif, so only one instance can exist per application; `esp_wifi_service_create()` fails with `ESP_ERR_INVALID_STATE` if they already exist.
 
 Minimal initialization example (NVS profile store + HTTP provisioning + selector policy):
 

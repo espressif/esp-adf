@@ -1,7 +1,10 @@
-version: "1.0.0-beta1"
+version: "1.0.0-beta2"
 description: Wi-Fi service with profile management, provisioning agents, and automatic AP selection
 url: https://github.com/espressif/esp-adf/tree/master/components/esp_wifi_service
 issues: https://github.com/espressif/esp-adf/issues
+files:
+  exclude:
+    - "test_apps/**/*"
 
 tags:
   - wifi
@@ -17,7 +20,7 @@ dependencies:
     version: "^0.1"
   espressif/cjson:
     require: private
-    version: "*"
+    version: "^1.7.19"
   espressif/esp_config_manager:
     require: public
     version: "~1.0.0-beta1"

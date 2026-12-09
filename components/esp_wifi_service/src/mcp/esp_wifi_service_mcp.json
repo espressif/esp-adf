@@ -23,10 +23,12 @@
       "properties": {
         "ssid": {
           "type": "string",
+          "maxLength": 32,
           "description": "Target Wi-Fi SSID"
         },
         "password": {
           "type": "string",
+          "maxLength": 64,
           "description": "Wi-Fi password; omit or use an empty string for open networks"
         },
         "priority": {
@@ -112,10 +114,12 @@
       "properties": {
         "ssid": {
           "type": "string",
+          "maxLength": 32,
           "description": "Target Wi-Fi SSID"
         },
         "password": {
           "type": "string",
+          "maxLength": 64,
           "description": "Wi-Fi password; omit or use an empty string for open networks"
         },
         "priority": {
