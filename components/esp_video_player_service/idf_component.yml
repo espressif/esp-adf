@@ -31,16 +31,16 @@ dependencies:
     override_path: "../esp_service"
   espressif/esp_video_render:
     require: public
-    version: "~1.1"
+    version: "~1.2"
   espressif/esp_board_manager:
     require: public
     version: "~0.7"
   espressif/gmf_core:
     require: private
-    version: "~1.1"
+    version: "~1.2"
   espressif/gmf_video:
     require: private
-    version: "~1.1"
+    version: "~1.2"
   espressif/cjson:
     require: private
     version: "^1.7.19"

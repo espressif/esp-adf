@@ -9,13 +9,13 @@ dependencies:
     version: "~1.0.0-beta1"
     override_path: ../../../../components/esp_wifi_service
   espressif/gmf_core:
-    version: "^0.8"
+    version: "~1.2"
   espressif/gmf_io:
-    version: "^0.8"
+    version: "~1.2"
   espressif/gmf_audio:
-    version: "^0.8"
+    version: "~1.2"
   espressif/esp_audio_simple_player:
-    version: "^0.9.6"
+    version: "~1.2"
   espressif/esp_board_manager:
     version: "*"
   joltwallet/littlefs:

@@ -45,6 +45,7 @@ typedef struct {
     uint8_t  *last_pcm;
     uint32_t  last_pcm_size;
     int       pcm_count;
+    uint32_t  pcm_bytes_per_second;
 } audio_ut_capture_ctx_t;
 
 typedef struct {
@@ -181,6 +182,11 @@ static int audio_ut_writer(uint8_t *pcm_data, uint32_t pcm_size, void *ctx)
     cap->last_pcm = pcm_data;
     cap->last_pcm_size = pcm_size;
     cap->pcm_count++;
+    if (cap->pcm_bytes_per_second > 0) {
+        uint32_t duration_ms = (uint32_t)(((uint64_t)pcm_size * 1000U + cap->pcm_bytes_per_second - 1U) /
+                                          cap->pcm_bytes_per_second);
+        vTaskDelay(pdMS_TO_TICKS(duration_ms));
+    }
     return 0;
 }
 
@@ -1739,7 +1745,9 @@ TEST_CASE("player service linked stream start-stop-start cycle and transport gua
 
 TEST_CASE("player service EXCLUSIVE preemption preserves user pause and resume intent", "[esp_player_service]")
 {
-    audio_ut_capture_ctx_t cap = {0};
+    audio_ut_capture_ctx_t cap = {
+        .pcm_bytes_per_second = 48000U * 2U * sizeof(int16_t),
+    };
     esp_player_service_cfg_t cfg = ESP_PLAYER_SERVICE_CFG_DEFAULT();
     cfg.max_stream_num = 2;
     esp_player_service_t *service = NULL;

@@ -30,10 +30,10 @@ dependencies:
   # Public header includes esp_gmf_pool.h; sources use esp_fourcc.h and esp_gmf_io.h
   espressif/gmf_core:
     require: public
-    version: "~1.1"
+    version: "~1.2"
   espressif/gmf_io:
     require: private
-    version: "~1.1"
+    version: "~1.2"
   espressif/esp_hls_stream:
     require: private
     version: "~1.0"

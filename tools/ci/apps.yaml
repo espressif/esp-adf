@@ -45,6 +45,10 @@ EXAMPLES:
     board:
       esp32s3:
         - ESP32_S3_KORVO2_V3: v5.5-${LATEST_IDF_VERSION}
+  - app_dir: adf_examples/vision/led_vision
+    board:
+      esp32s3:
+        - ESP32_S3_KORVO2_V3: v5.5.3-${LATEST_IDF_VERSION}
   - app_dir: adf_examples/protocols/rtsp_push
     board:
       esp32s3:

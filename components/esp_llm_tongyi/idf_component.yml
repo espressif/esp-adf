@@ -28,7 +28,7 @@ dependencies:
   espressif/esp_websocket_client: ">=1.7.0"
   espressif/gmf_core:
     require: private
-    version: "^1.0"
+    version: "~1.2"
   espressif/cjson:
     version: "^1.7.19"
     rules:

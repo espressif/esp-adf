@@ -14,6 +14,7 @@
 #include "freertos/event_groups.h"
 #include "freertos/task.h"
 #include "unity.h"
+#include "unity_test_utils.h"
 #include "esp_fourcc.h"
 #include "esp_media_service.h"
 #include "esp_media_provider.h"
@@ -36,6 +37,7 @@ typedef struct {
     esp_media_provider_t   *provider;
     EventGroupHandle_t      eg;
     volatile esp_err_t      ret;
+    TaskHandle_t            task;
 } reg_task_ctx_t;
 
 typedef struct {
@@ -239,7 +241,7 @@ static void reg_abort_task(void *arg)
     reg_task_ctx_t *ctx = (reg_task_ctx_t *)arg;
     ctx->ret = esp_media_provider_abort(ctx->provider);
     xEventGroupSetBits(ctx->eg, REG_EVT_DONE);
-    vTaskDelete(NULL);
+    vTaskSuspend(NULL);
 }
 
 TEST_CASE("provider abort from another task leaves acquired write frame to writer",
@@ -265,7 +267,7 @@ TEST_CASE("provider abort from another task leaves acquired write frame to write
     };
     TEST_ASSERT_NOT_NULL(ctx.eg);
     TEST_ASSERT_EQUAL(pdPASS, xTaskCreate(reg_abort_task, "reg_abort", REG_TASK_STACK, &ctx,
-                                          uxTaskPriorityGet(NULL), NULL));
+                                          uxTaskPriorityGet(NULL), &ctx.task));
     /* The write lock belongs to this task: abort must wait for the writer, not release it. */
     EventBits_t bits = xEventGroupWaitBits(ctx.eg, REG_EVT_DONE, pdFALSE, pdTRUE, pdMS_TO_TICKS(REG_SHORT_MS));
     TEST_ASSERT_EQUAL(0, bits & REG_EVT_DONE);
@@ -282,6 +284,7 @@ TEST_CASE("provider abort from another task leaves acquired write frame to write
     reg_write(mngr, ESP_MEDIA_TRACK_TYPE_AUDIO, 1, 70);
     reg_acquire_expect(&provider, ESP_MEDIA_TRACK_TYPE_AUDIO, 70);
 
+    unity_utils_task_delete(ctx.task);
     vEventGroupDelete(ctx.eg);
     TEST_ASSERT_EQUAL(ESP_OK, esp_media_track_mngr_destroy(mngr));
 }
@@ -295,7 +298,7 @@ static void reg_foreign_write_task(void *arg)
     };
     ctx->ret = esp_media_track_write_frame(ctx->mngr, &frame, 0);
     xEventGroupSetBits(ctx->eg, REG_EVT_PEER);
-    vTaskDelete(NULL);
+    vTaskSuspend(NULL);
 }
 
 static void reg_cache_switch_task(void *arg)
@@ -303,7 +306,7 @@ static void reg_cache_switch_task(void *arg)
     reg_task_ctx_t *ctx = (reg_task_ctx_t *)arg;
     ctx->ret = esp_media_track_mngr_set_global_cache(ctx->mngr, true, REG_CACHE_SIZE);
     xEventGroupSetBits(ctx->eg, REG_EVT_CACHE);
-    vTaskDelete(NULL);
+    vTaskSuspend(NULL);
 }
 
 TEST_CASE("in-progress abort keeps foreign write and cache switch from stealing the write lock",
@@ -342,12 +345,12 @@ TEST_CASE("in-progress abort keeps foreign write and cache switch from stealing 
         .ret = ESP_FAIL,
     };
     TEST_ASSERT_EQUAL(pdPASS, xTaskCreate(reg_abort_task, "reg_abort", REG_TASK_STACK, &abort_ctx,
-                                          uxTaskPriorityGet(NULL), NULL));
+                                          uxTaskPriorityGet(NULL), &abort_ctx.task));
     EventBits_t bits = xEventGroupWaitBits(eg, REG_EVT_DONE, pdFALSE, pdTRUE, pdMS_TO_TICKS(REG_SHORT_MS));
     TEST_ASSERT_EQUAL(0, bits & REG_EVT_DONE);
 
     TEST_ASSERT_EQUAL(pdPASS, xTaskCreate(reg_foreign_write_task, "reg_write", REG_TASK_STACK, &write_ctx,
-                                          uxTaskPriorityGet(NULL), NULL));
+                                          uxTaskPriorityGet(NULL), &write_ctx.task));
     bits = xEventGroupWaitBits(eg, REG_EVT_PEER, pdFALSE, pdTRUE, pdMS_TO_TICKS(REG_WAIT_MS));
     TEST_ASSERT_EQUAL(REG_EVT_PEER, bits & REG_EVT_PEER);
     TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, write_ctx.ret);
@@ -355,7 +358,7 @@ TEST_CASE("in-progress abort keeps foreign write and cache switch from stealing 
     TEST_ASSERT_EQUAL(0, bits & REG_EVT_DONE);
 
     TEST_ASSERT_EQUAL(pdPASS, xTaskCreate(reg_cache_switch_task, "reg_cache", REG_TASK_STACK, &cache_ctx,
-                                          uxTaskPriorityGet(NULL), NULL));
+                                          uxTaskPriorityGet(NULL), &cache_ctx.task));
     bits = xEventGroupWaitBits(eg, REG_EVT_CACHE, pdFALSE, pdTRUE, pdMS_TO_TICKS(REG_SHORT_MS));
     TEST_ASSERT_EQUAL(0, bits & REG_EVT_CACHE);
 
@@ -370,6 +373,9 @@ TEST_CASE("in-progress abort keeps foreign write and cache switch from stealing 
     reg_write(mngr, ESP_MEDIA_TRACK_TYPE_AUDIO, 1, 90);
     reg_acquire_expect(&provider, ESP_MEDIA_TRACK_TYPE_AUDIO, 90);
 
+    unity_utils_task_delete(abort_ctx.task);
+    unity_utils_task_delete(write_ctx.task);
+    unity_utils_task_delete(cache_ctx.task);
     vEventGroupDelete(eg);
     TEST_ASSERT_EQUAL(ESP_OK, esp_media_track_mngr_destroy(mngr));
 }
@@ -386,7 +392,7 @@ static void reg_blocked_reader_task(void *arg)
         esp_media_provider_release_frame(ctx->provider, &frame);
     }
     xEventGroupSetBits(ctx->eg, REG_EVT_DONE);
-    vTaskDelete(NULL);
+    vTaskSuspend(NULL);
 }
 
 TEST_CASE("set global cache with blocked reader wakes it before rebuilding", "[esp_media_service][media_track_io]")
@@ -405,7 +411,7 @@ TEST_CASE("set global cache with blocked reader wakes it before rebuilding", "[e
     };
     TEST_ASSERT_NOT_NULL(ctx.eg);
     TEST_ASSERT_EQUAL(pdPASS, xTaskCreate(reg_blocked_reader_task, "reg_reader", REG_TASK_STACK, &ctx,
-                                          uxTaskPriorityGet(NULL), NULL));
+                                          uxTaskPriorityGet(NULL), &ctx.task));
     vTaskDelay(pdMS_TO_TICKS(REG_SHORT_MS / 2));
 
     /* The reader blocks in the per-track queue that this call destroys. */
@@ -419,6 +425,7 @@ TEST_CASE("set global cache with blocked reader wakes it before rebuilding", "[e
     reg_write(mngr, ESP_MEDIA_TRACK_TYPE_AUDIO, 1, 80);
     reg_acquire_expect(&provider, ESP_MEDIA_TRACK_TYPE_AUDIO, 80);
 
+    unity_utils_task_delete(ctx.task);
     vEventGroupDelete(ctx.eg);
     TEST_ASSERT_EQUAL(ESP_OK, esp_media_track_mngr_destroy(mngr));
 }
@@ -466,7 +473,7 @@ static void reg_encoded_read_task(void *arg)
     };
     ctx->ret = esp_media_provider_read_frame(ctx->provider, &frame, REG_SHORT_MS);
     xEventGroupSetBits(ctx->eg, REG_EVT_DONE);
-    vTaskDelete(NULL);
+    vTaskSuspend(NULL);
 }
 
 TEST_CASE("dummy encoded read_frame returns after source stop", "[esp_media_service]")
@@ -496,11 +503,12 @@ TEST_CASE("dummy encoded read_frame returns after source stop", "[esp_media_serv
     };
     TEST_ASSERT_NOT_NULL(ctx.eg);
     TEST_ASSERT_EQUAL(pdPASS, xTaskCreate(reg_encoded_read_task, "reg_enc_read", REG_TASK_STACK, &ctx,
-                                          uxTaskPriorityGet(NULL), NULL));
+                                          uxTaskPriorityGet(NULL), &ctx.task));
     EventBits_t bits = xEventGroupWaitBits(ctx.eg, REG_EVT_DONE, pdFALSE, pdTRUE, pdMS_TO_TICKS(REG_WAIT_MS));
     TEST_ASSERT_EQUAL(REG_EVT_DONE, bits & REG_EVT_DONE);
     TEST_ASSERT_NOT_EQUAL(ESP_OK, ctx.ret);
 
+    unity_utils_task_delete(ctx.task);
     vEventGroupDelete(ctx.eg);
     TEST_ESP_OK(esp_media_dummy_service_destroy(src));
 }
