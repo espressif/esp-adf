@@ -14,7 +14,7 @@ dependencies:
   espressif/esp-sr:
     version: "~2.6"
   espressif/gmf_ai_audio:
-    version: "~1.1"
+    version: "~1.2"
   espressif/esp_capture_service:
     version: "~1.0.0-beta1"
     override_path: "../esp_capture_service"

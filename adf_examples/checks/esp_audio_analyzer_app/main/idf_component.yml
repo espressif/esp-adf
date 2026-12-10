@@ -2,15 +2,15 @@ dependencies:
   espressif/esp_board_manager:
     version: "*"
   espressif/gmf_core:
-    version: "*"
+    version: "~1.2"
   espressif/gmf_audio:
-    version: "*"
+    version: "~1.2"
   espressif/gmf_io:
-    version: "*"
+    version: "~1.2"
   espressif/gmf_ai_audio:
-    version: "*"
+    version: "~1.2"
   espressif/gmf_loader:
-    version: "*"
+    version: "~1.2"
   espressif/esp_hosted:
     version: "^2.12"
     rules:

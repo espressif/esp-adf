@@ -29,7 +29,7 @@ dependencies:
     override_path: "../esp_audio_capture_service"
   espressif/gmf_core:
     require: private
-    version: "^1.0"
+    version: "~1.2"
   espressif/cjson:
     require: private
     version: "^1.7.19"

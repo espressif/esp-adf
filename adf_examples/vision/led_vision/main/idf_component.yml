@@ -10,7 +10,7 @@ dependencies:
   espressif/esp_video_codec:
     version: "0.5.7"
   espressif/esp_capture:
-    version: "1.1.1"
+    version: "~1.2"
   # esp_capture_defaults.h exposes audio-device declarations, so consumers of
   # that public header also need the codec-device include path.
   espressif/esp_codec_dev:

@@ -37,7 +37,7 @@ dependencies:
     version: "*"
   espressif/esp_audio_codec:
     require: private
-    version: "~2.6"
+    version: "~2.7"
   espressif/esp_audio_effects:
     require: private
     version: "~1.4"

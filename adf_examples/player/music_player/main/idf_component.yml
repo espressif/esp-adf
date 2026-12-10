@@ -1,7 +1,7 @@
 dependencies:
   espressif/esp_board_manager: "*"
   espressif/esp_audio_simple_player:
-    version: "^1.0"
+    version: "~1.2"
   espressif/esp_extractor:
     version: "^1.0"
   espressif/esp_lvgl_adapter:

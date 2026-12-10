@@ -1,6 +1,6 @@
 dependencies:
   espressif/esp_audio_simple_player:
-    version: ^0.9.6
+    version: "~1.2"
   espressif/esp_board_manager:
     version: "*"
   espressif/esp_playlist:
