@@ -1,12 +1,5 @@
 menu "ESP LLM Coze"
 
-    config ESP_LLM_COZE_ENABLE
-        bool "Enable ESP LLM Coze adapter"
-        default y
-        depends on ESP_LLM_SERVICE_ENABLE
-        help
-            Build the Coze adapter as a sibling component for esp_llm_service.
-
     menu "Audio profile"
 
         choice ESP_LLM_COZE_AUDIO_CODEC
@@ -31,11 +24,13 @@ menu "ESP LLM Coze"
 
         config ESP_LLM_COZE_DOWNLINK_BITRATE
             int "Opus downlink bitrate (bits/s)"
+            range 6000 510000
             default 16000
             depends on ESP_LLM_COZE_AUDIO_CODEC_OPUS
 
         config ESP_LLM_COZE_DOWNLINK_FRAME_SIZE_MS
             int "Downlink frame size (ms)"
+            range 10 120
             default 60
 
         choice ESP_LLM_COZE_VAD_MODE

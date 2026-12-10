@@ -16,7 +16,7 @@ Adapter 只拥有 Coze WebSocket 会话。Capture 和 player 仍归应用所有�
 - 通过 `esp_llm_service_send_custom_data()` 发送 backend 原生消息
 - 字幕、服务端 VAD、错误和对话完成以 `esp_llm_service` 事件转发
 - Audio AI 功能挂载到应用 capture 上：AEC、NS、VAD 和 WakeNet
-- 唤醒词策略：唤醒前保持上行关闭，以及唤醒时自动打断
+- 通过 `esp_llm_service` 接入唤醒：唤醒时取消当前回复，唤醒前保持上行关闭（由应用实现的策略，见 FAQ）
 - 拒绝视频流；adapter 只声明音频和文本能力
 
 ## 目录结构
@@ -25,17 +25,16 @@ Adapter 只拥有 Coze WebSocket 会话。Capture 和 player 仍归应用所有�
 esp_llm_coze/
 ├── include/esp_llm_coze.h   Typed 配置、DEFAULT 宏和 esp_llm_coze_create()
 ├── src/                     基于 esp_coze 的 adapter 实现
-├── examples/coze_chat/      组件内对话示例
-├── Kconfig                  音频档位与唤醒词策略选项
+├── Kconfig                  音频档位选项
 └── agent.md                 Adapter 实现与评审指引
 ```
 
 ## 快速开始
 
-产品例程是 [`adf_examples/ai_agent/esp_llm_coze_agent`](../../adf_examples/ai_agent/esp_llm_coze_agent)。它把媒体所有权留在应用侧，是接入本 adapter 的参考实现：
+产品例程是 [`adf_examples/ai_agent/esp_llm_coze_agent_app`](../../adf_examples/ai_agent/esp_llm_coze_agent_app)。它把媒体所有权留在应用侧，是接入本 adapter 的参考实现：
 
 ```bash
-cd adf_examples/ai_agent/esp_llm_coze_agent
+cd adf_examples/ai_agent/esp_llm_coze_agent_app
 idf.py set-target esp32s3
 idf.py bmgr -b esp32_s3_korvo_2_3
 idf.py menuconfig   # Wi-Fi 以及 Coze bot ID 和 access token
@@ -58,8 +57,6 @@ ESP_ERROR_CHECK(esp_llm_coze_create(&cfg, &llm));
 esp_service_start(ESP_SERVICE_BASE(llm));
 ```
 
-`examples/coze_chat` 是组件内的小型示例，不搭建完整应用媒体图即可验证 adapter。
-
 ## 配置
 
 `esp_llm_coze_create()` 要求 `bot_id` 和 `access_token`，任一为空时拒绝调用。`esp_llm_coze_cfg_t` 的其余字段由 `ESP_LLM_COZE_CFG_DEFAULT()` 填充：
@@ -68,10 +65,10 @@ esp_service_start(ESP_SERVICE_BASE(llm));
 | --- | --- |
 | `bot_id` | 对话目标 bot，必填 |
 | `access_token` | Coze access token，必填 |
-| `ws_base_url` | WebSocket 端点；为 NULL 时使用默认值 |
-| `conv_create_base_url` | 会话创建 REST 端点；为 NULL 时使用默认值 |
-| `user_id` | 上报给 Coze 的用户身份；为 NULL 时使用 adapter 默认值 |
-| `voice_id` | TTS 音色；为 NULL 时使用 bot 默认音色 |
+| `ws_base_url` | WebSocket 端点；为 NULL 或空字符串时使用默认值 |
+| `conv_create_base_url` | 会话创建 REST 端点；为 NULL 或空字符串时使用默认值 |
+| `user_id` | 上报给 Coze 的用户身份；为 NULL 或空字符串时透传 `NULL` 给 `esp_coze` |
+| `voice_id` | TTS 音色；为 NULL 或空字符串时使用 adapter 默认音色 `7426720361733144585`，而不是 bot 音色 |
 | `service` | 共享的 `esp_llm_service_cfg_t`：流、audio AI、下行回调和名称 |
 
 音频编码、采样率和码率来自 `cfg.service.streams[]`，DEFAULT 宏会按 Kconfig 音频档位预填。create 之后可用 `esp_llm_service_get_stream_info()` 读回这些格式。
@@ -84,15 +81,16 @@ esp_service_start(ESP_SERVICE_BASE(llm));
 | `ESP_LLM_COZE_DOWNLINK_BITRATE` | 16000 bit/s，编码为 OPUS 时生效 |
 | `ESP_LLM_COZE_DOWNLINK_FRAME_SIZE_MS` | 60 ms |
 | `ESP_LLM_COZE_VAD_MODE` | fast 静音检测 |
-| `ESP_LLM_COZE_GATE_UPLINK_UNTIL_WAKEUP` | 关闭 |
-| `ESP_LLM_COZE_AUTO_INTERRUPT_ON_WAKEUP` | 关闭 |
 
 ## 注意事项
 
 - 不支持视频流。在 `cfg.service.streams[]` 中启用 `VIDEO_UP` 或 `VIDEO_DN` 会让 create 返回 `ESP_ERR_NOT_SUPPORTED`。
 - 所有上行必须在 `esp_service_start()` 之前 link；对运行中的服务 link 会返回 `ESP_ERR_INVALID_STATE`。
 - player 要在 LLM 之前启动，capture 要在其之后启动，AFE sidecar 才能挂载。停止顺序相反。
-- WebSocket 连接成功会先后发布 `ESP_LLM_EVENT_CONNECTED` 和 `ESP_LLM_EVENT_MEDIA_READY`。收到 media-ready 之后才认为会话可用。
+- WebSocket 连接成功发布 `ESP_LLM_EVENT_CONNECTED`；在初始 `CONNECTED` 与会话配置（`chat.update`）均完成后按序发布 `ESP_LLM_EVENT_MEDIA_READY`。收到 media-ready 且 start 调用返回之后再发送数据。
+- 连接断开或服务端关闭连接时发布 `ESP_LLM_EVENT_DISCONNECTED`。WebSocket 可能自行重连并再次报告 `CONNECTED`（不会再次发送 `MEDIA_READY`）；重连时是否自动重发 `chat.update` 由 `esp_coze` 处理（如需显式恢复会话配置，请 stop 再 start 服务）。
+- adapter 事件在 Coze WebSocket 任务中产生，callback 方式的订阅者在该任务中同步执行。处理函数应尽快返回，且不得在其中 stop 或 destroy 服务（adapter 会返回 `ESP_ERR_INVALID_STATE`）。
+- 回复正常结束时发布空 payload（`payload == NULL`、`payload_len == 0`）的 `ESP_LLM_EVENT_FINISHED`；回复被语音打断或被 `esp_llm_service_cancel_response()` 取消、且服务端确认后，发布文本 payload 为 `"CHAT_CANCELED"`（`payload_type = ESP_LLM_EVENT_PAYLOAD_TYPE_TEXT`、`payload_len = strlen("CHAT_CANCELED")`）的 `ESP_LLM_EVENT_FINISHED`（`esp_llm_event_dispatch()` 会清空通用事件的 `backend_event_name`）。两种情况下下行都会收到 EOS，下一条回复从 KEY 帧开始。
 - 下行 TTS 走服务下行通路，因此必须把 player link 到 `AUDIO_DN` 才能听到声音。
 - 向 `esp_llm_service_send_text()` 或 `send_custom_data()` 传空字符串会返回 `ESP_ERR_INVALID_ARG`。
 - access token 属于凭据。量产构建中请勿把它留在提交的默认值里。
@@ -123,7 +121,7 @@ esp_service_start(ESP_SERVICE_BASE(llm));
 
 **唤醒词是怎么做到唤醒前不上传麦克风的？**
 
-adapter 自身不做上行门控。应用在 create 之后调用 `esp_llm_service_enable_uplink_track(llm, ESP_MEDIA_TRACK_TYPE_AUDIO, false)`，再在唤醒事件里重新打开；`ESP_LLM_COZE_GATE_UPLINK_UNTIL_WAKEUP` 用于向例程说明这一策略。
+adapter 自身不做上行门控。应用在 create 之后调用 `esp_llm_service_enable_uplink_track(llm, ESP_MEDIA_TRACK_TYPE_AUDIO, false)`，再在唤醒事件里重新打开。该策略没有对应的 Kconfig 选项。
 
 ## 技术支持
 

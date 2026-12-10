@@ -25,8 +25,8 @@ Default URLs:
 Override with `ws_base_url` and `conv_create_base_url` for `coze.com` or a
 private endpoint.
 
-Product example: `adf_examples/ai_agent/esp_llm_coze_agent`.
-In-component chat: `examples/coze_chat`.
+Product example: `adf_examples/ai_agent/esp_llm_coze_agent_app`.
+There is no in-component example.
 
 ## Ownership
 
@@ -52,7 +52,15 @@ Required:
 
 Optional: `user_id`, `voice_id`, `ws_base_url`, `conv_create_base_url`,
 `mode`, `vad_mode`, downlink frame size / rate limit / speech rate,
-`websocket_connect_timeout`, `enable_subtitle`.
+`websocket_connect_timeout` (overridden by Kconfig
+`CONFIG_ESP_COZE_WS_CONNECT_TIMEOUT_MS` in `esp_coze_chat_init()`),
+`enable_subtitle`. Empty optional strings are treated the same as `NULL`, and
+`user_id == NULL` is passed through to `esp_coze`. Zero selects defaults for
+`downlink_frame_size_ms` (resolves to
+`ESP_LLM_COZE_DEFAULT_DOWNLINK_FRAME_SIZE_MS` for both Coze config and Opus
+PTS), `downlink_limit_period`, and `downlink_max_frame_num`.
+`downlink_speech_rate` must be in -50..100, where `0` is normal speed
+(`ESP_LLM_COZE_CFG_DEFAULT()` uses `20`).
 
 String fields are copied at create. Do not keep secrets in
 `sdkconfig.defaults`.
@@ -88,7 +96,9 @@ ESP_ERROR_CHECK(esp_llm_coze_create(&cfg, &llm));
 
 `mode`:
 
-- `ESP_LLM_COZE_MODE_SPEECH_INTERRUPT` — voice barge-in (default)
+- `ESP_LLM_COZE_MODE_SPEECH_INTERRUPT` — voice barge-in (default). On server
+  `speech_started` the playing reply gets EOS and its late audio is dropped
+  until the server closes the reply or the user utterance ends
 - `ESP_LLM_COZE_MODE_NORMAL` — button / hold-to-talk
 
 `vad_mode` is **server** silence detection (`FAST` or `NORMAL`), not AFE VAD.
@@ -105,15 +115,18 @@ While RUNNING, on the control thread:
 
 ## Events
 
-| `common_id` | Typical `backend_event_name` | Payload |
-|---|---|---|
-| `CONNECTED` | `CONNECTED` | WebSocket up |
-| `MEDIA_READY` | `MEDIA_READY` | session can exchange media |
-| `DISCONNECTED` | `DISCONNECTED` | socket down |
-| `TEXT` | `SUBTITLE` | assistant subtitle when `enable_subtitle` is true |
-| `ERROR` | `ERROR` | JSON |
-| `FINISHED` | `CHAT_COMPLETED` | turn complete |
-| `WAKEUP` | — | local AFE only |
+Common events (`common_id != ESP_LLM_EVENT_NONE`) always have
+`backend_event_name == NULL` because `esp_llm_event_dispatch()` clears it:
+
+| `common_id` | Payload |
+|---|---|
+| `CONNECTED` | empty; WebSocket up |
+| `MEDIA_READY` | empty; published once both initial `CONNECTED` and `chat.update` complete (not re-emitted on reconnect) |
+| `DISCONNECTED` | empty; socket down or server close |
+| `TEXT` | assistant subtitle text when `enable_subtitle` is true |
+| `ERROR` | JSON (or empty if no detail) |
+| `FINISHED` | empty on normal completion; text `"CHAT_CANCELED"` (`ESP_LLM_EVENT_PAYLOAD_TYPE_TEXT`) when canceled by barge-in or `cancel_response()` |
+| `WAKEUP` | local AFE only |
 
 Raw backend names:
 
@@ -122,10 +135,13 @@ Raw backend names:
 | `SPEECH_STARTED` / `SPEECH_STOPPED` | server speech, payload `int` 1 / 0 |
 | `CHAT_CREATE` | conversation created |
 | `CUSTOMER_DATA` | JSON from the bot |
-| `COZE_EVENT` / `WS_EVENT` | other SDK events |
-| `AUDIO_DATA` | downlink audio tap (playback still uses the provider) |
+| `WS_EVENT` | WebSocket error, payload `int` event id |
+| `COZE_EVENT` | other SDK events |
 
-Payload pointers are valid only during the handler.
+Payload pointers are valid only during the handler. Events are produced on
+the Coze WebSocket task; callback handlers run there, must not block, and
+must not stop or destroy the service (the adapter returns
+`ESP_ERR_INVALID_STATE`).
 
 ## Wake-Up
 
