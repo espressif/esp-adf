@@ -40,6 +40,9 @@ typedef struct {
 /**
  * @brief  Throughput monitor event callback
  *
+ * @note   Runs in the worker task while an internal lock is held: it must not call
+ *         wifi_sel_throughput_deinit() or wifi_sel_throughput_set_event_cb() on the same handle.
+ *
  * @param[in]  evt        Throughput event identifier
  * @param[in]  payload    Event payload; type depends on @p evt
  * @param[in]  user_data  User context supplied by wifi_sel_throughput_set_event_cb()
@@ -57,10 +60,16 @@ typedef void (*wifi_sel_throughput_event_cb_t)(wifi_sel_throughput_event_t evt, 
  *       - ESP_ERR_INVALID_ARG  Invalid configuration
  *       - ESP_ERR_NO_MEM       Out of memory
  */
-esp_err_t wifi_sel_throughput_init(const esp_wifi_service_selector_throughput_cfg_t *cfg, wifi_sel_throughput_handle_t *out_handle);
+esp_err_t wifi_sel_throughput_init(const esp_wifi_service_selector_throughput_cfg_t *cfg,
+                                   wifi_sel_throughput_handle_t *out_handle);
 
 /**
  * @brief  Destroy throughput monitor
+ *
+ * @note   Waits for an in-flight event callback to return, so it must not be called from inside that
+ *         callback: a reentrant call gives up after a bounded wait and leaks the monitor.
+ * @note   When the worker does not stop in time the handle is detached: the worker releases it by itself
+ *         once it exits, and the caller must not use it any more.
  *
  * @param[in]  handle  Throughput monitor handle
  */
@@ -87,6 +96,8 @@ esp_err_t wifi_sel_throughput_start(wifi_sel_throughput_handle_t handle);
  * @return
  *       - ESP_OK               On success or already stopped
  *       - ESP_ERR_INVALID_ARG  Invalid handle
+ *       - ESP_FAIL             If the quit message could not be queued
+ *       - ESP_ERR_TIMEOUT      If the worker did not exit in time; the handle stays valid
  */
 esp_err_t wifi_sel_throughput_stop(wifi_sel_throughput_handle_t handle);
 
@@ -97,7 +108,8 @@ esp_err_t wifi_sel_throughput_stop(wifi_sel_throughput_handle_t handle);
  * @param[in]  cb         Event callback, NULL to clear
  * @param[in]  user_data  User context passed to @p cb
  */
-void wifi_sel_throughput_set_event_cb(wifi_sel_throughput_handle_t handle, wifi_sel_throughput_event_cb_t cb, void *user_data);
+void wifi_sel_throughput_set_event_cb(wifi_sel_throughput_handle_t handle, wifi_sel_throughput_event_cb_t cb,
+                                      void *user_data);
 
 #ifdef __cplusplus
 }

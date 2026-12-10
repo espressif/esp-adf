@@ -90,10 +90,10 @@ typedef struct {
 typedef struct {
     const char *name;  /*!< Provisioning instance name */
     union {
-        esp_wifi_service_prov_credential_t   credential;   /*!< Data for credential submission event: ESP_WIFI_SERVICE_PROV_EVT_CREDENTIAL_RECEIVED*/
-        esp_wifi_service_prov_error_t        error;        /*!< Data for provisioning error event: ESP_WIFI_SERVICE_PROV_EVT_ERROR */
-        esp_wifi_service_prov_custom_data_t  custom_data;  /*!< Data for custom data event: ESP_WIFI_SERVICE_PROV_EVT_CUSTOM_DATA_RECEIVED */
-        esp_wifi_service_sta_config_event_t  sta_config;   /*!< Data for STA config event: ESP_WIFI_SERVICE_PROV_EVT_STA_CONFIG */
+        esp_wifi_service_prov_credential_t   credential;   /*!< For ESP_WIFI_SERVICE_PROV_EVT_CREDENTIAL_RECEIVED */
+        esp_wifi_service_prov_error_t        error;        /*!< For ESP_WIFI_SERVICE_PROV_EVT_ERROR */
+        esp_wifi_service_prov_custom_data_t  custom_data;  /*!< For ESP_WIFI_SERVICE_PROV_EVT_CUSTOM_DATA_RECEIVED */
+        esp_wifi_service_sta_config_event_t  sta_config;   /*!< For ESP_WIFI_SERVICE_PROV_EVT_STA_CONFIG */
     } data;                                                /*!< Event-specific data selected by event id */
 } esp_wifi_service_prov_event_t;
 
@@ -152,7 +152,8 @@ struct esp_wifi_service_prov_base {
  *
  * @return
  *       - ESP_OK               On success
- *       - ESP_ERR_INVALID_ARG  If @p prov, @p config, @p config->name, @p config->ops, or required vtable entries are NULL
+ *       - ESP_ERR_INVALID_ARG  If @p prov, @p config, @p config->name, @p config->ops, or required vtable
+ *                              entries are NULL
  */
 esp_err_t esp_wifi_service_prov_init(esp_wifi_service_prov_t prov, const esp_wifi_service_prov_config_t *config);
 
@@ -182,7 +183,8 @@ esp_err_t esp_wifi_service_prov_deinit(esp_wifi_service_prov_t prov);
  *       - ESP_OK               On success
  *       - ESP_ERR_INVALID_ARG  If @p prov is NULL
  */
-esp_err_t esp_wifi_service_prov_set_cb(esp_wifi_service_prov_t prov, esp_wifi_service_prov_event_cb_t cb, void *event_ctx);
+esp_err_t esp_wifi_service_prov_set_cb(esp_wifi_service_prov_t prov, esp_wifi_service_prov_event_cb_t cb,
+                                       void *event_ctx);
 
 /**
  * @brief  Set scan agent handle

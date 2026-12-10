@@ -7,14 +7,59 @@
 
 #if CONFIG_WIFI_SERVICE_MCP_ENABLE
 
+#include <stdarg.h>
+#include <stdio.h>
 #include <string.h>
 
+#include "freertos/FreeRTOS.h"
+
 #include "cJSON.h"
+#include "esp_log.h"
 #include "esp_service_mcp_server.h"
 #include "esp_wifi_service.h"
 #include "esp_wifi_service_mcp.h"
 #include "esp_wifi_service_prov.h"
 #include "test_wifi_service_storage.h"
+
+#define MCP_UT_LOG_LINE_CAP   512
+#define MCP_UT_LOG_CAP        2048
+#define MCP_UT_JSON_OVERHEAD  64
+#define MCP_UT_ARGS_CAP       (ESP_WIFI_SERVICE_PROFILE_SSID_MAX_LEN + ESP_WIFI_SERVICE_PROFILE_PASS_MAX_LEN + \
+                               MCP_UT_JSON_OVERHEAD)
+#define MCP_UT_RESULT_CAP     1024
+#define MCP_UT_SSID           "mcp-log-ap"
+#define MCP_UT_PASSWORD       "mcp-log-secret-7f3a"
+
+static struct {
+    portMUX_TYPE  lock;
+    size_t        len;
+    char          text[MCP_UT_LOG_CAP];
+} s_log_capture = {
+    .lock = portMUX_INITIALIZER_UNLOCKED,
+};
+
+static int capture_log(const char *fmt, va_list args)
+{
+    char line[MCP_UT_LOG_LINE_CAP];
+    int len = vsnprintf(line, sizeof(line), fmt, args);
+    if (len <= 0) {
+        return len;
+    }
+    portENTER_CRITICAL(&s_log_capture.lock);
+    size_t room = sizeof(s_log_capture.text) - 1 - s_log_capture.len;
+    size_t copy = (size_t)len < room ? (size_t)len : room;
+    memcpy(s_log_capture.text + s_log_capture.len, line, copy);
+    s_log_capture.len += copy;
+    s_log_capture.text[s_log_capture.len] = '\0';
+    portEXIT_CRITICAL(&s_log_capture.lock);
+    return len;
+}
+
+static void reset_log_capture(void)
+{
+    memset(s_log_capture.text, 0, sizeof(s_log_capture.text));
+    s_log_capture.len = 0;
+}
 
 typedef struct {
     struct esp_wifi_service_prov_base  base;
@@ -105,7 +150,7 @@ static bool schema_has_tool(const cJSON *schema, const char *tool_name)
     return false;
 }
 
-TEST_CASE("wifi service mcp schema exposes expected tools", "[wifi_service][mcp]")
+TEST_CASE("wifi service mcp schema get - embedded tool list: exposes every Wi-Fi service tool", "[wifi_service][mcp]")
 {
     TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, esp_wifi_service_mcp_schema_get(NULL));
 
@@ -125,7 +170,8 @@ TEST_CASE("wifi service mcp schema exposes expected tools", "[wifi_service][mcp]
     cJSON_Delete(schema);
 }
 
-TEST_CASE("wifi service mcp manages profiles without returning passwords", "[wifi_service][mcp][timeout=45]")
+TEST_CASE("wifi service mcp profile tools - add, list, toggle, delete and clear: passwords stay out of the results",
+          "[wifi_service][mcp][timeout=45]")
 {
     wifi_service_test_storage_ctx_t ram;
     esp_config_storage_t storage = NULL;
@@ -172,7 +218,8 @@ TEST_CASE("wifi service mcp manages profiles without returning passwords", "[wif
     esp_config_storage_deinit(storage);
 }
 
-TEST_CASE("wifi service mcp validates errors and request connect", "[wifi_service][mcp][timeout=45]")
+TEST_CASE("wifi service mcp tool invoke - unknown tool, bad JSON, small buffer or request connect: rejects bad input",
+          "[wifi_service][mcp][timeout=45]")
 {
     wifi_service_test_storage_ctx_t ram;
     esp_config_storage_t storage = NULL;
@@ -187,8 +234,10 @@ TEST_CASE("wifi service mcp validates errors and request connect", "[wifi_servic
     TEST_ASSERT_EQUAL(ESP_OK, esp_wifi_service_create(&cfg, &service));
 
     char result[1024] = {0};
-    TEST_ASSERT_EQUAL(ESP_ERR_NOT_SUPPORTED, invoke_tool(service, "esp_wifi_service_unknown", NULL, result, sizeof(result)));
-    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, invoke_tool(service, "esp_wifi_service_add_profile", "{bad-json", result, sizeof(result)));
+    TEST_ASSERT_EQUAL(ESP_ERR_NOT_SUPPORTED,
+                      invoke_tool(service, "esp_wifi_service_unknown", NULL, result, sizeof(result)));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG,
+                      invoke_tool(service, "esp_wifi_service_add_profile", "{bad-json", result, sizeof(result)));
     TEST_ASSERT_EQUAL(ESP_ERR_NO_MEM, invoke_tool(service, "esp_wifi_service_get_status", NULL, result, 8));
 
     memset(result, 0, sizeof(result));
@@ -208,7 +257,8 @@ TEST_CASE("wifi service mcp validates errors and request connect", "[wifi_servic
     esp_config_storage_deinit(storage);
 }
 
-TEST_CASE("wifi service mcp controls provisioning lifecycle", "[wifi_service][mcp][prov][timeout=45]")
+TEST_CASE("wifi service mcp provisioning tools - start and stop: fake agent follows each call",
+          "[wifi_service][mcp][prov][timeout=45]")
 {
     wifi_service_test_storage_ctx_t ram;
     esp_config_storage_t storage = NULL;
@@ -239,6 +289,78 @@ TEST_CASE("wifi service mcp controls provisioning lifecycle", "[wifi_service][mc
     TEST_ASSERT_EQUAL(ESP_OK, invoke_tool(service, "esp_wifi_service_prov_stop", NULL, result, sizeof(result)));
     TEST_ASSERT_FALSE(agent.started);
     TEST_ASSERT_EQUAL_UINT(1, agent.stop_count);
+
+    TEST_ASSERT_EQUAL(ESP_OK, esp_wifi_service_destroy(service));
+    esp_wifi_service_profile_mgr_deinit(manager);
+    esp_config_storage_deinit(storage);
+}
+
+TEST_CASE("wifi service mcp - add_profile with a password: logs never contain the password",
+          "[wifi_service][mcp][timeout=45]")
+{
+    wifi_service_test_storage_ctx_t ram;
+    esp_config_storage_t storage = NULL;
+    esp_wifi_service_profile_mgr_t manager = NULL;
+    create_profile_mgr(&ram, &storage, &manager);
+
+    esp_wifi_service_t *service = NULL;
+    const esp_wifi_service_config_t cfg = {
+        .name = "wifi-service-mcp-log-ut",
+        .profile_manager = manager,
+    };
+    TEST_ASSERT_EQUAL(ESP_OK, esp_wifi_service_create(&cfg, &service));
+
+    char result[MCP_UT_RESULT_CAP] = {0};
+    reset_log_capture();
+    vprintf_like_t previous = esp_log_set_vprintf(capture_log);
+    esp_err_t ret = invoke_tool(service, "esp_wifi_service_add_profile",
+                                "{\"ssid\":\"" MCP_UT_SSID "\",\"password\":\"" MCP_UT_PASSWORD "\"}", result,
+                                sizeof(result));
+    esp_log_set_vprintf(previous);
+
+    TEST_ASSERT_EQUAL(ESP_OK, ret);
+    TEST_ASSERT_NOT_NULL(strstr(s_log_capture.text, "Tool invoke: esp_wifi_service_add_profile"));
+    TEST_ASSERT_NULL(strstr(s_log_capture.text, MCP_UT_PASSWORD));
+    esp_wifi_service_profile_t saved = {0};
+    TEST_ASSERT_EQUAL(ESP_OK, esp_wifi_service_profile_mgr_get(manager, MCP_UT_SSID, &saved));
+    TEST_ASSERT_EQUAL_STRING(MCP_UT_PASSWORD, saved.password);
+
+    TEST_ASSERT_EQUAL(ESP_OK, esp_wifi_service_destroy(service));
+    esp_wifi_service_profile_mgr_deinit(manager);
+    esp_config_storage_deinit(storage);
+}
+
+TEST_CASE("wifi service mcp - add_profile with an over-long SSID or password: rejects with ESP_ERR_INVALID_ARG",
+          "[wifi_service][mcp][timeout=45]")
+{
+    wifi_service_test_storage_ctx_t ram;
+    esp_config_storage_t storage = NULL;
+    esp_wifi_service_profile_mgr_t manager = NULL;
+    create_profile_mgr(&ram, &storage, &manager);
+
+    esp_wifi_service_t *service = NULL;
+    const esp_wifi_service_config_t cfg = {
+        .name = "wifi-service-mcp-overlong-ut",
+        .profile_manager = manager,
+    };
+    TEST_ASSERT_EQUAL(ESP_OK, esp_wifi_service_create(&cfg, &service));
+
+    char overlong_ssid[ESP_WIFI_SERVICE_PROFILE_SSID_MAX_LEN + 2] = {0};
+    char overlong_password[ESP_WIFI_SERVICE_PROFILE_PASS_MAX_LEN + 2] = {0};
+    memset(overlong_ssid, 's', sizeof(overlong_ssid) - 1);
+    memset(overlong_password, 'p', sizeof(overlong_password) - 1);
+    char args[MCP_UT_ARGS_CAP] = {0};
+    char result[MCP_UT_RESULT_CAP] = {0};
+
+    snprintf(args, sizeof(args), "{\"ssid\":\"%s\",\"password\":\"pass\"}", overlong_ssid);
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, invoke_tool(service, "esp_wifi_service_add_profile", args, result,
+                                                       sizeof(result)));
+    snprintf(args, sizeof(args), "{\"ssid\":\"" MCP_UT_SSID "\",\"password\":\"%s\"}", overlong_password);
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, invoke_tool(service, "esp_wifi_service_add_profile", args, result,
+                                                       sizeof(result)));
+    uint8_t count = 1;
+    TEST_ASSERT_EQUAL(ESP_OK, esp_wifi_service_profile_mgr_count(manager, &count));
+    TEST_ASSERT_EQUAL_UINT8(0, count);
 
     TEST_ASSERT_EQUAL(ESP_OK, esp_wifi_service_destroy(service));
     esp_wifi_service_profile_mgr_deinit(manager);

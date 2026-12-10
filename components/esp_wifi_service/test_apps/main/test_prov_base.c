@@ -86,7 +86,8 @@ TEST_CASE("provisioning base rejects invalid arguments", "[wifi_service][prov]")
     TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, esp_wifi_service_prov_start(NULL));
     TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, esp_wifi_service_prov_stop(NULL));
     TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, esp_wifi_service_prov_send(NULL, (const uint8_t *)"x", 1));
-    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, esp_wifi_service_prov_dispatch_event(NULL, ESP_WIFI_SERVICE_PROV_EVT_STARTED, NULL));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG,
+                      esp_wifi_service_prov_dispatch_event(NULL, ESP_WIFI_SERVICE_PROV_EVT_STARTED, NULL));
 }
 
 TEST_CASE("provisioning base forwards operations and callbacks", "[wifi_service][prov]")

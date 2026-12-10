@@ -308,7 +308,9 @@ static esp_err_t tool_add_profile(esp_wifi_service_t *wifi, const char *args, ch
     }
 
     const cJSON *ssid_item = cJSON_GetObjectItemCaseSensitive(root, "ssid");
-    if (!cJSON_IsString(ssid_item) || !ssid_item->valuestring || ssid_item->valuestring[0] == '\0') {
+    if (!cJSON_IsString(ssid_item) || !ssid_item->valuestring || ssid_item->valuestring[0] == '\0'
+        || strnlen(ssid_item->valuestring, ESP_WIFI_SERVICE_PROFILE_SSID_MAX_LEN + 1)
+               > ESP_WIFI_SERVICE_PROFILE_SSID_MAX_LEN) {
         cJSON_Delete(root);
         return ESP_ERR_INVALID_ARG;
     }
@@ -316,7 +318,9 @@ static esp_err_t tool_add_profile(esp_wifi_service_t *wifi, const char *args, ch
     const cJSON *password_item = cJSON_GetObjectItemCaseSensitive(root, "password");
     const char *password = "";
     if (password_item) {
-        if (!cJSON_IsString(password_item) || !password_item->valuestring) {
+        if (!cJSON_IsString(password_item) || !password_item->valuestring
+            || strnlen(password_item->valuestring, ESP_WIFI_SERVICE_PROFILE_PASS_MAX_LEN + 1)
+                   > ESP_WIFI_SERVICE_PROFILE_PASS_MAX_LEN) {
             cJSON_Delete(root);
             return ESP_ERR_INVALID_ARG;
         }
@@ -380,7 +384,8 @@ static esp_err_t tool_set_profile_enabled(esp_wifi_service_t *wifi, const char *
 
     const cJSON *ssid_item = cJSON_GetObjectItemCaseSensitive(root, "ssid");
     const cJSON *enabled_item = cJSON_GetObjectItemCaseSensitive(root, "enabled");
-    if (!cJSON_IsString(ssid_item) || !ssid_item->valuestring || ssid_item->valuestring[0] == '\0' || !cJSON_IsBool(enabled_item)) {
+    if (!cJSON_IsString(ssid_item) || !ssid_item->valuestring || ssid_item->valuestring[0] == '\0' ||
+        !cJSON_IsBool(enabled_item)) {
         cJSON_Delete(root);
         return ESP_ERR_INVALID_ARG;
     }
@@ -388,7 +393,9 @@ static esp_err_t tool_set_profile_enabled(esp_wifi_service_t *wifi, const char *
     esp_wifi_service_profile_mgr_t profile_mgr = NULL;
     ret = esp_wifi_service_get_profile_manager(wifi, &profile_mgr);
     if (ret == ESP_OK) {
-        ret = profile_mgr ? esp_wifi_service_profile_mgr_set_enabled(profile_mgr, ssid_item->valuestring, cJSON_IsTrue(enabled_item)) : ESP_ERR_INVALID_STATE;
+        ret = profile_mgr ? esp_wifi_service_profile_mgr_set_enabled(profile_mgr, ssid_item->valuestring,
+                                                                     cJSON_IsTrue(enabled_item))
+                          : ESP_ERR_INVALID_STATE;
     }
     cJSON_Delete(root);
 
@@ -527,7 +534,8 @@ esp_err_t esp_wifi_service_tool_invoke(esp_service_t *service, const esp_service
         return ESP_ERR_INVALID_ARG;
     }
 
-    ESP_LOGI(TAG, "Tool invoke: %s args=%s", tool->name, args ? args : "{}");
+    /* Do not log args: add_profile and request_connect carry a plaintext password */
+    ESP_LOGI(TAG, "Tool invoke: %s args_len=%u", tool->name, (unsigned)(args ? strlen(args) : 0));
 
     if (strcmp(tool->name, "esp_wifi_service_get_status") == 0) {
         return tool_get_status(wifi, result, result_size);

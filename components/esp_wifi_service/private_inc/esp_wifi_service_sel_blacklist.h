@@ -42,6 +42,8 @@ void wifi_sel_blacklist_deinit(wifi_sel_blacklist_handle_t handle);
 /**
  * @brief  Whether BSSID is currently blacklisted (non-expired slot)
  *
+ * @note   Thread-safe: guarded by an internal lock.
+ *
  * @param[in]  handle  Blacklist handle
  * @param[in]  bssid   BSSID (6 bytes)
  *
@@ -53,14 +55,16 @@ bool wifi_sel_blacklisted(wifi_sel_blacklist_handle_t handle, const uint8_t *bss
 /**
  * @brief  Add or refresh blacklist entry for a BSSID
  *
+ * @note   Thread-safe: guarded by an internal lock. When the table is full, the entry that
+ *         expires first is evicted.
+ *
  * @param[in]  handle           Blacklist handle
  * @param[in]  bssid            BSSID (6 bytes)
  * @param[in]  blocked_seconds  Duration until expiry from now
  *
  * @return
- *       - ESP_OK                 On success
- *       - ESP_ERR_INVALID_ARG    Invalid arguments
- *       - ESP_ERR_INVALID_STATE  Blacklist is full
+ *       - ESP_OK               On success
+ *       - ESP_ERR_INVALID_ARG  Invalid arguments
  */
 esp_err_t wifi_sel_blacklist_add(wifi_sel_blacklist_handle_t handle, const uint8_t *bssid, uint32_t blocked_seconds);
 

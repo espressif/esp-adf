@@ -293,12 +293,12 @@
 
         del.textContent = 'Delete';
         del.onclick = function() {
-          deleteProfile(x.index);
+          deleteProfile(x.ssid);
         };
 
         tog.textContent = x.enabled ? 'Off' : 'On';
         tog.onclick = function() {
-          setEnabled(x.index, !x.enabled);
+          setEnabled(x.ssid, !x.enabled);
         };
 
         td.appendChild(del);
@@ -308,8 +308,12 @@
       });
     }
 
-    async function deleteProfile(i) {
-      await req('/prov/profiles?index=' + i, { method: 'DELETE' });
+    async function deleteProfile(ssid) {
+      var x = await req('/prov/profiles?ssid=' + encodeURIComponent(ssid), { method: 'DELETE' });
+
+      if (!x.ok) {
+        setMsg('Delete profile failed (HTTP ' + x.status + ').');
+      }
       await refreshProfiles();
     }
 
@@ -329,12 +333,16 @@
       }
     }
 
-    async function setEnabled(i, en) {
-      await req('/prov/profiles/enabled', {
+    async function setEnabled(ssid, en) {
+      var x = await req('/prov/profiles/enabled', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ index: i, enabled: !!en })
+        body: JSON.stringify({ ssid: ssid, enabled: !!en })
       });
+
+      if (!x.ok) {
+        setMsg('Update profile failed (HTTP ' + x.status + ').');
+      }
       await refreshProfiles();
     }
 

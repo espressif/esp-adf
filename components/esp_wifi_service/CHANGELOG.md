@@ -1,5 +1,38 @@
 # Changelog
 
+## v1.0.0-beta2
+
+### Changes
+
+- Request the settings of the HTTP server thread, the deferred stop task and the SoftAP DNS task from `esp_service_scheduler_get_thread_cfg()`, keyed by the HTTP agent `name` and the thread names in `esp_wifi_service_scheduler.h`; defaults are unchanged
+- Require `Content-Type: application/json` on `POST /prov/profiles/enabled` and URL-encoded `ssid` values on `DELETE /prov/profiles`
+- Reject an invalid SoftAP password with `ESP_ERR_INVALID_ARG` instead of opening the AP, and refuse a second SoftAP start with `ESP_ERR_INVALID_STATE`
+- Fail `esp_wifi_service_create()` with `ESP_ERR_INVALID_STATE` when the default STA netif or the Wi-Fi driver already exists
+- Let a profile with an empty password match OWE networks
+- Pin `espressif/cjson`, exclude `test_apps/` from the package, and link `bt` only with BLUFI enabled
+
+### Bugfix
+
+- Use the SSID before releasing the JSON tree in `POST /prov/profiles/enabled`, report profile indexes and accept them for delete so the default Web UI works
+- Read the full HTTP request body and stop logging raw requests
+- Reject over-long credentials over HTTP, MCP and BLUFI instead of truncating them, and keep 32-byte SSIDs and 64-byte PSKs intact in the STA config
+- Copy published event payloads so queue-mode subscribers receive stable data
+- Serialize HTTP agent start, stop and destroy, and join the deferred stop task instead of freeing under it
+- Stop provisioning agents before restarting the selector and return the agent stop error
+- Restore the STA power-save mode after provisioning and wait for the SoftAP DNS task instead of deleting it
+- Drop the SoftAP netif before switching the Wi-Fi mode so the AP stop handler cannot touch it
+- Accept only STA and APSTA BLUFI opmodes and coalesce repeated BLUFI scan requests
+- Apply a new BLUFI credential without a spurious disconnect report: the connect request disconnects an associated or connecting station and waits for its `STA_DISCONNECTED` before applying the credential, reports a failed apply or connect start, and `STA_LOST_IP` is reported only while associated
+- Drop the redundant direct BLUFI deinit that made every stop log `BLUFI already de-initialized`
+- Roll back the profile image when a store write fails
+- Guard the selector blacklist with a lock and evict the entry that expires first when it is full
+- Wait for in-flight timer, scan and monitor callbacks before freeing the selector, and detach monitors that do not stop in time
+- Convert the connect wait to ticks without 32-bit overflow
+- Stop replacing the global cJSON allocator and redact MCP tool arguments from the log
+- Wrap lines to 120 columns and complete the private header Doxygen
+- Tear the SoftAP down before `PROV_PEER_DISCONNECTED` is dispatched, so a selector started from that handler keeps its first scan
+- Skip the peer events of the HTTP agent while its deferred stop runs, so a subscriber that stops provisioning from the event callback cannot deadlock with the stop task
+
 ## v1.0.0-beta1
 
 ### Features

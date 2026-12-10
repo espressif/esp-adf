@@ -6,6 +6,7 @@
  */
 
 #include <inttypes.h>
+#include <stdatomic.h>
 #include <string.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
@@ -24,12 +25,13 @@
 
 static const char *TAG = "WIFI_SERVICE";
 static const char *DEFAULT_SERVICE_NAME = "wifi_service";
+static const char *DEFAULT_STA_NETIF_IFKEY = "WIFI_STA_DEF";
 #define WIFI_SERVICE_CONNECT_GOT_IP_BIT  BIT0
 
 typedef struct {
     struct esp_wifi_service *svc;
     esp_wifi_service_prov_t  handle;
-    bool                     started;
+    atomic_bool              started;
 } wifi_agent_item_t;
 
 typedef struct {
@@ -108,14 +110,24 @@ static const char *wifi_selector_event_to_name(esp_wifi_service_selector_event_t
     }
 }
 
-static esp_err_t wifi_service_publish_event(esp_wifi_service_t *service, uint16_t event_id, const void *payload,
-                                            uint16_t payload_len)
+typedef struct {
+    size_t   alloc_len;
+    uint8_t  data[];
+} wifi_service_payload_t;
+
+static void wifi_service_release_payload(const void *payload, void *ctx)
 {
-    ESP_RETURN_ON_FALSE(service, ESP_ERR_INVALID_ARG, TAG, "Publish failed: service is NULL");
-    if (!payload) {
-        payload_len = 0;
-    }
-    esp_err_t ret = esp_service_publish_event(&service->base, event_id, payload, payload_len, NULL, NULL);
+    /* ctx is the allocation base; payload points past the length header */
+    wifi_service_payload_t *buf = ctx;
+    memset(buf->data, 0, buf->alloc_len);
+    heap_caps_free(buf);
+}
+
+static esp_err_t wifi_service_publish_owned(esp_wifi_service_t *service, uint16_t event_id,
+                                            wifi_service_payload_t *buf, uint16_t payload_len)
+{
+    esp_err_t ret = esp_service_publish_event(&service->base, event_id, buf ? buf->data : NULL, payload_len,
+                                              buf ? wifi_service_release_payload : NULL, buf);
     esp_service_state_t state;
     if (ret == ESP_ERR_INVALID_STATE && esp_service_get_state(&service->base, &state) == ESP_OK &&
         state == ESP_SERVICE_STATE_STOPPING) {
@@ -126,6 +138,105 @@ static esp_err_t wifi_service_publish_event(esp_wifi_service_t *service, uint16_
         ESP_LOGE(TAG, "Publish failed: event_id=%u, err=%s", (unsigned)event_id, esp_err_to_name(ret));
     }
     return ret;
+}
+
+static wifi_service_payload_t *wifi_service_payload_alloc(size_t len)
+{
+    return heap_caps_calloc_prefer(1, sizeof(wifi_service_payload_t) + len, 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT,
+                                   MALLOC_CAP_DEFAULT);
+}
+
+static esp_err_t wifi_service_publish_event(esp_wifi_service_t *service, uint16_t event_id, const void *payload,
+                                            uint16_t payload_len)
+{
+    ESP_RETURN_ON_FALSE(service, ESP_ERR_INVALID_ARG, TAG, "Publish failed: service is NULL");
+    if (!payload) {
+        payload_len = 0;
+    }
+    if (payload_len == 0) {
+        return wifi_service_publish_owned(service, event_id, NULL, 0);
+    }
+    /* Callers pass IDF event data or stack frames that queue-mode subscribers would read too late */
+    wifi_service_payload_t *buf = wifi_service_payload_alloc(payload_len);
+    ESP_RETURN_ON_FALSE(buf, ESP_ERR_NO_MEM, TAG, "Publish failed: no memory for payload, event_id=%u",
+                        (unsigned)event_id);
+    buf->alloc_len = payload_len;
+    memcpy(buf->data, payload, payload_len);
+    return wifi_service_publish_owned(service, event_id, buf, payload_len);
+}
+
+static size_t wifi_service_string_len(const char *s)
+{
+    return s ? strlen(s) + 1 : 0;
+}
+
+static uint8_t *wifi_service_copy_string(uint8_t *tail, const char *src, const char **dst)
+{
+    if (!src) {
+        *dst = NULL;
+        return tail;
+    }
+    size_t len = strlen(src) + 1;
+    memcpy(tail, src, len);
+    *dst = (const char *)tail;
+    return tail + len;
+}
+
+static esp_err_t wifi_service_publish_prov_event(esp_wifi_service_t *service, uint16_t event_id,
+                                                 esp_wifi_service_prov_event_id_t prov_evt,
+                                                 const esp_wifi_service_prov_event_t *src)
+{
+    const char *ssid = NULL;
+    const char *password = NULL;
+    const char *err_msg = NULL;
+    const uint8_t *custom_data = NULL;
+    switch (prov_evt) {
+        case ESP_WIFI_SERVICE_PROV_EVT_CREDENTIAL_RECEIVED:
+            ssid = src->data.credential.ssid;
+            password = src->data.credential.password;
+            break;
+        case ESP_WIFI_SERVICE_PROV_EVT_ERROR:
+            err_msg = src->data.error.err_msg;
+            break;
+        case ESP_WIFI_SERVICE_PROV_EVT_CUSTOM_DATA_RECEIVED:
+            custom_data = src->data.custom_data.data;
+            break;
+        default:
+            break;
+    }
+    const size_t data_len = custom_data ? src->data.custom_data.data_len : 0;
+    const size_t alloc_len = sizeof(*src) + data_len + wifi_service_string_len(src->name) +
+                             wifi_service_string_len(ssid) + wifi_service_string_len(password) +
+                             wifi_service_string_len(err_msg);
+    wifi_service_payload_t *buf = wifi_service_payload_alloc(alloc_len);
+    ESP_RETURN_ON_FALSE(buf, ESP_ERR_NO_MEM, TAG, "Publish failed: no memory for payload, event_id=%u",
+                        (unsigned)event_id);
+    buf->alloc_len = alloc_len;
+    esp_wifi_service_prov_event_t *copy = (esp_wifi_service_prov_event_t *)buf->data;
+    memcpy(copy, src, sizeof(*copy));
+    uint8_t *tail = buf->data + sizeof(*copy);
+    tail = wifi_service_copy_string(tail, src->name, &copy->name);
+    switch (prov_evt) {
+        case ESP_WIFI_SERVICE_PROV_EVT_CREDENTIAL_RECEIVED:
+            tail = wifi_service_copy_string(tail, ssid, &copy->data.credential.ssid);
+            tail = wifi_service_copy_string(tail, password, &copy->data.credential.password);
+            break;
+        case ESP_WIFI_SERVICE_PROV_EVT_ERROR:
+            tail = wifi_service_copy_string(tail, err_msg, &copy->data.error.err_msg);
+            break;
+        case ESP_WIFI_SERVICE_PROV_EVT_CUSTOM_DATA_RECEIVED:
+            if (data_len) {
+                memcpy(tail, custom_data, data_len);
+                copy->data.custom_data.data = tail;
+            } else {
+                copy->data.custom_data.data = NULL;
+                copy->data.custom_data.data_len = 0;
+            }
+            break;
+        default:
+            break;
+    }
+    return wifi_service_publish_owned(service, event_id, buf, sizeof(*copy));
 }
 
 static void wifi_service_on_selector_event(esp_wifi_service_selector_event_t evt, void *data, void *user_data)
@@ -270,7 +381,8 @@ static void wifi_service_on_ip_event(void *arg, esp_event_base_t event_base, int
             if (service->connect_wait_group) {
                 xEventGroupSetBits(service->connect_wait_group, WIFI_SERVICE_CONNECT_GOT_IP_BIT);
             }
-            wifi_service_publish_event(service, ESP_WIFI_SERVICE_EVENT_STA_GOT_IP, event_data, sizeof(ip_event_got_ip_t));
+            wifi_service_publish_event(service, ESP_WIFI_SERVICE_EVENT_STA_GOT_IP, event_data,
+                                       sizeof(ip_event_got_ip_t));
             break;
         case IP_EVENT_STA_LOST_IP:
             if (service->connect_wait_group) {
@@ -310,8 +422,9 @@ static void wifi_service_unregister_sta_event_handlers(esp_wifi_service_t *servi
 static esp_err_t wifi_service_register_sta_event_handlers(esp_wifi_service_t *service)
 {
     ESP_RETURN_ON_FALSE(service, ESP_ERR_INVALID_ARG, TAG, "Register sta handlers failed: service is NULL");
-    esp_err_t ret = esp_event_handler_instance_register(WIFI_EVENT, WIFI_EVENT_STA_CONNECTED, wifi_service_on_wifi_event,
-                                                        service, &service->wifi_sta_connected_inst);
+    esp_err_t ret = esp_event_handler_instance_register(WIFI_EVENT, WIFI_EVENT_STA_CONNECTED,
+                                                        wifi_service_on_wifi_event, service,
+                                                        &service->wifi_sta_connected_inst);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Register sta handlers failed: connect handler, err=%s", esp_err_to_name(ret));
         return ret;
@@ -368,6 +481,13 @@ static esp_err_t wifi_service_init_wifi_default(esp_wifi_service_t *service)
         return ret;
     }
 
+    /* esp_wifi_init() reports an already initialized driver only on some IDF versions, so probe it first */
+    wifi_mode_t current_mode = WIFI_MODE_NULL;
+    ESP_RETURN_ON_FALSE(esp_wifi_get_mode(&current_mode) != ESP_OK, ESP_ERR_INVALID_STATE, TAG,
+                        "Init wifi failed: Wi-Fi driver already initialized");
+    /* esp_netif_create_default_wifi_sta() asserts when a netif with the default STA ifkey already exists */
+    ESP_RETURN_ON_FALSE(!esp_netif_get_handle_from_ifkey(DEFAULT_STA_NETIF_IFKEY), ESP_ERR_INVALID_STATE, TAG,
+                        "Init wifi failed: default STA netif already exists");
     esp_netif_t *netif = esp_netif_create_default_wifi_sta();
     if (!netif) {
         ESP_LOGE(TAG, "Init wifi failed: create sta netif failed");
@@ -379,7 +499,10 @@ static esp_err_t wifi_service_init_wifi_default(esp_wifi_service_t *service)
     ret = esp_wifi_init(&init_cfg);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Init wifi failed: esp_wifi_init returned %s", esp_err_to_name(ret));
-        goto err;
+        /* The driver was not initialized here, so only the netif created above is undone */
+        esp_netif_destroy_default_wifi(service->netif_sta);
+        service->netif_sta = NULL;
+        return ret;
     }
     ret = esp_wifi_set_storage(WIFI_STORAGE_RAM);
     if (ret != ESP_OK) {
@@ -409,7 +532,8 @@ static esp_err_t wifi_service_start_all_agents(esp_wifi_service_t *service)
     ESP_RETURN_ON_FALSE(service, ESP_ERR_INVALID_ARG, TAG, "Start provisioning failed: service is NULL");
     bool *pre_started = NULL;
     if (service->prov.num > 0) {
-        pre_started = heap_caps_calloc_prefer(service->prov.num, sizeof(bool), 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_DEFAULT);
+        pre_started = heap_caps_calloc_prefer(service->prov.num, sizeof(bool), 2,
+                                              MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_DEFAULT);
         ESP_RETURN_ON_FALSE(pre_started, ESP_ERR_NO_MEM, TAG, "Start provisioning failed: no memory");
         for (size_t i = 0; i < service->prov.num; ++i) {
             pre_started[i] = service->prov.items[i].started;
@@ -423,7 +547,8 @@ static esp_err_t wifi_service_start_all_agents(esp_wifi_service_t *service)
         esp_err_t ret = esp_wifi_service_prov_start(item->handle);
         if (ret == ESP_OK) {
             item->started = true;
-            ESP_LOGI(TAG, "Start provisioning: agent '%s' started (index=%u)", wifi_service_agent_name(item->handle), (unsigned)i);
+            ESP_LOGI(TAG, "Start provisioning: agent '%s' started (index=%u)", wifi_service_agent_name(item->handle),
+                     (unsigned)i);
             continue;
         }
         ESP_LOGE(TAG, "Start provisioning failed: index=%u, err=%s", (unsigned)i, esp_err_to_name(ret));
@@ -434,7 +559,8 @@ static esp_err_t wifi_service_start_all_agents(esp_wifi_service_t *service)
             }
             esp_err_t stop_ret = esp_wifi_service_prov_stop(service->prov.items[stop_index].handle);
             if (stop_ret != ESP_OK) {
-                ESP_LOGW(TAG, "Start provisioning rollback: stop failed, index=%u, err=%s", (unsigned)stop_index, esp_err_to_name(stop_ret));
+                ESP_LOGW(TAG, "Start provisioning rollback: stop failed, index=%u, err=%s", (unsigned)stop_index,
+                         esp_err_to_name(stop_ret));
                 continue;
             }
             service->prov.items[stop_index].started = false;
@@ -465,12 +591,14 @@ static esp_err_t wifi_service_stop_all_agents(esp_wifi_service_t *service)
             continue;
         }
         item->started = false;
-        ESP_LOGI(TAG, "Stop provisioning: agent '%s' stopped (index=%u)", wifi_service_agent_name(item->handle), (unsigned)index);
+        ESP_LOGI(TAG, "Stop provisioning: agent '%s' stopped (index=%u)", wifi_service_agent_name(item->handle),
+                 (unsigned)index);
     }
     return first_error;
 }
 
-static esp_err_t wifi_service_on_prov_event(esp_wifi_service_prov_event_id_t event_id, const esp_wifi_service_prov_event_t *payload, void *event_ctx)
+static esp_err_t wifi_service_on_prov_event(esp_wifi_service_prov_event_id_t event_id,
+                                            const esp_wifi_service_prov_event_t *payload, void *event_ctx)
 {
     wifi_agent_item_t *item = (wifi_agent_item_t *)event_ctx;
     ESP_RETURN_ON_FALSE(item && item->svc, ESP_ERR_INVALID_ARG, TAG,
@@ -532,7 +660,7 @@ static esp_err_t wifi_service_on_prov_event(esp_wifi_service_prov_event_id_t eve
             return ESP_ERR_NOT_SUPPORTED;
     }
 
-    esp_err_t ret = wifi_service_publish_event(service, service_event_id, &prov_event, sizeof(prov_event));
+    esp_err_t ret = wifi_service_publish_prov_event(service, service_event_id, event_id, &prov_event);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Provisioning event publish failed: event_id=%u", (unsigned)service_event_id);
     }
@@ -882,10 +1010,14 @@ esp_err_t esp_wifi_service_start_provisioning(esp_wifi_service_t *service)
 esp_err_t esp_wifi_service_stop_provisioning(esp_wifi_service_t *service)
 {
     ESP_RETURN_ON_FALSE(service, ESP_ERR_INVALID_ARG, TAG, "Stop provisioning failed: service is NULL");
+    esp_err_t ret = wifi_service_stop_all_agents(service);
     if (wifi_service_has_enabled_profile(service)) {
-        wifi_service_start_selector(service);
+        esp_err_t selector_ret = wifi_service_start_selector(service);
+        if (ret == ESP_OK) {
+            ret = selector_ret;
+        }
     }
-    return wifi_service_stop_all_agents(service);
+    return ret;
 }
 
 esp_err_t esp_wifi_service_is_provisioning_running(esp_wifi_service_t *service, bool *running_out)
@@ -967,9 +1099,11 @@ esp_err_t esp_wifi_service_request_connect(esp_wifi_service_t *service, char *ss
 
     ESP_RETURN_ON_FALSE(service->connect_wait_group, ESP_ERR_INVALID_STATE, TAG,
                         "Request connect failed: wait group is NULL");
-    const uint64_t wait_ms = (uint64_t)wait_sec * 1000ULL;
+    /* pdMS_TO_TICKS() casts its argument to the 32-bit TickType_t before scaling, which wraps for long waits */
+    const uint64_t wait_ticks64 = (uint64_t)wait_sec * (uint64_t)configTICK_RATE_HZ;
+    const TickType_t wait_ticks = (wait_ticks64 >= (uint64_t)portMAX_DELAY) ? portMAX_DELAY : (TickType_t)wait_ticks64;
     EventBits_t bits = xEventGroupWaitBits(service->connect_wait_group, WIFI_SERVICE_CONNECT_GOT_IP_BIT, pdTRUE,
-                                           pdFALSE, pdMS_TO_TICKS(wait_ms));
+                                           pdFALSE, wait_ticks);
     if ((bits & WIFI_SERVICE_CONNECT_GOT_IP_BIT) == 0) {
         ESP_LOGW(TAG, "Request connect timed out: ssid='%s', timeout=%" PRIu32 "s", ssid, wait_sec);
         return ESP_ERR_TIMEOUT;

@@ -66,7 +66,8 @@ static esp_config_storage_t s_wifi_profile_storage = NULL;
 #define WIFI_SVC_EX_PROFILE_MAX_NUM      (8u)
 #define WIFI_SVC_EX_STA_LISTEN_INTERVAL  (1u)
 
-static esp_err_t wifi_svc_ex_profile_encrypt(void *ctx, const uint8_t *in, size_t in_len, uint8_t *out, size_t out_size, size_t *out_len)
+static esp_err_t wifi_svc_ex_profile_encrypt(void *ctx, const uint8_t *in, size_t in_len, uint8_t *out, size_t out_size,
+                                             size_t *out_len)
 {
     const uint8_t *key = ctx;
     if (!in || !out || !out_len || !key) {
@@ -103,7 +104,8 @@ static esp_err_t wifi_svc_ex_profile_encrypt(void *ctx, const uint8_t *in, size_
     return ESP_OK;
 }
 
-static esp_err_t wifi_svc_ex_profile_decrypt(void *ctx, const uint8_t *in, size_t in_len, uint8_t *out, size_t out_size, size_t *out_len)
+static esp_err_t wifi_svc_ex_profile_decrypt(void *ctx, const uint8_t *in, size_t in_len, uint8_t *out, size_t out_size,
+                                             size_t *out_len)
 {
     const uint8_t *key = ctx;
     if (!in || !out || !out_len || !key) {
@@ -418,7 +420,8 @@ static void wifi_event_handler(const adf_event_t *event, void *ctx)
                 ESP_LOGW(TAG, "Payload too short: SELECTOR_CANDIDATE len=%u", (unsigned)event->payload_len);
                 break;
             }
-            const esp_wifi_service_selector_candidate_t *info = (const esp_wifi_service_selector_candidate_t *)event->payload;
+            const esp_wifi_service_selector_candidate_t *info =
+                (const esp_wifi_service_selector_candidate_t *)event->payload;
             ESP_LOGI(TAG, "Payload: selector ssid='%s' bssid=" MACSTR, info->ssid, MAC2STR(info->bssid));
             break;
         }
@@ -428,7 +431,8 @@ static void wifi_event_handler(const adf_event_t *event, void *ctx)
                 break;
             }
             const esp_wifi_service_selector_switch_t *info = (const esp_wifi_service_selector_switch_t *)event->payload;
-            ESP_LOGI(TAG, "Payload: selector switching from=" MACSTR " to=" MACSTR, MAC2STR(info->from_bssid), MAC2STR(info->to_bssid));
+            ESP_LOGI(TAG, "Payload: selector switching from=" MACSTR " to=" MACSTR, MAC2STR(info->from_bssid),
+                     MAC2STR(info->to_bssid));
             break;
         }
         case ESP_WIFI_SERVICE_EVENT_SELECTOR_SWITCH_FAILED:
@@ -439,7 +443,8 @@ static void wifi_event_handler(const adf_event_t *event, void *ctx)
                 ESP_LOGW(TAG, "Payload too short: SELECTOR_BLACKLISTED len=%u", (unsigned)event->payload_len);
                 break;
             }
-            const esp_wifi_service_selector_blacklisted_t *info = (const esp_wifi_service_selector_blacklisted_t *)event->payload;
+            const esp_wifi_service_selector_blacklisted_t *info =
+                (const esp_wifi_service_selector_blacklisted_t *)event->payload;
             ESP_LOGW(TAG, "Payload: selector blacklisted bssid=" MACSTR, MAC2STR(info->bssid));
             break;
         }
@@ -448,7 +453,8 @@ static void wifi_event_handler(const adf_event_t *event, void *ctx)
                 ESP_LOGW(TAG, "Payload too short: SELECTOR_RSSI_LOW len=%u", (unsigned)event->payload_len);
                 break;
             }
-            const esp_wifi_service_selector_rssi_low_t *info = (const esp_wifi_service_selector_rssi_low_t *)event->payload;
+            const esp_wifi_service_selector_rssi_low_t *info =
+                (const esp_wifi_service_selector_rssi_low_t *)event->payload;
             ESP_LOGW(TAG, "Payload: selector RSSI low rssi=%d", (int)info->rssi_dbm);
             break;
         }
@@ -457,8 +463,10 @@ static void wifi_event_handler(const adf_event_t *event, void *ctx)
                 ESP_LOGW(TAG, "Payload too short: SELECTOR_ACCESS_FAILED len=%u", (unsigned)event->payload_len);
                 break;
             }
-            const esp_wifi_service_selector_access_failed_t *info = (const esp_wifi_service_selector_access_failed_t *)event->payload;
-            ESP_LOGW(TAG, "Payload: selector access failed err=%s status=%" PRIi32, esp_err_to_name(info->probe_err), info->status_code);
+            const esp_wifi_service_selector_access_failed_t *info =
+                (const esp_wifi_service_selector_access_failed_t *)event->payload;
+            ESP_LOGW(TAG, "Payload: selector access failed err=%s status=%" PRIi32, esp_err_to_name(info->probe_err),
+                     info->status_code);
             break;
         }
         case ESP_WIFI_SERVICE_EVENT_SELECTOR_LATENCY_DEGRADED: {
@@ -466,8 +474,10 @@ static void wifi_event_handler(const adf_event_t *event, void *ctx)
                 ESP_LOGW(TAG, "Payload too short: SELECTOR_LATENCY_DEGRADED len=%u", (unsigned)event->payload_len);
                 break;
             }
-            const esp_wifi_service_selector_latency_degraded_t *info = (const esp_wifi_service_selector_latency_degraded_t *)event->payload;
-            ESP_LOGW(TAG, "Payload: selector latency degraded latency=%u rssi=%d", (unsigned)info->latency_ms, (int)info->rssi_dbm);
+            const esp_wifi_service_selector_latency_degraded_t *info =
+                (const esp_wifi_service_selector_latency_degraded_t *)event->payload;
+            ESP_LOGW(TAG, "Payload: selector latency degraded latency=%u rssi=%d", (unsigned)info->latency_ms,
+                     (int)info->rssi_dbm);
             break;
         }
         case ESP_WIFI_SERVICE_EVENT_SELECTOR_THROUGHPUT_DEGRADED: {
@@ -477,7 +487,8 @@ static void wifi_event_handler(const adf_event_t *event, void *ctx)
             }
             const esp_wifi_service_selector_throughput_degraded_t *info =
                 (const esp_wifi_service_selector_throughput_degraded_t *)event->payload;
-            ESP_LOGW(TAG, "Payload: selector throughput degraded kbps=%" PRIi32 " rssi=%d", info->throughput_kbps, (int)info->rssi_dbm);
+            ESP_LOGW(TAG, "Payload: selector throughput degraded kbps=%" PRIi32 " rssi=%d", info->throughput_kbps,
+                     (int)info->rssi_dbm);
             break;
         }
         default:
@@ -512,7 +523,8 @@ static esp_err_t wifi_svc_example_start_mcp(esp_wifi_service_t *wifi_service)
     uart_cfg.tx_pin = WIFI_SVC_EX_MCP_UART_TX_IO;
     uart_cfg.rx_pin = WIFI_SVC_EX_MCP_UART_RX_IO;
     uart_cfg.baud_rate = WIFI_SVC_EX_MCP_UART_BAUD;
-    ESP_RETURN_ON_ERROR(esp_service_mcp_trans_uart_create(&uart_cfg, &transport), TAG, "Create MCP UART transport failed");
+    ESP_RETURN_ON_ERROR(esp_service_mcp_trans_uart_create(&uart_cfg, &transport), TAG,
+                        "Create MCP UART transport failed");
 
     esp_service_mcp_server_t *server = NULL;
     esp_service_mcp_server_config_t server_cfg = ESP_SERVICE_MCP_SERVER_CONFIG_DEFAULT();

@@ -23,6 +23,10 @@ extern "C" {
 
 /**
  * @brief  Wi-Fi service event identifiers
+ *
+ * @note  Non-empty payloads are copied and owned by the hub until the delivery is released, so queue-mode
+ *        subscribers receive stable data. The @c config pointer of ESP_WIFI_SERVICE_EVENT_STA_CONFIG is the
+ *        exception: it refers to the live STA config and is valid only during synchronous callback delivery.
  */
 typedef enum {
     ESP_WIFI_SERVICE_EVENT_CONNECTED                    = 101,  /*!< Wi-Fi service reports connected */
@@ -57,10 +61,11 @@ typedef struct esp_wifi_service esp_wifi_service_t;
  */
 typedef struct {
     const char                            *name;             /*!< Service instance name for service manager */
-    esp_wifi_service_profile_mgr_t         profile_manager;  /*!< Required profile manager handle; created and owned by the caller */
+    esp_wifi_service_profile_mgr_t         profile_manager;  /*!< Required profile manager handle;
+                                                                  created and owned by the caller */
     esp_wifi_service_prov_t               *prov_list;        /*!< Provisioning handle array owned by application */
     size_t                                 prov_num;         /*!< Number of entries in prov_list */
-    const esp_wifi_service_selector_cfg_t *selector_policy;  /*!< Selector policy; NULL uses selector built-in defaults */
+    const esp_wifi_service_selector_cfg_t *selector_policy;  /*!< Selector policy; NULL uses built-in defaults */
 } esp_wifi_service_config_t;
 
 /**
@@ -69,21 +74,24 @@ typedef struct {
  * @note  The caller is responsible for creating the profile manager before calling this function and
  *        destroying it after @c esp_wifi_service_destroy succeeds. The same handle should be passed to
  *        each provisioning config so that all components share one profile store.
+ * @note  The service owns the Wi-Fi driver and the default STA netif, so only one instance can exist per application
  *
  * @param[in]   cfg          Required configuration; @c profile_manager must be a valid, initialised handle
  * @param[out]  out_service  Created service handle
  *
  * @return
- *       - ESP_OK               On success
- *       - ESP_ERR_INVALID_ARG  Invalid argument
- *       - ESP_ERR_NO_MEM       Out of memory
+ *       - ESP_OK                 On success
+ *       - ESP_ERR_INVALID_ARG    Invalid argument
+ *       - ESP_ERR_NO_MEM         Out of memory
+ *       - ESP_ERR_INVALID_STATE  Wi-Fi driver already initialized or default STA netif already exists
+ *       - Others                 Errors returned by the Wi-Fi driver or netif initialization
  */
 esp_err_t esp_wifi_service_create(const esp_wifi_service_config_t *cfg, esp_wifi_service_t **out_service);
 
 /**
  * @brief  Destroy the service
  *
- * @note  Single-owner operation, never from subscriber callbacks. Success
+ * @note  Single-owner operation, never from subscriber, service or selector event callbacks. Success
  *        frees the instance; failure retains it for teardown retry. Stop all
  *        external callers first; do not manually free a failed instance.
  *
@@ -106,7 +114,8 @@ esp_err_t esp_wifi_service_destroy(esp_wifi_service_t *service);
  *       - ESP_OK               On success
  *       - ESP_ERR_INVALID_ARG  NULL argument
  */
-esp_err_t esp_wifi_service_get_profile_manager(esp_wifi_service_t *service, esp_wifi_service_profile_mgr_t *manager_out);
+esp_err_t esp_wifi_service_get_profile_manager(esp_wifi_service_t *service,
+                                               esp_wifi_service_profile_mgr_t *manager_out);
 
 /**
  * @brief  Get the shared scan handle owned by service
@@ -172,7 +181,8 @@ esp_err_t esp_wifi_service_is_provisioning_running(esp_wifi_service_t *service, 
  * @param[in]  ssid      NUL-terminated SSID
  * @param[in]  password  NUL-terminated password; NULL is treated as an empty password
  * @param[in]  prio      Profile priority, 0 to ::ESP_WIFI_SERVICE_PROFILE_PRIORITY_MAX
- * @param[in]  wait_sec  Seconds to wait for STA got IP; 0 returns after the request is accepted
+ * @param[in]  wait_sec  Seconds to wait for STA got IP; 0 returns after the request is accepted;
+ *                       the wait is unbounded when it exceeds the FreeRTOS tick range
  *
  * @return
  *       - ESP_OK               On success

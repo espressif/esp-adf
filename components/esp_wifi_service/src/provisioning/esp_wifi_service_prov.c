@@ -15,8 +15,8 @@ esp_err_t esp_wifi_service_prov_init(esp_wifi_service_prov_t prov, const esp_wif
 {
     ESP_RETURN_ON_FALSE(prov && config && config->name, ESP_ERR_INVALID_ARG, TAG,
                         "Provisioning base init failed: invalid arguments");
-    ESP_RETURN_ON_FALSE(config->ops && config->ops->start && config->ops->stop && config->ops->send, ESP_ERR_INVALID_ARG, TAG,
-                        "Provisioning base init failed: missing vtable entry");
+    ESP_RETURN_ON_FALSE(config->ops && config->ops->start && config->ops->stop && config->ops->send,
+                        ESP_ERR_INVALID_ARG, TAG, "Provisioning base init failed: missing vtable entry");
     prov->name = config->name;
     prov->event_cb = config->event_cb;
     prov->event_ctx = config->event_ctx;
@@ -25,7 +25,8 @@ esp_err_t esp_wifi_service_prov_init(esp_wifi_service_prov_t prov, const esp_wif
     return ESP_OK;
 }
 
-esp_err_t esp_wifi_service_prov_set_cb(esp_wifi_service_prov_t prov, esp_wifi_service_prov_event_cb_t cb, void *event_ctx)
+esp_err_t esp_wifi_service_prov_set_cb(esp_wifi_service_prov_t prov, esp_wifi_service_prov_event_cb_t cb,
+                                       void *event_ctx)
 {
     ESP_RETURN_ON_FALSE(prov, ESP_ERR_INVALID_ARG, TAG, "Provisioning set callback failed: invalid arguments");
     prov->event_cb = cb;

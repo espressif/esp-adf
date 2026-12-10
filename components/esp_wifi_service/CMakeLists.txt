@@ -9,7 +9,7 @@ set(srcs
 
 set(reqs esp_http_server esp_netif esp_wifi)
 
-set(priv_reqs bt mbedtls esp_hw_support wpa_supplicant esp_http_client)
+set(priv_reqs mbedtls esp_hw_support wpa_supplicant esp_http_client)
 set(priv_includes "private_inc")
 set(embed_txtfiles)
 set(embed_files)
@@ -24,6 +24,7 @@ endif()
 
 if(CONFIG_WIFI_SERVICE_PROV_BLUFI_ENABLE)
     list(APPEND srcs "src/provisioning/esp_wifi_service_prov_blufi.c")
+    list(APPEND priv_reqs bt)
 endif()
 
 if(CONFIG_WIFI_SERVICE_PROV_HTTP_ENABLE)
@@ -57,8 +58,6 @@ idf_component_register(
     REQUIRES     ${reqs}
     PRIV_REQUIRES ${priv_reqs}
 )
-
-idf_component_optional_requires(PUBLIC json)
 
 if(CONFIG_WIFI_SERVICE_PROV_NETWORK_ENABLE)
     idf_component_optional_requires(PRIVATE network_provisioning)

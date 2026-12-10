@@ -6,6 +6,7 @@
  */
 
 #include <inttypes.h>
+#include <stdatomic.h>
 #include <string.h>
 
 #include "esp_check.h"
@@ -18,6 +19,7 @@
 
 #include "esp_bt_hub.h"
 #include "esp_bt_hub_le.h"
+#include "esp_wifi_service_comm.h"
 #include "esp_wifi_service_prov.h"
 #include "esp_wifi_service_prov_blufi.h"
 #include "esp_wifi_service_scan.h"
@@ -67,6 +69,7 @@ static const char *DEFAULT_AGENT = "blufi";
 #define BLUFI_WIFI_CONNECTION_MAXIMUM_RETRY  5
 #define BLUFI_INVALID_REASON                 255
 #define BLUFI_INVALID_RSSI                   -128
+#define BLUFI_DISCONNECT_WAIT_MS             500
 
 /* esp_blufi_btc_init() returns esp_err_t or void depending on the IDF branch */
 #define BLUFI_BTC_INIT()                                                                         \
@@ -90,6 +93,9 @@ typedef struct {
     bool                               sta_connected;     /*!< STA is connected */
     bool                               sta_got_ip;        /*!< True while STA has IP */
     bool                               sta_connecting;    /*!< STA is connecting */
+    atomic_bool                        sta_reconfiguring; /*!< Own disconnect pending before a new attempt */
+    atomic_bool                        scan_pending;      /*!< A BLUFI scan request is queued */
+    SemaphoreHandle_t                  disconnect_sem;    /*!< Signalled when the reconfigure disconnect is handled */
     uint8_t                            sta_retry;         /*!< STA retry count */
     esp_blufi_extra_info_t             sta_conn_info;     /*!< STA connection info */
     esp_event_handler_instance_t       wifi_ev_inst;      /*!< Wi-Fi event handler */
@@ -221,7 +227,8 @@ static esp_err_t blufi_dispatch_peer(wifi_prov_blufi_t *prov, bool connected)
         NULL);
 }
 
-static esp_err_t blufi_dispatch_error(wifi_prov_blufi_t *prov, esp_wifi_service_prov_error_type_t type, esp_err_t err, const char *message)
+static esp_err_t blufi_dispatch_error(wifi_prov_blufi_t *prov, esp_wifi_service_prov_error_type_t type, esp_err_t err,
+                                      const char *message)
 {
     esp_wifi_service_prov_event_t evt = {
         .name = prov->base.name,
@@ -319,7 +326,8 @@ static esp_err_t blufi_dispatch_credential(wifi_prov_blufi_t *prov, uint8_t prio
             .priority = priority,
         },
     };
-    esp_err_t ret = esp_wifi_service_prov_dispatch_event(&prov->base, ESP_WIFI_SERVICE_PROV_EVT_CREDENTIAL_RECEIVED, &evt);
+    esp_err_t ret = esp_wifi_service_prov_dispatch_event(&prov->base, ESP_WIFI_SERVICE_PROV_EVT_CREDENTIAL_RECEIVED,
+                                                         &evt);
     if (ret != ESP_OK) {
         blufi_dispatch_error(prov, ESP_WIFI_SERVICE_PROV_ERR_APPLY_FAILED, ret, "BLUFI credential apply failed");
     }
@@ -511,7 +519,8 @@ static void blufi_security_deinit(wifi_prov_blufi_t *prov)
     prov->security_inited = false;
 }
 
-static void blufi_dh_negotiate_data_handler(uint8_t *data, int len, uint8_t **output_data, int *output_len, bool *need_free)
+static void blufi_dh_negotiate_data_handler(uint8_t *data, int len, uint8_t **output_data, int *output_len,
+                                            bool *need_free)
 {
     wifi_prov_blufi_t *prov = s_blufi_agent;
     if (output_data) {
@@ -695,7 +704,11 @@ static void blufi_send_wifi_status(wifi_prov_blufi_t *prov)
 static void blufi_send_scan_list(esp_err_t scan_err, uint16_t ap_count, const wifi_ap_record_t *ap_list, void *ctx)
 {
     wifi_prov_blufi_t *prov = (wifi_prov_blufi_t *)ctx;
-    if (!prov || !prov->peer_connected) {
+    if (!prov) {
+        return;
+    }
+    atomic_store(&prov->scan_pending, false);
+    if (!prov->peer_connected) {
         return;
     }
     if (scan_err != ESP_OK) {
@@ -762,6 +775,13 @@ static void blufi_wifi_event_handler(void *arg, esp_event_base_t event_base, int
         }
         case WIFI_EVENT_STA_DISCONNECTED: {
             wifi_event_sta_disconnected_t *event = (wifi_event_sta_disconnected_t *)event_data;
+            if (atomic_exchange(&prov->sta_reconfiguring, false)) {
+                /* Disconnect issued by a connect request; the pending credential must stay in place */
+                prov->sta_connected = false;
+                prov->sta_got_ip = false;
+                xSemaphoreGive(prov->disconnect_sem);
+                break;
+            }
             if (!prov->sta_connected && blufi_wifi_reconnect(prov)) {
                 break;
             }
@@ -799,7 +819,9 @@ static void blufi_ip_event_handler(void *arg, esp_event_base_t event_base, int32
             break;
         case IP_EVENT_STA_LOST_IP:
             prov->sta_got_ip = false;
-            blufi_send_wifi_status(prov);
+            if (prov->sta_connected) {
+                blufi_send_wifi_status(prov);
+            }
             break;
         default:
             break;
@@ -845,6 +867,9 @@ static void blufi_unregister_event_handlers(wifi_prov_blufi_t *prov)
         esp_event_handler_instance_unregister(IP_EVENT, IP_EVENT_STA_LOST_IP, prov->ip_lost_ip_inst);
         prov->ip_lost_ip_inst = NULL;
     }
+    atomic_store(&prov->sta_reconfiguring, false);
+    /* Release a connect request that waits for its disconnect event */
+    xSemaphoreGive(prov->disconnect_sem);
 }
 
 static void blufi_event_cb(esp_blufi_cb_event_t event, esp_blufi_cb_param_t *param)
@@ -869,7 +894,8 @@ static void blufi_event_cb(esp_blufi_cb_event_t event, esp_blufi_cb_param_t *par
             esp_err_t ret = blufi_register_event_handlers(prov);
             if (ret != ESP_OK) {
                 prov->peer_connected = false;
-                blufi_dispatch_error(prov, ESP_WIFI_SERVICE_PROV_ERR_TRANSPORT, ESP_FAIL, "BLUFI event register failed");
+                blufi_dispatch_error(prov, ESP_WIFI_SERVICE_PROV_ERR_TRANSPORT, ESP_FAIL,
+                                     "BLUFI event register failed");
                 esp_blufi_disconnect();
                 break;
             }
@@ -894,6 +920,7 @@ static void blufi_event_cb(esp_blufi_cb_event_t event, esp_blufi_cb_param_t *par
                 blufi_dispatch_peer(prov, false);
             }
             esp_wifi_service_scan_remove_cb(prov->base.scan_agent, blufi_send_scan_list);
+            atomic_store(&prov->scan_pending, false);
             blufi_unregister_event_handlers(prov);
             blufi_security_deinit(prov);
             esp_blufi_adv_start();
@@ -903,6 +930,11 @@ static void blufi_event_cb(esp_blufi_cb_event_t event, esp_blufi_cb_param_t *par
             if (n <= sizeof(prov->sta_config.sta.ssid)) {
                 memset(prov->sta_config.sta.ssid, 0, sizeof(prov->sta_config.sta.ssid));
                 memcpy(prov->sta_config.sta.ssid, param->sta_ssid.ssid, n);
+            } else {
+                ESP_LOGW(TAG, "BLUFI SSID rejected: len=%u exceeds %u", (unsigned)n,
+                         (unsigned)sizeof(prov->sta_config.sta.ssid));
+                memset(prov->sta_config.sta.ssid, 0, sizeof(prov->sta_config.sta.ssid));
+                esp_blufi_send_error_info(ESP_BLUFI_DATA_FORMAT_ERROR);
             }
             break;
         }
@@ -911,23 +943,68 @@ static void blufi_event_cb(esp_blufi_cb_event_t event, esp_blufi_cb_param_t *par
             if (n <= sizeof(prov->sta_config.sta.password)) {
                 memset(prov->sta_config.sta.password, 0, sizeof(prov->sta_config.sta.password));
                 memcpy(prov->sta_config.sta.password, param->sta_passwd.passwd, n);
+            } else {
+                ESP_LOGW(TAG, "BLUFI password rejected: len=%u exceeds %u", (unsigned)n,
+                         (unsigned)sizeof(prov->sta_config.sta.password));
+                memset(prov->sta_config.sta.password, 0, sizeof(prov->sta_config.sta.password));
+                esp_blufi_send_error_info(ESP_BLUFI_DATA_FORMAT_ERROR);
             }
             break;
         }
-        case ESP_BLUFI_EVENT_SET_WIFI_OPMODE:
-            esp_wifi_set_mode(param->wifi_mode.op_mode);
-            break;
-        case ESP_BLUFI_EVENT_REQ_CONNECT_TO_AP:
-            esp_wifi_disconnect();
-            if (blufi_apply_sta_config(prov) == ESP_OK) {
-                blufi_wifi_connect(prov);
+        case ESP_BLUFI_EVENT_SET_WIFI_OPMODE: {
+            wifi_mode_t mode = param->wifi_mode.op_mode;
+            if (mode != WIFI_MODE_STA && mode != WIFI_MODE_APSTA) {
+                ESP_LOGW(TAG, "BLUFI opmode rejected: mode=%d, only STA and APSTA are allowed", (int)mode);
+                esp_blufi_send_error_info(ESP_BLUFI_DATA_FORMAT_ERROR);
+                break;
+            }
+            esp_err_t ret = esp_wifi_set_mode(mode);
+            if (ret != ESP_OK) {
+                ESP_LOGE(TAG, "BLUFI set opmode failed: mode=%d err=%s", (int)mode, esp_err_to_name(ret));
+                esp_blufi_send_error_info(ESP_BLUFI_MSG_STATE_ERROR);
             }
             break;
+        }
+        case ESP_BLUFI_EVENT_REQ_CONNECT_TO_AP: {
+            wifi_ap_record_t ap_info;
+            bool connected = (esp_wifi_sta_get_ap_info(&ap_info) == ESP_OK) || prov->sta_connecting;
+            xSemaphoreTake(prov->disconnect_sem, 0);
+            if (connected) {
+                /* sys_evt preempts the BTC task, so arm the guard before the disconnect it guards */
+                atomic_store(&prov->sta_reconfiguring, true);
+                prov->sta_connecting = false;
+                esp_wifi_disconnect();
+                if (xSemaphoreTake(prov->disconnect_sem, pdMS_TO_TICKS(BLUFI_DISCONNECT_WAIT_MS)) != pdTRUE) {
+                    ESP_LOGW(TAG, "BLUFI reconfigure wait failed: STA_DISCONNECTED not observed");
+                }
+            }
+            if (s_blufi_agent != prov) {
+                break;
+            }
+            atomic_store(&prov->sta_reconfiguring, false);
+            prov->sta_connected = false;
+            prov->sta_got_ip = false;
+            prov->sta_connecting = false;
+            if (blufi_apply_sta_config(prov) == ESP_OK) {
+                blufi_wifi_connect(prov);
+                if (!prov->sta_connecting) {
+                    blufi_send_wifi_status(prov);
+                }
+            } else {
+                blufi_record_wifi_conn_info(prov, BLUFI_INVALID_RSSI, BLUFI_INVALID_REASON);
+                blufi_send_wifi_status(prov);
+            }
+            break;
+        }
         case ESP_BLUFI_EVENT_REQ_DISCONNECT_FROM_AP:
             prov->sta_connecting = false;
             esp_wifi_disconnect();
             break;
         case ESP_BLUFI_EVENT_GET_WIFI_LIST: {
+            if (atomic_exchange(&prov->scan_pending, true)) {
+                ESP_LOGD(TAG, "BLUFI scan request coalesced: a scan is already pending");
+                break;
+            }
             wifi_scan_config_t scan_cfg = {
                 .ssid = NULL,
                 .bssid = NULL,
@@ -936,6 +1013,7 @@ static void blufi_event_cb(esp_blufi_cb_event_t event, esp_blufi_cb_param_t *par
             };
             esp_err_t ret = esp_wifi_service_scan_request(prov->base.scan_agent, &scan_cfg, blufi_send_scan_list, prov);
             if (ret != ESP_OK) {
+                atomic_store(&prov->scan_pending, false);
                 ESP_LOGW(TAG, "BLUFI scan request failed: %s", esp_err_to_name(ret));
                 esp_blufi_send_error_info(ESP_BLUFI_WIFI_SCAN_FAIL);
             }
@@ -1085,12 +1163,12 @@ static esp_err_t blufi_stop(esp_wifi_service_prov_t base)
     if (s_blufi_agent == prov) {
         s_blufi_agent = NULL;
         esp_wifi_service_scan_remove_cb(prov->base.scan_agent, blufi_send_scan_list);
+        atomic_store(&prov->scan_pending, false);
         esp_blufi_adv_stop();
         blufi_unregister_event_handlers(prov);
         blufi_security_deinit(prov);
         esp_blufi_disconnect();
         esp_blufi_profile_deinit();
-        esp_blufi_deinit();
         if (prov->peer_connected) {
             prov->peer_connected = false;
             blufi_dispatch_peer(prov, false);
@@ -1161,8 +1239,16 @@ esp_err_t esp_wifi_service_prov_blufi_create(const esp_wifi_service_prov_blufi_c
 {
     ESP_RETURN_ON_FALSE(config && out_prov, ESP_ERR_INVALID_ARG, TAG, "Create failed: invalid args");
 
-    wifi_prov_blufi_t *prov = heap_caps_calloc_prefer(1, sizeof(*prov), 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_DEFAULT);
+    wifi_prov_blufi_t *prov =
+        heap_caps_calloc_prefer(1, sizeof(*prov), 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_DEFAULT);
     ESP_RETURN_ON_FALSE(prov, ESP_ERR_NO_MEM, TAG, "Create failed: no memory");
+
+    prov->disconnect_sem = xSemaphoreCreateBinaryWithCaps(ESP_WIFI_SERVICE_CAPS);
+    if (!prov->disconnect_sem) {
+        ESP_LOGE(TAG, "Create failed: disconnect semaphore");
+        heap_caps_free(prov);
+        return ESP_ERR_NO_MEM;
+    }
 
     static const esp_wifi_service_prov_ops_t ops = {
         .start = blufi_start,
@@ -1198,6 +1284,7 @@ esp_err_t esp_wifi_service_prov_blufi_destroy(esp_wifi_service_prov_t prov)
         return ret;
     }
     esp_wifi_service_prov_deinit(&blufi->base);
+    vSemaphoreDeleteWithCaps(blufi->disconnect_sem);
     heap_caps_free(blufi);
     return ESP_OK;
 }

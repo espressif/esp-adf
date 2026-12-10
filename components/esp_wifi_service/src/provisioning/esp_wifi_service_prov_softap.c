@@ -25,13 +25,17 @@
 
 #include "esp_wifi_service_comm.h"
 #include "esp_wifi_service_prov_softap.h"
+#include "esp_wifi_service_scheduler.h"
 
 #define MAX_SOFTAP_CONN_NUM  1
 
-#define SOFTAP_DNS_UDP_PORT    53
-#define SOFTAP_DNS_MAX_PKT     512
-#define SOFTAP_DNS_TASK_STACK  4096
-#define SOFTAP_DNS_TASK_PRIO   5
+#define SOFTAP_DEFAULT_AP_NETIF_KEY  "WIFI_AP_DEF"
+
+#define SOFTAP_DNS_UDP_PORT      53
+#define SOFTAP_DNS_MAX_PKT       512
+#define SOFTAP_DNS_TASK_STACK    4096
+#define SOFTAP_DNS_TASK_PRIO     5
+#define SOFTAP_DNS_STOP_WAIT_MS  3000
 
 #define SOFTAP_DEFAULT_SSID_PREFIX          "ESP_SVC_"
 #define SOFTAP_DEFAULT_SSID_SUFFIX_BYTES    3
@@ -46,6 +50,8 @@ static const char *TAG = "WIFI_PROV_SOFTAP";
 typedef struct {
     esp_netif_t       *ap_netif;      /*!< SoftAP network interface */
     wifi_mode_t        saved_mode;    /*!< Saved mode */
+    wifi_ps_type_t     saved_ps;      /*!< Power-save mode to restore on teardown (valid if restore_ps) */
+    bool               restore_ps;    /*!< True if saved_ps must be restored on teardown */
     TaskHandle_t       dns_task;      /*!< DNS task handle */
     volatile bool      dns_running;   /*!< True while DNS task should run */
     SemaphoreHandle_t  dns_done_sem;  /*!< DNS done semaphore */
@@ -106,7 +112,8 @@ static esp_err_t dns_question_section_end(const uint8_t *pkt, size_t len, uint16
     return ESP_OK;
 }
 
-static ssize_t softap_dns_build_reply(const uint8_t *req, size_t req_len, const esp_ip4_addr_t *ap_ip, uint8_t *rsp, size_t rsp_cap)
+static ssize_t softap_dns_build_reply(const uint8_t *req, size_t req_len, const esp_ip4_addr_t *ap_ip, uint8_t *rsp,
+                                      size_t rsp_cap)
 {
     if (req_len < 12 || rsp_cap < 12) {
         return -1;
@@ -309,10 +316,12 @@ static esp_err_t wifi_prov_softap_dns_configure_dhcp(esp_netif_t *ap_netif)
                         "DHCP config failed: set DNS info");
 
     uint8_t offer_dns = 1;
-    esp_err_t ret = esp_netif_dhcps_option(ap_netif, ESP_NETIF_OP_SET, ESP_NETIF_DOMAIN_NAME_SERVER, &offer_dns, sizeof(offer_dns));
+    esp_err_t ret = esp_netif_dhcps_option(ap_netif, ESP_NETIF_OP_SET, ESP_NETIF_DOMAIN_NAME_SERVER, &offer_dns,
+                                           sizeof(offer_dns));
     if (ret == ESP_ERR_ESP_NETIF_DHCP_ALREADY_STARTED) {
         ESP_RETURN_ON_ERROR(esp_netif_dhcps_stop(ap_netif), TAG, "DHCP config failed: stop DHCP server");
-        ESP_RETURN_ON_ERROR(esp_netif_dhcps_option(ap_netif, ESP_NETIF_OP_SET, ESP_NETIF_DOMAIN_NAME_SERVER, &offer_dns, sizeof(offer_dns)),
+        ESP_RETURN_ON_ERROR(esp_netif_dhcps_option(ap_netif, ESP_NETIF_OP_SET, ESP_NETIF_DOMAIN_NAME_SERVER, &offer_dns,
+                                                   sizeof(offer_dns)),
                             TAG, "DHCP config failed: set DNS option");
         ESP_RETURN_ON_ERROR(esp_netif_dhcps_start(ap_netif), TAG, "DHCP config failed: restart DHCP server");
     } else if (ret != ESP_OK) {
@@ -322,7 +331,7 @@ static esp_err_t wifi_prov_softap_dns_configure_dhcp(esp_netif_t *ap_netif)
     return ESP_OK;
 }
 
-static esp_err_t wifi_prov_softap_dns_start(wifi_prov_softap_ctx_t *ctx)
+static esp_err_t wifi_prov_softap_dns_start(wifi_prov_softap_ctx_t *ctx, const char *owner_name)
 {
     ESP_RETURN_ON_FALSE(ctx && ctx->ap_netif, ESP_ERR_INVALID_ARG, TAG, "DNS start failed: ap_netif is NULL");
     if (ctx->dns_task) {
@@ -332,9 +341,20 @@ static esp_err_t wifi_prov_softap_dns_start(wifi_prov_softap_ctx_t *ctx)
         ctx->dns_done_sem = xSemaphoreCreateBinaryWithCaps(ESP_WIFI_SERVICE_CAPS);
         ESP_RETURN_ON_FALSE(ctx->dns_done_sem, ESP_ERR_NO_MEM, TAG, "DNS start failed: no memory");
     }
+    const esp_service_thread_cfg_t dns_defaults = {
+        .stack_size = SOFTAP_DNS_TASK_STACK,
+        .priority = SOFTAP_DNS_TASK_PRIO,
+        .core_id = ESP_SERVICE_THREAD_CORE_NO_AFFINITY,
+        .is_ext = true,
+    };
+    esp_service_thread_cfg_t dns_cfg;
+    esp_wifi_service_thread_cfg_get(owner_name, ESP_WIFI_SERVICE_SCHED_TASK_SOFTAP_DNS, &dns_defaults, &dns_cfg);
     ctx->dns_running = true;
-    BaseType_t ok = xTaskCreateWithCaps(softap_dns_task, "wifi_prov_softap_dns", SOFTAP_DNS_TASK_STACK, ctx,
-                                        SOFTAP_DNS_TASK_PRIO, &ctx->dns_task, ESP_WIFI_SERVICE_TASK_STACK_CAPS);
+    BaseType_t dns_core = (dns_cfg.core_id < 0) ? tskNO_AFFINITY : dns_cfg.core_id;
+    UBaseType_t dns_caps = dns_cfg.is_ext ? ESP_WIFI_SERVICE_TASK_STACK_CAPS : ESP_WIFI_SERVICE_INTERNAL_CAPS;
+    BaseType_t ok = xTaskCreatePinnedToCoreWithCaps(softap_dns_task, ESP_WIFI_SERVICE_SCHED_TASK_SOFTAP_DNS,
+                                                    dns_cfg.stack_size, ctx, dns_cfg.priority, &ctx->dns_task, dns_core,
+                                                    dns_caps);
     if (ok != pdPASS) {
         ctx->dns_running = false;
         ESP_LOGE(TAG, "DNS start failed: create task");
@@ -351,12 +371,12 @@ static void wifi_prov_softap_dns_stop(wifi_prov_softap_ctx_t *ctx)
     TaskHandle_t dns_task = ctx->dns_task;
     ctx->dns_running = false;
     if (dns_task && ctx->dns_done_sem) {
-        if (xSemaphoreTake(ctx->dns_done_sem, pdMS_TO_TICKS(3000)) != pdTRUE) {
-            ESP_LOGW(TAG, "DNS stop: task timeout");
-            vTaskDeleteWithCaps(dns_task);
-            ctx->dns_task = NULL;
+        /* Never force-delete: the task closes its own socket before it gives dns_done_sem */
+        while (xSemaphoreTake(ctx->dns_done_sem, pdMS_TO_TICKS(SOFTAP_DNS_STOP_WAIT_MS)) != pdTRUE) {
+            ESP_LOGW(TAG, "DNS stop: DNS task still running, keep waiting");
         }
     }
+    ctx->dns_task = NULL;
 }
 
 static bool softap_password_valid(const char *pw)
@@ -420,7 +440,8 @@ static esp_err_t softap_build_default_ssid(char *ssid, size_t ssid_size)
     return ESP_OK;
 }
 
-static esp_err_t softap_apply_config(const esp_wifi_service_prov_softap_config_t *softap_cfg)
+static esp_err_t softap_apply_config(wifi_prov_softap_ctx_t *ctx,
+                                     const esp_wifi_service_prov_softap_config_t *softap_cfg)
 {
     wifi_config_t cfg = {0};
     ESP_RETURN_ON_ERROR(esp_wifi_get_config(WIFI_IF_AP, &cfg), TAG, "SoftAP apply config failed: get AP config");
@@ -431,25 +452,34 @@ static esp_err_t softap_apply_config(const esp_wifi_service_prov_softap_config_t
         char default_ssid[sizeof(SOFTAP_DEFAULT_SSID_PREFIX) + SOFTAP_DEFAULT_SSID_SUFFIX_HEX_LEN] = {0};
         ESP_RETURN_ON_ERROR(softap_build_default_ssid(default_ssid, sizeof(default_ssid)), TAG,
                             "SoftAP apply config failed: build default SSID");
-        ESP_RETURN_ON_ERROR(softap_set_ssid(&cfg.ap, default_ssid), TAG, "SoftAP apply config failed: set default SSID");
+        ESP_RETURN_ON_ERROR(softap_set_ssid(&cfg.ap, default_ssid), TAG,
+                            "SoftAP apply config failed: set default SSID");
     }
     if (softap_cfg && softap_cfg->channel > 0 && softap_cfg->channel <= 14) {
         cfg.ap.channel = softap_cfg->channel;
     }
     if (softap_cfg && softap_cfg->max_connection > 0) {
-        cfg.ap.max_connection = softap_cfg->max_connection > MAX_SOFTAP_CONN_NUM ? MAX_SOFTAP_CONN_NUM : softap_cfg->max_connection;
+        cfg.ap.max_connection =
+            softap_cfg->max_connection > MAX_SOFTAP_CONN_NUM ? MAX_SOFTAP_CONN_NUM : softap_cfg->max_connection;
     }
 
     const char *pw = softap_cfg ? softap_cfg->password : NULL;
-    if (pw && softap_password_valid(pw)) {
+    if (pw && pw[0] != '\0') {
+        ESP_RETURN_ON_FALSE(softap_password_valid(pw), ESP_ERR_INVALID_ARG, TAG,
+                            "SoftAP apply config failed: password must be 8..63 printable ASCII characters");
         strlcpy((char *)cfg.ap.password, pw, sizeof(cfg.ap.password));
         cfg.ap.authmode = WIFI_AUTH_WPA2_PSK;
     } else if (pw) {
+        ESP_LOGW(TAG, "SoftAP apply config: password is empty, provisioning AP is open");
         memset(cfg.ap.password, 0, sizeof(cfg.ap.password));
         cfg.ap.authmode = WIFI_AUTH_OPEN;
     }
     ESP_RETURN_ON_ERROR(esp_wifi_set_config(WIFI_IF_AP, &cfg), TAG, "SoftAP apply config failed: set AP config");
+    wifi_ps_type_t prev_ps = WIFI_PS_NONE;
+    ESP_RETURN_ON_ERROR(esp_wifi_get_ps(&prev_ps), TAG, "SoftAP apply config failed: get power save");
     ESP_RETURN_ON_ERROR(esp_wifi_set_ps(WIFI_PS_NONE), TAG, "SoftAP apply config failed: set power save");
+    ctx->saved_ps = prev_ps;
+    ctx->restore_ps = true;
     return ESP_OK;
 }
 
@@ -458,9 +488,12 @@ static void softap_teardown(wifi_prov_softap_ctx_t *ctx)
     if (!ctx) {
         return;
     }
-    if (ctx->saved_mode != WIFI_MODE_MAX) {
-        esp_wifi_set_mode(ctx->saved_mode);
-        ctx->saved_mode = WIFI_MODE_MAX;
+    if (ctx->restore_ps) {
+        esp_err_t ps_ret = esp_wifi_set_ps(ctx->saved_ps);
+        if (ps_ret != ESP_OK) {
+            ESP_LOGW(TAG, "SoftAP teardown: restore power save failed, err=0x%x", (unsigned)ps_ret);
+        }
+        ctx->restore_ps = false;
     }
     if (ctx->ap_netif) {
         esp_err_t ret = esp_netif_dhcps_stop(ctx->ap_netif);
@@ -469,6 +502,11 @@ static void softap_teardown(wifi_prov_softap_ctx_t *ctx)
         }
         esp_netif_destroy_default_wifi(ctx->ap_netif);
         ctx->ap_netif = NULL;
+    }
+    /* The AP stop event's default handler calls esp_netif_stop() on the AP netif, so drop the netif first */
+    if (ctx->saved_mode != WIFI_MODE_MAX) {
+        esp_wifi_set_mode(ctx->saved_mode);
+        ctx->saved_mode = WIFI_MODE_MAX;
     }
 }
 
@@ -479,6 +517,8 @@ static esp_err_t softap_setup(wifi_prov_softap_ctx_t *ctx, const esp_wifi_servic
     ctx->saved_mode = WIFI_MODE_MAX;
     wifi_mode_t current = WIFI_MODE_NULL;
     ESP_RETURN_ON_ERROR(esp_wifi_get_mode(&current), TAG, "SoftAP setup failed: get mode");
+    ESP_RETURN_ON_FALSE(!esp_netif_get_handle_from_ifkey(SOFTAP_DEFAULT_AP_NETIF_KEY), ESP_ERR_INVALID_STATE, TAG,
+                        "SoftAP setup failed: default AP netif '%s' already exists", SOFTAP_DEFAULT_AP_NETIF_KEY);
     esp_netif_t *created_netif = esp_netif_create_default_wifi_ap();
     ESP_RETURN_ON_FALSE(created_netif, ESP_FAIL, TAG, "SoftAP setup failed: create AP netif");
 
@@ -503,7 +543,7 @@ static esp_err_t softap_setup(wifi_prov_softap_ctx_t *ctx, const esp_wifi_servic
     }
     ctx->saved_mode = current;
     ctx->ap_netif = created_netif;
-    esp_err_t ret = softap_apply_config(softap_cfg);
+    esp_err_t ret = softap_apply_config(ctx, softap_cfg);
     if (ret != ESP_OK) {
         softap_teardown(ctx);
         return ret;
@@ -523,13 +563,15 @@ static void softap_ctx_free(wifi_prov_softap_ctx_t *ctx)
     heap_caps_free(ctx);
 }
 
-esp_err_t wifi_prov_softap_start(const esp_wifi_service_prov_softap_config_t *softap_cfg)
+esp_err_t wifi_prov_softap_start(const esp_wifi_service_prov_softap_config_t *softap_cfg, const char *owner_name)
 {
     if (s_prov_softap_ctx) {
-        return ESP_OK;
+        ESP_LOGW(TAG, "SoftAP start failed: SoftAP already started, err=0x%x", (unsigned)ESP_ERR_INVALID_STATE);
+        return ESP_ERR_INVALID_STATE;
     }
 
-    wifi_prov_softap_ctx_t *ctx = heap_caps_calloc_prefer(1, sizeof(*ctx), 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_DEFAULT);
+    wifi_prov_softap_ctx_t *ctx =
+        heap_caps_calloc_prefer(1, sizeof(*ctx), 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_DEFAULT);
     ESP_RETURN_ON_FALSE(ctx, ESP_ERR_NO_MEM, TAG, "SoftAP start failed: no memory");
     ctx->saved_mode = WIFI_MODE_MAX;
 
@@ -545,7 +587,7 @@ esp_err_t wifi_prov_softap_start(const esp_wifi_service_prov_softap_config_t *so
         softap_ctx_free(ctx);
         return ret;
     }
-    ret = wifi_prov_softap_dns_start(ctx);
+    ret = wifi_prov_softap_dns_start(ctx, owner_name);
     if (ret != ESP_OK) {
         softap_teardown(ctx);
         softap_ctx_free(ctx);

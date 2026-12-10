@@ -6,7 +6,9 @@
  */
 
 #include <inttypes.h>
+#include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/types.h>
 
@@ -31,12 +33,18 @@
 #include "esp_wifi_service_prov_http.h"
 #include "esp_wifi_service_scan.h"
 #include "esp_wifi_service_prov_softap.h"
+#include "esp_wifi_service_scheduler.h"
 
 #define HTTP_STA_WAIT_CONNECTED_BIT  BIT0
 #define HTTP_DEFAULT_AGENT           "http"
 #define HTTP_SCAN_PERIOD_MS          10000
 #define HTTP_STA_CONNECT_TIMEOUT_MS  15000
 #define HTTP_MAX_JSON_BODY_LEN       4096
+#define HTTP_STOP_TASK_DELAY_MS      500
+#define HTTP_STOP_TASK_STACK_SIZE    5120
+#define HTTP_STOP_TASK_PRIORITY      (tskIDLE_PRIORITY + 1)
+#define HTTPD_TASK_STACK_SIZE        8192
+#define HTTPD_TASK_PRIORITY          (tskIDLE_PRIORITY + 5)
 #define HTTP_STATUS_400              "400 Bad Request"
 #define HTTP_STATUS_404              "404 Not Found"
 #define HTTP_STATUS_413              "413 Payload Too Large"
@@ -45,6 +53,11 @@
 #define HTTP_JSON_RESULT_FAILED      "{\"result\":\"failed\"}"
 #define HTTP_JSON_APPLY_FAILED       "{\"result\":\"failed\",\"error\":\"credential apply failed\"}"
 #define HTTP_JSON_NO_MEMORY          "{\"error\":\"no memory\"}"
+#define HTTP_MAX_INDEX_QUERY_LEN     12
+#define HTTP_RECV_TIMEOUT_RETRIES    3
+#define HTTP_RECV_TOTAL_TIMEOUT_MS   15000
+#define HTTP_CONTENT_TYPE_MAX_LEN    64
+#define HTTP_SSID_QUERY_MAX_LEN      (ESP_WIFI_SERVICE_PROFILE_SSID_MAX_LEN * 3 + 1)
 
 typedef struct {
     struct esp_wifi_service_prov_base    base;
@@ -63,16 +76,19 @@ typedef struct {
     EventGroupHandle_t                   sta_wait_group;
     char                                 last_ssid[33];
     char                                 last_password[65];
+    SemaphoreHandle_t                    op_lock;         /*!< Serializes start, stop, destroy and the stop task */
+    SemaphoreHandle_t                    stop_task_done;  /*!< Given by the stop task before it exits on destroy */
+    portMUX_TYPE                         stop_lock;       /*!< Guards stop_task and destroying */
+    TaskHandle_t                         stop_task;       /*!< Deferred stop task while it exists, else NULL */
+    bool                                 destroying;      /*!< Set by destroy so the stop task skips the agent stop */
 } wifi_prov_http_t;
-
-typedef struct {
-    wifi_prov_http_t *prov;
-} http_stop_task_ctx_t;
 
 static const char *TAG = "WIFI_SERVICE_HTTP";
 #if CONFIG_WIFI_SERVICE_PROV_HTTP_DEFAULT_WEBUI_ENABLE
-extern const uint8_t esp_wifi_service_prov_default_webui_start[] asm("_binary_esp_wifi_service_prov_default_webui_html_start");
-extern const uint8_t esp_wifi_service_prov_default_webui_end[] asm("_binary_esp_wifi_service_prov_default_webui_html_end");
+extern const uint8_t esp_wifi_service_prov_default_webui_start[]
+    asm("_binary_esp_wifi_service_prov_default_webui_html_start");
+extern const uint8_t esp_wifi_service_prov_default_webui_end[]
+    asm("_binary_esp_wifi_service_prov_default_webui_html_end");
 #endif  /* CONFIG_WIFI_SERVICE_PROV_HTTP_DEFAULT_WEBUI_ENABLE */
 
 static inline esp_err_t http_dispatch_sta_config(wifi_prov_http_t *prov, wifi_config_t *config)
@@ -88,7 +104,8 @@ static inline esp_err_t http_dispatch_sta_config(wifi_prov_http_t *prov, wifi_co
     return esp_wifi_service_prov_dispatch_event(&prov->base, ESP_WIFI_SERVICE_PROV_EVT_STA_CONFIG, &event);
 }
 
-static void wifi_prov_http_scan_done(esp_err_t scan_err, uint16_t ap_count, const wifi_ap_record_t *ap_records, void *ctx)
+static void wifi_prov_http_scan_done(esp_err_t scan_err, uint16_t ap_count, const wifi_ap_record_t *ap_records,
+                                     void *ctx)
 {
     wifi_prov_http_t *prov = (wifi_prov_http_t *)ctx;
     if (!prov || !prov->started) {
@@ -123,27 +140,6 @@ static void wifi_prov_http_scan_done(esp_err_t scan_err, uint16_t ap_count, cons
     prov->ap_records = records;
     prov->ap_count = ap_count;
     xSemaphoreGive(prov->scan_lock);
-}
-
-static void *cjson_malloc(size_t size)
-{
-    return heap_caps_malloc_prefer(size, 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_DEFAULT);
-}
-
-static void cjson_free(void *ptr)
-{
-    if (ptr) {
-        heap_caps_free(ptr);
-    }
-}
-
-static void wifi_prov_http_cjson_init_hooks(void)
-{
-    cJSON_Hooks hooks = {
-        .malloc_fn = cjson_malloc,
-        .free_fn = cjson_free,
-    };
-    cJSON_InitHooks(&hooks);
 }
 
 static void wifi_prov_http_periodic_scan_timer_cb(void *arg)
@@ -191,6 +187,8 @@ static void wifp_prov_http_stop_periodic_scan(wifi_prov_http_t *prov)
             ESP_LOGW(TAG, "Stop periodic scan timer failed: %s", esp_err_to_name(ret));
         }
         prov->scan_started = false;
+        /* esp_timer callbacks run one at a time in the timer task, so the barrier firing proves the scan cb returned */
+        esp_wifi_service_timer_wait_idle();
     }
 
     esp_wifi_service_scan_remove_cb(prov->base.scan_agent, wifi_prov_http_scan_done);
@@ -267,8 +265,8 @@ static esp_err_t http_connect_sta_and_wait(wifi_prov_http_t *prov, const char *s
     }
 
     wifi_config_t sta_cfg = {0};
-    strlcpy((char *)sta_cfg.sta.ssid, ssid, sizeof(sta_cfg.sta.ssid));
-    strlcpy((char *)sta_cfg.sta.password, password ? password : "", sizeof(sta_cfg.sta.password));
+    esp_wifi_service_copy_sta_field(sta_cfg.sta.ssid, sizeof(sta_cfg.sta.ssid), ssid);
+    esp_wifi_service_copy_sta_field(sta_cfg.sta.password, sizeof(sta_cfg.sta.password), password);
     ret = http_dispatch_sta_config(prov, &sta_cfg);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "HTTP station connect failed: STA config event err=%s", esp_err_to_name(ret));
@@ -319,11 +317,20 @@ static esp_err_t http_parse_credentials_json(const char *body, char *ssid, size_
         goto exit;
     }
 
-    strlcpy(ssid, ssid_item->valuestring, ssid_sz);
+    /* strlcpy returns the source length, so >= size means the field was truncated */
+    if (strlcpy(ssid, ssid_item->valuestring, ssid_sz) >= ssid_sz) {
+        ESP_LOGW(TAG, "HTTP credentials rejected: ssid longer than %u bytes", (unsigned)(ssid_sz - 1));
+        ret = ESP_ERR_INVALID_ARG;
+        goto exit;
+    }
 
     const cJSON *password_item = cJSON_GetObjectItemCaseSensitive(root, "password");
     if (cJSON_IsString(password_item) && password_item->valuestring) {
-        strlcpy(password, password_item->valuestring, password_sz);
+        if (strlcpy(password, password_item->valuestring, password_sz) >= password_sz) {
+            ESP_LOGW(TAG, "HTTP credentials rejected: password longer than %u bytes", (unsigned)(password_sz - 1));
+            ret = ESP_ERR_INVALID_ARG;
+            goto exit;
+        }
     } else {
         password[0] = '\0';
     }
@@ -410,6 +417,7 @@ static esp_err_t http_status_get(httpd_req_t *req)
 
 typedef struct {
     cJSON *profiles_arr;
+    int    index;
     bool   failed;
 } http_list_profiles_ctx_t;
 
@@ -419,6 +427,7 @@ static bool http_list_profiles_cb(const esp_wifi_service_profile_t *p, void *uct
     bool enabled = (p->flags & ESP_WIFI_SERVICE_PROFILE_FLAG_ENABLED) != 0;
     cJSON *item = cJSON_CreateObject();
     if (!item ||
+        !cJSON_AddNumberToObject(item, "index", c->index) ||
         !cJSON_AddStringToObject(item, "ssid", p->ssid) ||
         !cJSON_AddNumberToObject(item, "priority", p->priority) ||
         !cJSON_AddBoolToObject(item, "enabled", enabled) ||
@@ -427,6 +436,7 @@ static bool http_list_profiles_cb(const esp_wifi_service_profile_t *p, void *uct
         c->failed = true;
         return false;
     }
+    c->index++;
     return true;
 }
 
@@ -455,7 +465,7 @@ static esp_err_t http_profiles_get(httpd_req_t *req)
         cJSON_Delete(root);
         return http_send_status_json(req, HTTP_STATUS_500, HTTP_JSON_NO_MEMORY);
     }
-    http_list_profiles_ctx_t lctx = {.profiles_arr = profiles, .failed = false};
+    http_list_profiles_ctx_t lctx = {.profiles_arr = profiles, .index = 0, .failed = false};
     esp_wifi_service_profile_mgr_foreach(prov->cfg.profile_manager, http_list_profiles_cb, &lctx);
     if (lctx.failed) {
         cJSON_Delete(root);
@@ -466,28 +476,143 @@ static esp_err_t http_profiles_get(httpd_req_t *req)
     return ret;
 }
 
+typedef struct {
+    long  target;
+    long  pos;
+    bool  found;
+    char  ssid[ESP_WIFI_SERVICE_PROFILE_SSID_MAX_LEN + 1];
+} http_profile_index_ctx_t;
+
+static bool http_profile_index_cb(const esp_wifi_service_profile_t *p, void *uctx)
+{
+    http_profile_index_ctx_t *c = (http_profile_index_ctx_t *)uctx;
+    if (c->pos++ != c->target) {
+        return true;
+    }
+    strlcpy(c->ssid, p->ssid, sizeof(c->ssid));
+    c->found = true;
+    return false;
+}
+
+static esp_err_t http_profile_ssid_by_index(wifi_prov_http_t *prov, const char *index_str, char *ssid, size_t ssid_len)
+{
+    char *end = NULL;
+    long index = strtol(index_str, &end, 10);
+    if (end == index_str || *end != '\0' || index < 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    http_profile_index_ctx_t ictx = {.target = index, .pos = 0, .found = false};
+    esp_err_t ret = esp_wifi_service_profile_mgr_foreach(prov->cfg.profile_manager, http_profile_index_cb, &ictx);
+    if (ret != ESP_OK) {
+        return ret;
+    }
+    if (!ictx.found) {
+        return ESP_ERR_NOT_FOUND;
+    }
+    strlcpy(ssid, ictx.ssid, ssid_len);
+    return ESP_OK;
+}
+
+static bool http_req_is_json(httpd_req_t *req)
+{
+    char content_type[HTTP_CONTENT_TYPE_MAX_LEN] = {0};
+    esp_err_t err = httpd_req_get_hdr_value_str(req, "Content-Type", content_type, sizeof(content_type));
+    if (err != ESP_OK && err != ESP_ERR_HTTPD_RESULT_TRUNC) {
+        return false;
+    }
+    return strstr(content_type, "application/json") != NULL;
+}
+
+static int http_recv_full_body(httpd_req_t *req, char *buf, size_t len)
+{
+    const int64_t deadline_us = esp_timer_get_time() + (int64_t)HTTP_RECV_TOTAL_TIMEOUT_MS * 1000;
+    size_t received = 0;
+    int timeouts = 0;
+    while (received < len) {
+        int got = httpd_req_recv(req, buf + received, len - received);
+        if (got == HTTPD_SOCK_ERR_TIMEOUT) {
+            /* Bound the whole transfer too, so a trickling client cannot hold the single httpd task */
+            if (++timeouts <= HTTP_RECV_TIMEOUT_RETRIES && esp_timer_get_time() < deadline_us) {
+                continue;
+            }
+            return got;
+        }
+        if (got <= 0) {
+            /* 0 means the peer closed the connection before the whole body arrived */
+            return got;
+        }
+        timeouts = 0;
+        received += (size_t)got;
+    }
+    return (int)received;
+}
+
+static int http_hex_nibble(char c)
+{
+    if (c >= '0' && c <= '9') {
+        return c - '0';
+    }
+    if (c >= 'a' && c <= 'f') {
+        return c - 'a' + 10;
+    }
+    if (c >= 'A' && c <= 'F') {
+        return c - 'A' + 10;
+    }
+    return -1;
+}
+
+static bool http_url_decode(const char *src, char *dst, size_t dst_size)
+{
+    if (dst_size == 0) {
+        return false;
+    }
+    size_t out = 0;
+    for (const char *p = src; *p; ++p) {
+        char c = *p;
+        if (c == '+') {
+            c = ' ';
+        } else if (c == '%') {
+            if (p[1] == '\0' || p[2] == '\0') {
+                return false;
+            }
+            int hi = http_hex_nibble(p[1]);
+            int lo = http_hex_nibble(p[2]);
+            if (hi < 0 || lo < 0 || (hi == 0 && lo == 0)) {
+                return false;
+            }
+            c = (char)((hi << 4) | lo);
+            p += 2;
+        }
+        if (out + 1 >= dst_size) {
+            return false;
+        }
+        dst[out++] = c;
+    }
+    dst[out] = '\0';
+    return true;
+}
+
 static esp_err_t http_profiles_post(httpd_req_t *req)
 {
     wifi_prov_http_t *prov = (wifi_prov_http_t *)req->user_ctx;
-    char content_type[64] = {0};
-    httpd_req_get_hdr_value_str(req, "Content-Type", content_type, sizeof(content_type));
-    if (strstr(content_type, "application/json") == NULL) {
-        ESP_LOGW(TAG, "HTTP POST credentials rejected: content-type must be application/json (got='%s')", content_type);
+    if (!http_req_is_json(req)) {
+        ESP_LOGW(TAG, "HTTP POST credentials rejected: content-type must be application/json");
         return http_send_status_json(req, HTTP_STATUS_400, "{\"error\":\"content-type must be application/json\"}");
     }
     if (req->content_len == 0 || req->content_len > HTTP_MAX_JSON_BODY_LEN) {
         ESP_LOGW(TAG, "HTTP POST credentials rejected: body too large len=%u", (unsigned)req->content_len);
         return http_send_status_json(req, HTTP_STATUS_413, "{\"error\":\"payload too large\"}");
     }
-    char *body = heap_caps_calloc_prefer(1, req->content_len + 1, 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_DEFAULT);
+    char *body =
+        heap_caps_calloc_prefer(1, req->content_len + 1, 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_DEFAULT);
     if (!body) {
         ESP_LOGE(TAG, "Read credentials failed: no memory");
         return http_send_status_json(req, HTTP_STATUS_500, HTTP_JSON_NO_MEMORY);
     }
 
-    int got = httpd_req_recv(req, body, req->content_len);
+    int got = http_recv_full_body(req, body, req->content_len);
     if (got <= 0) {
-        ESP_LOGW(TAG, "HTTP POST credentials rejected: missing body (got=%d)", got);
+        ESP_LOGW(TAG, "HTTP POST credentials rejected: incomplete body (got=%d)", got);
         esp_err_t json_ret = http_send_status_json(req, HTTP_STATUS_400, "{\"error\":\"missing body\"}");
         heap_caps_free(body);
         return json_ret;
@@ -582,7 +707,8 @@ static esp_err_t http_profiles_post(httpd_req_t *req)
     if (!status_obj || !cJSON_AddItemToObject(payload, "status", status_obj)) {
         cJSON_Delete(status_obj);
         cJSON_Delete(payload);
-        send_ret = (ret != ESP_OK) ? http_send_json(req, HTTP_JSON_APPLY_FAILED) : http_send_json(req, HTTP_JSON_RESULT_OK);
+        send_ret = (ret != ESP_OK) ? http_send_json(req, HTTP_JSON_APPLY_FAILED)
+                                   : http_send_json(req, HTTP_JSON_RESULT_OK);
         goto post_response;
     }
 
@@ -638,13 +764,25 @@ static esp_err_t http_profiles_delete(httpd_req_t *req)
     char query[256] = {0};
     httpd_req_get_url_query_str(req, query, sizeof(query));
 
-    char ssid[33] = {0};
+    char ssid_raw[HTTP_SSID_QUERY_MAX_LEN] = {0};
+    char ssid[ESP_WIFI_SERVICE_PROFILE_SSID_MAX_LEN + 1] = {0};
+    char index_str[HTTP_MAX_INDEX_QUERY_LEN] = {0};
     esp_err_t ret = ESP_ERR_INVALID_ARG;
-    if (httpd_query_key_value(query, "ssid", ssid, sizeof(ssid)) == ESP_OK) {
+    if (httpd_query_key_value(query, "ssid", ssid_raw, sizeof(ssid_raw)) == ESP_OK) {
+        if (!http_url_decode(ssid_raw, ssid, sizeof(ssid)) || ssid[0] == '\0') {
+            ESP_LOGW(TAG, "HTTP DELETE profiles failed: ssid is malformed, empty or longer than %d bytes",
+                     ESP_WIFI_SERVICE_PROFILE_SSID_MAX_LEN);
+            return http_send_status_json(req, HTTP_STATUS_400, HTTP_JSON_RESULT_FAILED);
+        }
         ret = esp_wifi_service_profile_mgr_delete(prov->cfg.profile_manager, ssid);
+    } else if (httpd_query_key_value(query, "index", index_str, sizeof(index_str)) == ESP_OK) {
+        ret = http_profile_ssid_by_index(prov, index_str, ssid, sizeof(ssid));
+        if (ret == ESP_OK) {
+            ret = esp_wifi_service_profile_mgr_delete(prov->cfg.profile_manager, ssid);
+        }
     }
     if (ret != ESP_OK) {
-        ESP_LOGW(TAG, "HTTP DELETE profiles failed: err=%s, query='%s'", esp_err_to_name(ret), query);
+        ESP_LOGW(TAG, "HTTP DELETE profiles failed: err=%s", esp_err_to_name(ret));
         return http_send_status_json(req, HTTP_STATUS_400, HTTP_JSON_RESULT_FAILED);
     }
     return http_send_json(req, HTTP_JSON_RESULT_OK);
@@ -672,18 +810,23 @@ static esp_err_t http_profiles_enabled_post(httpd_req_t *req)
         ESP_LOGW(TAG, "HTTP set profile enabled failed: profile manager not set");
         return http_send_status_json(req, HTTP_STATUS_404, HTTP_JSON_RESULT_FAILED);
     }
+    if (!http_req_is_json(req)) {
+        ESP_LOGW(TAG, "HTTP set profile enabled failed: content-type must be application/json");
+        return http_send_status_json(req, HTTP_STATUS_400, HTTP_JSON_RESULT_FAILED);
+    }
     if (req->content_len == 0 || req->content_len > HTTP_MAX_JSON_BODY_LEN) {
         ESP_LOGW(TAG, "HTTP set profile enabled failed: body too large len=%u", (unsigned)req->content_len);
         return http_send_status_json(req, HTTP_STATUS_413, HTTP_JSON_RESULT_FAILED);
     }
-    char *body = heap_caps_calloc_prefer(1, req->content_len + 1, 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_DEFAULT);
+    char *body =
+        heap_caps_calloc_prefer(1, req->content_len + 1, 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_DEFAULT);
     if (!body) {
         ESP_LOGE(TAG, "HTTP set profile enabled failed: no memory");
         return http_send_status_json(req, HTTP_STATUS_500, HTTP_JSON_RESULT_FAILED);
     }
-    int got = httpd_req_recv(req, body, req->content_len);
+    int got = http_recv_full_body(req, body, req->content_len);
     if (got <= 0) {
-        ESP_LOGW(TAG, "HTTP set profile enabled failed: invalid body got=%d", got);
+        ESP_LOGW(TAG, "HTTP set profile enabled failed: incomplete body got=%d", got);
         heap_caps_free(body);
         return http_send_status_json(req, HTTP_STATUS_400, HTTP_JSON_RESULT_FAILED);
     }
@@ -698,17 +841,18 @@ static esp_err_t http_profiles_enabled_post(httpd_req_t *req)
 
     cJSON *ssid_item = cJSON_GetObjectItemCaseSensitive(root, "ssid");
     cJSON *enabled_item = cJSON_GetObjectItemCaseSensitive(root, "enabled");
-    if (!cJSON_IsString(ssid_item) || !ssid_item->valuestring || ssid_item->valuestring[0] == '\0' || !cJSON_IsBool(enabled_item)) {
-        ESP_LOGW(TAG, "HTTP set profile enabled failed: parse body='%s'", body);
+    if (!cJSON_IsString(ssid_item) || !ssid_item->valuestring || ssid_item->valuestring[0] == '\0' ||
+        !cJSON_IsBool(enabled_item)) {
+        ESP_LOGW(TAG, "HTTP set profile enabled failed: missing ssid or enabled field");
         heap_caps_free(body);
         cJSON_Delete(root);
         return http_send_status_json(req, HTTP_STATUS_400, HTTP_JSON_RESULT_FAILED);
     }
     bool enabled = cJSON_IsTrue(enabled_item);
-    const char *ssid = ssid_item->valuestring;
+    esp_err_t ret =
+        esp_wifi_service_profile_mgr_set_enabled(prov->cfg.profile_manager, ssid_item->valuestring, enabled);
     heap_caps_free(body);
     cJSON_Delete(root);
-    esp_err_t ret = esp_wifi_service_profile_mgr_set_enabled(prov->cfg.profile_manager, ssid, enabled);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "HTTP set profile enabled failed: err=%s", esp_err_to_name(ret));
         return http_send_status_json(req, HTTP_STATUS_500, HTTP_JSON_RESULT_FAILED);
@@ -726,7 +870,8 @@ static cJSON *http_scan_result_build_json(wifi_prov_http_t *prov)
     if (prov->scan_lock && xSemaphoreTake(prov->scan_lock, pdMS_TO_TICKS(100)) == pdTRUE) {
         number = prov->ap_count;
         if (number > 0 && prov->ap_records) {
-            records = heap_caps_calloc_prefer(number, sizeof(wifi_ap_record_t), 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_DEFAULT);
+            records = heap_caps_calloc_prefer(number, sizeof(wifi_ap_record_t), 2,
+                                              MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_DEFAULT);
             if (records) {
                 memcpy(records, prov->ap_records, (size_t)number * sizeof(wifi_ap_record_t));
             }
@@ -819,31 +964,62 @@ static esp_err_t http_scan_result_get(httpd_req_t *req)
 
 static void http_stop_task(void *arg)
 {
-    http_stop_task_ctx_t *ctx = (http_stop_task_ctx_t *)arg;
-    vTaskDelay(pdMS_TO_TICKS(500));
-    if (ctx && ctx->prov) {
-        esp_wifi_service_prov_stop(&ctx->prov->base);
+    wifi_prov_http_t *prov = (wifi_prov_http_t *)arg;
+    ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(HTTP_STOP_TASK_DELAY_MS));
+    xSemaphoreTakeRecursive(prov->op_lock, portMAX_DELAY);
+    bool destroying = prov->destroying;
+    if (!destroying) {
+        esp_wifi_service_prov_stop(&prov->base);
+        ESP_LOGI(TAG, "HTTPD server stopped");
     }
-    heap_caps_free(ctx);
-    ESP_LOGI(TAG, "HTTPD server stopped");
+    taskENTER_CRITICAL(&prov->stop_lock);
+    prov->stop_task = NULL;
+    taskEXIT_CRITICAL(&prov->stop_lock);
+    xSemaphoreGiveRecursive(prov->op_lock);
+    if (destroying) {
+        xSemaphoreGive(prov->stop_task_done);
+    }
     vTaskDeleteWithCaps(NULL);
 }
 
 static esp_err_t http_stop_post(httpd_req_t *req)
 {
     wifi_prov_http_t *prov = (wifi_prov_http_t *)req->user_ctx;
-    http_stop_task_ctx_t *ctx = heap_caps_calloc_prefer(1, sizeof(*ctx), 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_DEFAULT);
-    if (!ctx) {
-        ESP_LOGE(TAG, "HTTP stop failed: no memory for stop task ctx");
+    /* httpd_stop waits for in-flight handlers, so a handler must never block on op_lock */
+    taskENTER_CRITICAL(&prov->stop_lock);
+    bool destroying = prov->destroying;
+    bool pending = (prov->stop_task != NULL);
+    taskEXIT_CRITICAL(&prov->stop_lock);
+    if (destroying) {
+        ESP_LOGW(TAG, "HTTP stop rejected: agent is being destroyed");
         return http_send_json(req, HTTP_JSON_RESULT_FAILED);
     }
-    ctx->prov = prov;
-    if (xTaskCreateWithCaps(http_stop_task, "esp_wifi_service_prov_base_stop", 5120, ctx, tskIDLE_PRIORITY + 1, NULL,
-                            ESP_WIFI_SERVICE_TASK_STACK_CAPS) != pdPASS) {
+    if (pending) {
+        ESP_LOGW(TAG, "HTTP stop ignored: a stop task is already pending");
+        return http_send_json(req, HTTP_JSON_RESULT_OK);
+    }
+
+    const esp_service_thread_cfg_t stop_defaults = {
+        .stack_size = HTTP_STOP_TASK_STACK_SIZE,
+        .priority = HTTP_STOP_TASK_PRIORITY,
+        .core_id = ESP_SERVICE_THREAD_CORE_NO_AFFINITY,
+        .is_ext = true,
+    };
+    esp_service_thread_cfg_t stop_cfg;
+    esp_wifi_service_thread_cfg_get(prov->base.name, ESP_WIFI_SERVICE_SCHED_TASK_HTTP_STOP, &stop_defaults, &stop_cfg);
+
+    TaskHandle_t stop_task = NULL;
+    BaseType_t stop_core = (stop_cfg.core_id < 0) ? tskNO_AFFINITY : stop_cfg.core_id;
+    UBaseType_t stop_caps = stop_cfg.is_ext ? ESP_WIFI_SERVICE_TASK_STACK_CAPS : ESP_WIFI_SERVICE_INTERNAL_CAPS;
+    if (xTaskCreatePinnedToCoreWithCaps(http_stop_task, ESP_WIFI_SERVICE_SCHED_TASK_HTTP_STOP,
+                                        stop_cfg.stack_size, prov, stop_cfg.priority, &stop_task, stop_core,
+                                        stop_caps) != pdPASS) {
         ESP_LOGE(TAG, "HTTP stop failed: create stop task failed");
-        heap_caps_free(ctx);
         return http_send_json(req, HTTP_JSON_RESULT_FAILED);
     }
+    taskENTER_CRITICAL(&prov->stop_lock);
+    prov->stop_task = stop_task;
+    taskEXIT_CRITICAL(&prov->stop_lock);
     ESP_LOGI(TAG, "HTTP stop accepted: async stop task created");
     return http_send_json(req, HTTP_JSON_RESULT_OK);
 }
@@ -892,6 +1068,14 @@ static void http_close_all_sessions(wifi_prov_http_t *prov)
     }
 }
 
+static bool http_stop_in_flight(wifi_prov_http_t *prov)
+{
+    taskENTER_CRITICAL(&prov->stop_lock);
+    bool pending = (prov->stop_task != NULL);
+    taskEXIT_CRITICAL(&prov->stop_lock);
+    return pending;
+}
+
 static void http_on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
     wifi_prov_http_t *prov = (wifi_prov_http_t *)arg;
@@ -901,7 +1085,7 @@ static void http_on_wifi_event(void *arg, esp_event_base_t base, int32_t id, voi
     switch (id) {
         case WIFI_EVENT_AP_STACONNECTED: {
             uint32_t prev = prov->ap_sta_count++;
-            if (prev == 0) {
+            if (prev == 0 && !http_stop_in_flight(prov)) {
                 prov->peer_connected = true;
                 esp_wifi_service_scan_remove_cb(prov->base.scan_agent, wifi_prov_http_scan_done);
                 esp_wifi_service_prov_dispatch_event(&prov->base, ESP_WIFI_SERVICE_PROV_EVT_PEER_CONNECTED, NULL);
@@ -909,7 +1093,8 @@ static void http_on_wifi_event(void *arg, esp_event_base_t base, int32_t id, voi
             return;
         }
         case WIFI_EVENT_AP_STADISCONNECTED:
-            if (prov->ap_sta_count > 0 && --prov->ap_sta_count == 0) {
+            /* A dispatch here can block on op_lock while the stop task waits for the event loop mutex */
+            if (prov->ap_sta_count > 0 && --prov->ap_sta_count == 0 && !http_stop_in_flight(prov)) {
                 prov->peer_connected = false;
                 esp_wifi_service_prov_dispatch_event(&prov->base, ESP_WIFI_SERVICE_PROV_EVT_PEER_DISCONNECTED, NULL);
                 http_close_all_sessions(prov);
@@ -1031,7 +1216,8 @@ static esp_err_t wifi_prov_http_register_routes(wifi_prov_http_t *prov)
         if (i == 0) {
             route.uri = web_ui_path;
         }
-        ESP_RETURN_ON_ERROR(httpd_register_uri_handler(prov->server, &route), TAG, "Register route failed: %s", route.uri);
+        ESP_RETURN_ON_ERROR(httpd_register_uri_handler(prov->server, &route), TAG, "Register route failed: %s",
+                            route.uri);
     }
 
     for (size_t i = 0; i < sizeof(s_http_captive_route_table) / sizeof(s_http_captive_route_table[0]); ++i) {
@@ -1047,16 +1233,15 @@ static esp_err_t wifi_prov_http_register_routes(wifi_prov_http_t *prov)
     return ESP_OK;
 }
 
-static esp_err_t wifi_prov_http_start(esp_wifi_service_prov_t base)
+static esp_err_t wifi_prov_http_start_locked(wifi_prov_http_t *prov)
 {
     esp_err_t ret = ESP_OK;
-    wifi_prov_http_t *prov = (wifi_prov_http_t *)base;
     if (prov->started) {
         ESP_LOGW(TAG, "HTTP agent already started");
         return ESP_OK;
     }
 
-    ret = wifi_prov_softap_start(&prov->cfg.softap);
+    ret = wifi_prov_softap_start(&prov->cfg.softap, prov->base.name);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "HTTP start failed: softap setup err=%s", esp_err_to_name(ret));
         return ret;
@@ -1068,9 +1253,27 @@ static esp_err_t wifi_prov_http_start(esp_wifi_service_prov_t base)
         return ret;
     }
 
+    const esp_service_thread_cfg_t httpd_defaults = {
+        .stack_size = HTTPD_TASK_STACK_SIZE,
+        .priority = HTTPD_TASK_PRIORITY,
+        .core_id = ESP_SERVICE_THREAD_CORE_NO_AFFINITY,
+        .is_ext = false,
+    };
+    esp_service_thread_cfg_t httpd_thread;
+    esp_wifi_service_thread_cfg_get(prov->base.name, ESP_WIFI_SERVICE_SCHED_TASK_HTTPD, &httpd_defaults, &httpd_thread);
+
     httpd_config_t httpd_cfg = HTTPD_DEFAULT_CONFIG();
     httpd_cfg.uri_match_fn = httpd_uri_match_wildcard;
-    httpd_cfg.stack_size = 8192;
+    httpd_cfg.stack_size = httpd_thread.stack_size;
+    if (httpd_cfg.stack_size > UINT16_MAX) {
+        /* httpd_os_thread_create() of ESP-IDF takes the server stack size as a uint16_t */
+        ESP_LOGW(TAG, "HTTP server stack size clamped: httpd takes at most %u bytes, got %u", (unsigned)UINT16_MAX,
+                 (unsigned)httpd_thread.stack_size);
+        httpd_cfg.stack_size = UINT16_MAX;
+    }
+    httpd_cfg.task_priority = httpd_thread.priority;
+    httpd_cfg.core_id = (httpd_thread.core_id < 0) ? tskNO_AFFINITY : httpd_thread.core_id;
+    httpd_cfg.task_caps = httpd_thread.is_ext ? ESP_WIFI_SERVICE_TASK_STACK_CAPS : ESP_WIFI_SERVICE_INTERNAL_CAPS;
     httpd_cfg.max_uri_handlers = 48;
     if (prov->cfg.port != 0) {
         httpd_cfg.server_port = prov->cfg.port;
@@ -1105,31 +1308,49 @@ static esp_err_t wifi_prov_http_start(esp_wifi_service_prov_t base)
     return ESP_OK;
 }
 
-static esp_err_t wifi_prov_http_stop(esp_wifi_service_prov_t base)
+static esp_err_t wifi_prov_http_start(esp_wifi_service_prov_t base)
 {
     wifi_prov_http_t *prov = (wifi_prov_http_t *)base;
+    xSemaphoreTakeRecursive(prov->op_lock, portMAX_DELAY);
+    esp_err_t ret = wifi_prov_http_start_locked(prov);
+    xSemaphoreGiveRecursive(prov->op_lock);
+    return ret;
+}
+
+static esp_err_t wifi_prov_http_stop_locked(wifi_prov_http_t *prov)
+{
     ESP_LOGI(TAG, "HTTP agent stop requested");
     if (!prov->started) {
         ESP_LOGW(TAG, "HTTP agent already stopped");
         return ESP_OK;
     }
+    prov->started = false;
 
     if (prov->server) {
         ESP_LOGI(TAG, "HTTP stop: stopping http server");
         httpd_stop(prov->server);
         prov->server = NULL;
     }
-    if (prov->peer_connected) {
-        prov->peer_connected = false;
-        esp_wifi_service_prov_dispatch_event(&prov->base, ESP_WIFI_SERVICE_PROV_EVT_PEER_DISCONNECTED, NULL);
-    }
+    bool peer_connected = prov->peer_connected;
+    prov->peer_connected = false;
     wifi_prov_http_runtime_deinit(prov);
     wifi_prov_softap_stop();
     prov->ap_sta_count = 0;
-    prov->started = false;
+    if (peer_connected) {
+        esp_wifi_service_prov_dispatch_event(&prov->base, ESP_WIFI_SERVICE_PROV_EVT_PEER_DISCONNECTED, NULL);
+    }
     esp_wifi_service_prov_dispatch_event(&prov->base, ESP_WIFI_SERVICE_PROV_EVT_STOPPED, NULL);
     ESP_LOGI(TAG, "HTTP agent stopped");
     return ESP_OK;
+}
+
+static esp_err_t wifi_prov_http_stop(esp_wifi_service_prov_t base)
+{
+    wifi_prov_http_t *prov = (wifi_prov_http_t *)base;
+    xSemaphoreTakeRecursive(prov->op_lock, portMAX_DELAY);
+    esp_err_t ret = wifi_prov_http_stop_locked(prov);
+    xSemaphoreGiveRecursive(prov->op_lock);
+    return ret;
 }
 
 static esp_err_t wifi_prov_http_send(esp_wifi_service_prov_t base, const uint8_t *data, uint32_t data_len)
@@ -1139,14 +1360,29 @@ static esp_err_t wifi_prov_http_send(esp_wifi_service_prov_t base, const uint8_t
     return ESP_ERR_NOT_SUPPORTED;
 }
 
-esp_err_t esp_wifi_service_prov_http_create(const esp_wifi_service_prov_http_config_t *config, esp_wifi_service_prov_t *out_prov)
+esp_err_t esp_wifi_service_prov_http_create(const esp_wifi_service_prov_http_config_t *config,
+                                            esp_wifi_service_prov_t *out_prov)
 {
     ESP_RETURN_ON_FALSE(config && out_prov, ESP_ERR_INVALID_ARG, TAG, "Create failed: invalid args");
-    wifi_prov_http_cjson_init_hooks();
-    wifi_prov_http_t *prov = heap_caps_calloc_prefer(1, sizeof(*prov), 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_DEFAULT);
+    wifi_prov_http_t *prov =
+        heap_caps_calloc_prefer(1, sizeof(*prov), 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_DEFAULT);
     ESP_RETURN_ON_FALSE(prov, ESP_ERR_NO_MEM, TAG, "Create failed: no memory");
 
     prov->cfg = *config;
+    portMUX_INITIALIZE(&prov->stop_lock);
+    prov->op_lock = xSemaphoreCreateRecursiveMutexWithCaps(ESP_WIFI_SERVICE_CAPS);
+    if (!prov->op_lock) {
+        ESP_LOGE(TAG, "Create failed: no memory for start/stop lock");
+        heap_caps_free(prov);
+        return ESP_ERR_NO_MEM;
+    }
+    prov->stop_task_done = xSemaphoreCreateBinaryWithCaps(ESP_WIFI_SERVICE_CAPS);
+    if (!prov->stop_task_done) {
+        ESP_LOGE(TAG, "Create failed: no memory for stop task semaphore");
+        vSemaphoreDeleteWithCaps(prov->op_lock);
+        heap_caps_free(prov);
+        return ESP_ERR_NO_MEM;
+    }
     static const esp_wifi_service_prov_ops_t ops = {
         .start = wifi_prov_http_start,
         .stop = wifi_prov_http_stop,
@@ -1161,6 +1397,8 @@ esp_err_t esp_wifi_service_prov_http_create(const esp_wifi_service_prov_http_con
     };
     esp_err_t ret = esp_wifi_service_prov_init(&prov->base, &base_cfg);
     if (ret != ESP_OK) {
+        vSemaphoreDeleteWithCaps(prov->stop_task_done);
+        vSemaphoreDeleteWithCaps(prov->op_lock);
         heap_caps_free(prov);
         return ret;
     }
@@ -1175,8 +1413,23 @@ void esp_wifi_service_prov_http_destroy(esp_wifi_service_prov_t prov)
     }
     ESP_LOGI(TAG, "HTTP agent destroy requested");
     wifi_prov_http_t *http = (wifi_prov_http_t *)prov;
-    wifi_prov_http_stop(&http->base);
+    xSemaphoreTakeRecursive(http->op_lock, portMAX_DELAY);
+    taskENTER_CRITICAL(&http->stop_lock);
+    http->destroying = true;
+    taskEXIT_CRITICAL(&http->stop_lock);
+    wifi_prov_http_stop_locked(http);
+    taskENTER_CRITICAL(&http->stop_lock);
+    TaskHandle_t stop_task = http->stop_task;
+    http->stop_task = NULL;
+    taskEXIT_CRITICAL(&http->stop_lock);
     esp_wifi_service_prov_deinit(&http->base);
+    xSemaphoreGiveRecursive(http->op_lock);
+    if (stop_task) {
+        xTaskNotifyGive(stop_task);
+        xSemaphoreTake(http->stop_task_done, portMAX_DELAY);
+    }
+    vSemaphoreDeleteWithCaps(http->stop_task_done);
+    vSemaphoreDeleteWithCaps(http->op_lock);
     heap_caps_free(http);
     ESP_LOGI(TAG, "HTTP agent destroyed");
 }
