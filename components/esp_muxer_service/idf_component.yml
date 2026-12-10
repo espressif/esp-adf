@@ -3,7 +3,6 @@ description: ESP muxer sink service for muxing audio and video into a container 
 url: https://github.com/espressif/esp-adf/tree/master/components/esp_muxer_service
 documentation: "https://github.com/espressif/esp-adf/blob/master/components/esp_muxer_service/README.md"
 issues: "https://github.com/espressif/esp-adf/issues"
-license: "LicenseRef-Espressif-Modified-MIT"
 
 files:
   exclude:

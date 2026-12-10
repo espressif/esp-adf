@@ -16,7 +16,7 @@ The adapter owns the Coze WebSocket session only. Capture and player objects sta
 - Backend-native messages through `esp_llm_service_send_custom_data()`
 - Subtitles, server VAD, errors, and chat completion forwarded as `esp_llm_service` events
 - Audio AI features attached to the application capture: AEC, NS, VAD, and WakeNet
-- Wake-word policies: hold the uplink closed until the wake word, and auto interrupt on wake-up
+- Wake-up integration through `esp_llm_service`: cancel the reply on wake-up and keep the uplink closed until the wake word (application policy, see FAQ)
 - Video streams are rejected; the adapter advertises audio and text capabilities only
 
 ## Directory Structure
@@ -25,17 +25,16 @@ The adapter owns the Coze WebSocket session only. Capture and player objects sta
 esp_llm_coze/
 ├── include/esp_llm_coze.h   Typed configuration, DEFAULT macro, and esp_llm_coze_create()
 ├── src/                     Adapter implementation over esp_coze
-├── examples/coze_chat/      In-component chat example
-├── Kconfig                  Audio profile and wake-word policy options
+├── Kconfig                  Audio profile options
 └── agent.md                 Adapter implementation and review guide
 ```
 
 ## Quick Start
 
-The product example is [`adf_examples/ai_agent/esp_llm_coze_agent`](../../adf_examples/ai_agent/esp_llm_coze_agent). It keeps media ownership in the application and is the reference for wiring this adapter:
+The product example is [`adf_examples/ai_agent/esp_llm_coze_agent_app`](../../adf_examples/ai_agent/esp_llm_coze_agent_app). It keeps media ownership in the application and is the reference for wiring this adapter:
 
 ```bash
-cd adf_examples/ai_agent/esp_llm_coze_agent
+cd adf_examples/ai_agent/esp_llm_coze_agent_app
 idf.py set-target esp32s3
 idf.py bmgr -b esp32_s3_korvo_2_3
 idf.py menuconfig   # Wi-Fi plus Coze bot ID and access token
@@ -58,8 +57,6 @@ ESP_ERROR_CHECK(esp_llm_coze_create(&cfg, &llm));
 esp_service_start(ESP_SERVICE_BASE(llm));
 ```
 
-`examples/coze_chat` is a smaller in-component example that exercises the adapter without the full application media graph.
-
 ## Configuration
 
 `esp_llm_coze_create()` requires `bot_id` and `access_token` and rejects the call when either is empty. The remaining fields of `esp_llm_coze_cfg_t` are filled by `ESP_LLM_COZE_CFG_DEFAULT()`:
@@ -68,10 +65,10 @@ esp_service_start(ESP_SERVICE_BASE(llm));
 | --- | --- |
 | `bot_id` | Coze bot to talk to; required |
 | `access_token` | Coze access token; required |
-| `ws_base_url` | WebSocket endpoint; NULL keeps the default |
-| `conv_create_base_url` | Conversation-create REST endpoint; NULL keeps the default |
-| `user_id` | User identity reported to Coze; NULL keeps the adapter default |
-| `voice_id` | TTS voice; NULL keeps the bot default |
+| `ws_base_url` | WebSocket endpoint; NULL or empty keeps the default |
+| `conv_create_base_url` | Conversation-create REST endpoint; NULL or empty keeps the default |
+| `user_id` | User identity reported to Coze; NULL or empty is passed through to `esp_coze` |
+| `voice_id` | TTS voice; NULL or empty uses the adapter default voice `7426720361733144585`, not the bot voice |
 | `service` | Shared `esp_llm_service_cfg_t`: streams, audio AI, downlink callback, and name |
 
 Audio codec, sample rate, and bitrate come from `cfg.service.streams[]`, which the DEFAULT macro pre-fills from the Kconfig audio profile. After create, `esp_llm_service_get_stream_info()` returns the stored formats.
@@ -84,15 +81,16 @@ Component Kconfig lives under `ESP LLM Coze`:
 | `ESP_LLM_COZE_DOWNLINK_BITRATE` | 16000 bit/s, used when the codec is OPUS |
 | `ESP_LLM_COZE_DOWNLINK_FRAME_SIZE_MS` | 60 ms |
 | `ESP_LLM_COZE_VAD_MODE` | Fast silence detection |
-| `ESP_LLM_COZE_GATE_UPLINK_UNTIL_WAKEUP` | Disabled |
-| `ESP_LLM_COZE_AUTO_INTERRUPT_ON_WAKEUP` | Disabled |
 
 ## Notes
 
 - Video streams are not supported. Enabling `VIDEO_UP` or `VIDEO_DN` in `cfg.service.streams[]` makes create fail with `ESP_ERR_NOT_SUPPORTED`.
 - Link every uplink before `esp_service_start()`; linking a running service returns `ESP_ERR_INVALID_STATE`.
 - Start the player before the LLM and the capture after it, so the AFE sidecar can attach. Stop in reverse.
-- WebSocket connect publishes `ESP_LLM_EVENT_CONNECTED` and then `ESP_LLM_EVENT_MEDIA_READY`. Wait for media-ready before treating the session as usable.
+- WebSocket connect publishes `ESP_LLM_EVENT_CONNECTED`; `ESP_LLM_EVENT_MEDIA_READY` always follows once both `CONNECTED` and the initial session configuration (`chat.update`) have completed. Wait for media-ready, and for the start call to return, before sending.
+- A dropped connection or a server close publishes `ESP_LLM_EVENT_DISCONNECTED`. The WebSocket may reconnect on its own and report `CONNECTED` again (without re-emitting `MEDIA_READY`); whether `chat.update` is resent automatically on reconnect is handled by `esp_coze` (stop and start the service if session configuration must be explicitly restored).
+- Adapter events are produced on the Coze WebSocket task; callback subscribers run there synchronously. Keep handlers short and do not stop or destroy the service from them (the adapter returns `ESP_ERR_INVALID_STATE`).
+- A reply that ends normally reports `ESP_LLM_EVENT_FINISHED` with an empty payload (`payload == NULL`, `payload_len == 0`); a reply canceled by voice barge-in or `esp_llm_service_cancel_response()` reports `ESP_LLM_EVENT_FINISHED` with text payload `"CHAT_CANCELED"` (`payload_type = ESP_LLM_EVENT_PAYLOAD_TYPE_TEXT`, `payload_len = strlen("CHAT_CANCELED")`) when the server confirms it (`esp_llm_event_dispatch()` clears `backend_event_name` on common events). Either way the downlink gets EOS and the next reply starts with a KEY frame.
 - Downlink TTS is written through the service downlink path, so a player must be linked to `AUDIO_DN` for audio to be heard.
 - Empty strings passed to `esp_llm_service_send_text()` or `send_custom_data()` return `ESP_ERR_INVALID_ARG`.
 - The access token is a credential. Keep it out of committed defaults in product builds.
@@ -123,7 +121,7 @@ Downlink TTS travels through the service downlink provider. Link a player to `ES
 
 **How does the wake word stop the microphone from streaming?**
 
-The adapter does not gate the uplink on its own. The application calls `esp_llm_service_enable_uplink_track(llm, ESP_MEDIA_TRACK_TYPE_AUDIO, false)` after create and reopens it from the wake-up event; `ESP_LLM_COZE_GATE_UPLINK_UNTIL_WAKEUP` documents that policy for the examples.
+The adapter does not gate the uplink on its own. The application calls `esp_llm_service_enable_uplink_track(llm, ESP_MEDIA_TRACK_TYPE_AUDIO, false)` after create and reopens it from the wake-up event. There is no Kconfig option for this policy.
 
 ## Technical Support
 

@@ -1,6 +1,5 @@
 version: "1.0.0-beta1"
 description: ADF capture service with video and audio capture support
-license: "LicenseRef-Espressif-Modified-MIT"
 url: https://github.com/espressif/esp-adf/tree/master/components/esp_capture_service
 documentation: "https://github.com/espressif/esp-adf/blob/master/components/esp_capture_service/README.md"
 issues: "https://github.com/espressif/esp-adf/issues"
