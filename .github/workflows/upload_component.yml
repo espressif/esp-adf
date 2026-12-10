@@ -33,6 +33,7 @@ jobs:
             components/esp_video_capture_service;
             components/esp_player_service;
             components/esp_audio_player_service;
+            components/esp_lite_audio_service;
             components/esp_video_player_service;
             components/esp_rtmp_service;
             components/esp_rtsp_service;
@@ -47,6 +48,7 @@ jobs:
             components/esp_compact_font;
             components/esp_bt_hub;
             components/esp_bt_pan;
+            components/esp_llm_xiaozhi;
             adf_examples;
           namespace: "espressif"
           api_token: ${{ secrets.IDF_COMPONENT_API_TOKEN }}

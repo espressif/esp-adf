@@ -1,0 +1,67 @@
+menu "Xiaozhi Lite application"
+    config XIAOZHI_LITE_DISPLAY
+        bool "Show XiaoZhi emotions, status and dialogue on the board LCD"
+        default y
+
+    config XIAOZHI_LITE_BOOT_BUTTON
+        bool "Enable board BOOT button for conversation / startup provisioning"
+        default y
+
+    config XIAOZHI_LITE_BOOT_DEVICE
+        string "Board manager BOOT button device"
+        default "gpio_button_boot"
+        depends on XIAOZHI_LITE_BOOT_BUTTON
+
+    config XIAOZHI_LITE_WAKEWORD
+        bool "Enable ai_audio WakeNet"
+        default y
+        depends on ESP_LITE_AUDIO_WAKEWORD
+
+    config XIAOZHI_LITE_WAKE_PHRASE
+        string "Wake phrase reported to the server"
+        default "你好小智"
+
+    config XIAOZHI_LITE_VOLUME
+        int "Output volume (%)"
+        range 0 100
+        default 70
+
+    config XIAOZHI_LITE_INPUT_GAIN
+        int "Microphone input gain (dB)"
+        range 0 42
+        default 30
+
+    config XIAOZHI_LITE_WIFI_SSID
+        string "Wi-Fi SSID (empty uses saved profiles / provisioning)"
+        default ""
+
+    config XIAOZHI_LITE_WIFI_PASSWORD
+        string "Wi-Fi password"
+        default ""
+
+    config XIAOZHI_LITE_HTTP_PROV
+        bool "Enable first-boot SoftAP HTTP provisioning"
+        default y
+        depends on WIFI_SERVICE_PROV_HTTP_ENABLE
+
+    config XIAOZHI_LITE_OTA
+        bool "Install firmware offered by the activation server"
+        default y
+        depends on MBEDTLS_SSL_IN_CONTENT_LEN >= 16384
+        depends on MBEDTLS_CERTIFICATE_BUNDLE
+        select OTA_ENABLE_ROLLBACK
+        help
+            Enabled by default so the example flashes firmware provided by the
+            activation server (or MCP upgrade tool) using esp_ota_service with its
+            HTTP source and application target. Disable this option when the server
+            offers firmware built for a different board or example. Confirmation and
+            download run before capture.
+
+    comment "Firmware installation requires the certificate bundle and a 16 KiB TLS receive limit"
+        depends on MBEDTLS_SSL_IN_CONTENT_LEN < 16384 || !MBEDTLS_CERTIFICATE_BUNDLE
+
+    config XIAOZHI_LITE_RUN_SECONDS
+        int "Run duration (0 = forever)"
+        range 0 86400
+        default 0
+endmenu

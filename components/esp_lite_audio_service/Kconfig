@@ -1,0 +1,8 @@
+menu "ESP Lite Audio Service"
+    config ESP_LITE_AUDIO_WAKEWORD
+        bool "Enable ai_audio WakeNet frontend"
+        default y
+        help
+            Run the GMF ai_audio WakeNet element directly from the record task.
+            No GMF pipeline or extra WakeNet task is created.
+endmenu

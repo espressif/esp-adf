@@ -1,0 +1,27 @@
+dependencies:
+  idf: ">=5.5.2"
+  espressif/esp_llm_xiaozhi:
+    version: "~1.0.0-beta1"
+    override_path: "../../../../components/esp_llm_xiaozhi"
+  espressif/esp_service:
+    version: "~1.0.0-beta1"
+    override_path: "../../../../components/esp_service"
+  espressif/esp_media_service:
+    version: "~1.0.0-beta1"
+    override_path: "../../../../components/esp_media_service"
+  espressif/esp_lite_audio_service:
+    version: "~1.0.0-beta1"
+    override_path: "../../../../components/esp_lite_audio_service"
+  espressif/esp_wifi_service:
+    version: "~1.0.0-beta1"
+    override_path: "../../../../components/esp_wifi_service"
+  espressif/esp_ota_service:
+    version: "*"
+    override_path: "../../../../components/esp_ota_service"
+  espressif/esp_board_manager: "*"
+  espressif/esp_xiaozhi: "^0.2.0"
+  espressif/mcp-c-sdk: "^2.2.0"
+  espressif/esp_extractor: "^1.0"
+  espressif/esp_lvgl_adapter: "*"
+  lvgl/lvgl: "^9.0"
+  78/xiaozhi-fonts: "~1.6.0"

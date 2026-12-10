@@ -23,6 +23,16 @@ EXAMPLES:
         - ESP32_S3_KORVO2_V3: v5.5-${LATEST_IDF_VERSION}
       esp32p4:
         - ESP32_P4_FUNCTION_EV: v5.5-${LATEST_IDF_VERSION}
+  - app_dir: adf_examples/ai_agent/esp_llm_xiaozhi_agent_app
+    board:
+      esp32s3:
+        - ESP32_S3_KORVO2_V3: v5.5-${LATEST_IDF_VERSION}
+      esp32p4:
+        - ESP32_P4_FUNCTION_EV: v5.5-${LATEST_IDF_VERSION}
+  - app_dir: adf_examples/ai_agent/esp_llm_xiaozhi_lite_app
+    board:
+      esp32c3:
+        - ESP32_C3_LYRA_V2: v5.5-${LATEST_IDF_VERSION}
   - app_dir: adf_examples/checks/esp_audio_analyzer_app
     board:
       esp32s3:
@@ -181,6 +191,12 @@ EXAMPLES:
     board:
       esp32:
         - ESP_LYRAT_MINI_V1_1: ">=6.2"
+  - app_dir: components/esp_llm_xiaozhi/examples/xiaozhi_voice_chat
+    board:
+      esp32s3:
+        - ESP32_S3_KORVO2_V3: v5.5-${LATEST_IDF_VERSION}
+      esp32p4:
+        - ESP32_P4_FUNCTION_EV: v5.5-${LATEST_IDF_VERSION}
 
 TEST_APPS:
   - app_dir: components/esp_codec_dev/test_apps/codec_dev_test
@@ -293,4 +309,16 @@ TEST_APPS:
     board:
       esp32:
         - ESP_LYRAT_MINI_V1_1: ">=6.2"
+  - app_dir: components/esp_lite_audio_service/test_apps
+    board:
+      esp32s3:
+        - ESP32_S3_KORVO2_V3: v5.5-${LATEST_IDF_VERSION}
+      esp32p4:
+        - ESP32_P4_FUNCTION_EV: v5.5-${LATEST_IDF_VERSION}
+  - app_dir: components/esp_llm_xiaozhi/test_apps
+    board:
+      esp32s3:
+        - ESP32_S3_KORVO2_V3: v5.5-${LATEST_IDF_VERSION}
+      esp32p4:
+        - ESP32_P4_FUNCTION_EV: v5.5-${LATEST_IDF_VERSION}
 

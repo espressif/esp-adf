@@ -1,0 +1,39 @@
+version: "1.0.0-beta1"
+description: Lightweight duplex audio capture and playback service with a shared codec worker
+url: https://github.com/espressif/esp-adf/tree/master/components/esp_lite_audio_service
+documentation: "https://github.com/espressif/esp-adf/blob/master/components/esp_lite_audio_service/README.md"
+issues: https://github.com/espressif/esp-adf/issues
+files:
+  exclude:
+    - "test_apps/**/*"
+dependencies:
+  idf: ">=5.5.2"
+  espressif/esp_service:
+    version: "~1.0.0-beta1"
+    override_path: "../esp_service"
+    require: public
+  espressif/esp_media_service:
+    version: "~1.0.0-beta1"
+    override_path: "../esp_media_service"
+    require: public
+  espressif/gmf_core:
+    version: "~1.2"
+    require: private
+  espressif/gmf_ai_audio:
+    version: "~1.2"
+    require: private
+  espressif/esp_audio_codec:
+    version: "~2.7"
+    require: public
+  espressif/esp_audio_effects:
+    version: "~1.4"
+    require: private
+  espressif/esp_extractor:
+    version: "^1.0"
+    require: private
+  espressif/esp_codec_dev:
+    version: "^2.0.0-beta4"
+    require: private
+  espressif/esp_board_manager:
+    version: "*"
+    require: private

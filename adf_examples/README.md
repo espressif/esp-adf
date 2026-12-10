@@ -12,6 +12,8 @@ This directory contains multimedia example projects for ESP platforms, including
 | ESP LLM Coze Agent | [ai_agent/esp_llm_coze_agent](./ai_agent/esp_llm_coze_agent) | Coze WebSocket duplex voice chat via `esp_llm_coze`; audio-only. |
 | ESP LLM Volc Agent | [ai_agent/esp_llm_volc_agent](./ai_agent/esp_llm_volc_agent) | Volcengine conversational AI voice chat via `esp_llm_volc`; audio-only; supports ESP32-S3, ESP32-S31, and ESP32-P4. |
 | ESP LLM Tongyi Agent | [ai_agent/esp_llm_tongyi_agent](./ai_agent/esp_llm_tongyi_agent) | Tongyi (DashScope) WebSocket voice chat with optional vision mode via `esp_llm_tongyi`. |
+| ESP LLM Xiaozhi Agent | [ai_agent/esp_llm_xiaozhi_agent_app](./ai_agent/esp_llm_xiaozhi_agent_app) | Xiaozhi voice conversation on ESP32-S3 after Wi-Fi provisioning and device activation. |
+| ESP LLM Xiaozhi Lite | [ai_agent/esp_llm_xiaozhi_lite_app](./ai_agent/esp_llm_xiaozhi_lite_app) | Xiaozhi voice conversation for ESP32-C3, C5, and C6 through `esp_lite_audio_service`. |
 | ESP Audio Analyzer APP | [checks/esp_audio_analyzer_app](./checks/esp_audio_analyzer_app) | Example to comprehensively test microphone, speaker, and AEC functionality using ESP Audio Analyzer. |
 | Services Hub | [services_hub](./services_hub) | Multi-service orchestration example integrating Wi-Fi, OTA, CLI, and button services via `adf_event_hub` and `esp_service_manager`, with optional MCP integration. |
 | AV Record Live Display | [recorder/av_record_live_display](./recorder/av_record_live_display) | AV capture with MP4 recording to microSD and live LCD preview via `esp_capture`, encoders, and `mp4_muxer` on ESP32S3, ESP32S31 and ESP32P4. |

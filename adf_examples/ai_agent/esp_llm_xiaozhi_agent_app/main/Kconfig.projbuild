@@ -1,0 +1,72 @@
+menu "Xiaozhi LLM agent application"
+
+    config XIAOZHI_WAKE_WORD
+        string "Wake word reported to Xiaozhi server"
+        default "你好小智"
+
+    menu "Audio front-end features"
+
+        config XIAOZHI_AUDIO_VAD
+            bool "Enable voice activity detection"
+            default y
+
+        config XIAOZHI_AUDIO_WN
+            bool "Enable WakeNet wake-up"
+            default y
+            help
+                When enabled, uplink stays closed until wake word. After the audio
+                channel opens, plays popup.ogg like xiaozhi-esp32 (not lai_lo.mp3).
+
+    endmenu
+
+    config XIAOZHI_OUTPUT_VOLUME
+        int "Audio output volume"
+        default 70
+        range 0 100
+        help
+            Same default as xiaozhi-esp32 audio codec (70).
+
+    menu "Wi-Fi"
+
+        config XIAOZHI_WIFI_HTTP_PROV
+            bool "Enable HTTP SoftAP provisioning"
+            default y
+            depends on WIFI_SERVICE_PROV_HTTP_ENABLE
+            help
+                On first boot (no profile in NVS), start SoftAP + HTTP provisioning.
+                After credentials are saved, esp_wifi_service loads them from NVS on
+                the next boot and connects without provisioning.
+
+        config XIAOZHI_WIFI_SSID
+            string "Optional fixed STA SSID (development only)"
+            default ""
+            help
+                Leave empty for normal use: connect using profiles in NVS, or provision
+                via SoftAP when no profile exists. Set only to skip provisioning in lab.
+
+        config XIAOZHI_WIFI_PASSWORD
+            string "Password for optional fixed STA SSID"
+            default ""
+            help
+                Used only when XIAOZHI_WIFI_SSID is non-empty.
+
+    endmenu
+
+    config XIAOZHI_RUN_TIME_SEC
+        int "Run time before shutdown (0 = forever)"
+        default 0
+        range 0 86400
+
+    menu "Camera"
+        config XIAOZHI_ENABLE_CAMERA
+            bool "Enable camera"
+            depends on ESP_BOARD_DEV_CAMERA_SUPPORT
+            default y
+            help
+                Register self.camera.take_photo and capture one JPEG.
+                Xiaozhi enables the camera when the board implements GetCamera().
+                This is that switch for the agent app. Boards without a camera
+                device cannot turn it on.
+    endmenu
+
+endmenu

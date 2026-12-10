@@ -1,0 +1,13 @@
+# Local example component; use the source directory directly in another ESP-IDF project.
+dependencies:
+  idf: ">=5.5"
+  espressif/esp_board_manager: "*"
+  espressif/esp_efc_codec: "^1.0"
+  espressif/esp_extractor: "^1.0"
+  espressif/esp_jpeg: "^1.3"
+  espressif/esp_lvgl_adapter:
+    version: "*"
+  lvgl/lvgl:
+    version: "^9.0"
+  78/xiaozhi-fonts:
+    version: "~1.6.0"

@@ -1,0 +1,31 @@
+menu "Xiaozhi display"
+
+    choice XIAOZHI_APP_DISPLAY_SCREEN
+        prompt "Screen"
+        default XIAOZHI_APP_DISPLAY_TEXT
+        help
+            Select the built-in LCD backend. With text and picture only are
+            mutually exclusive at build time. Custom backends can also be
+            supplied at runtime via xiaozhi_app_display_cfg_t.custom_ops.
+
+        config XIAOZHI_APP_DISPLAY_TEXT
+            bool "With text (LVGL)"
+            help
+                Status, sentence, and animated face on one LVGL screen.
+
+        config XIAOZHI_APP_DISPLAY_PICTURE
+            bool "Picture only (direct LCD)"
+            help
+                Draw the face directly as RGB565 via esp_lcd. Status is logged
+                and sentences are ignored. LVGL is not linked.
+
+    endchoice
+
+    config XIAOZHI_APP_DISPLAY_EFC
+        bool "Play EFC emotion clips"
+        default y
+        help
+            Decode EFC clips. Disable to show fallback text on the with-text
+            screen or skip EFC rows in picture-only mode.
+
+endmenu

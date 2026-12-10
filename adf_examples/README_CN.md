@@ -12,6 +12,8 @@
 | ESP LLM 扣子智能体 | [ai_agent/esp_llm_coze_agent](./ai_agent/esp_llm_coze_agent) | 基于 `esp_llm_coze` 的 Coze WebSocket 双向语音对话；仅音频。 |
 | ESP LLM 火山智能体 | [ai_agent/esp_llm_volc_agent](./ai_agent/esp_llm_volc_agent) | 基于 `esp_llm_volc` 的火山引擎对话式 AI 语音对话；仅音频；支持 ESP32-S3、ESP32-S31 和 ESP32-P4。 |
 | ESP LLM 通义智能体 | [ai_agent/esp_llm_tongyi_agent](./ai_agent/esp_llm_tongyi_agent) | 基于 `esp_llm_tongyi` 的通义（DashScope）WebSocket 语音对话，可选视觉模式。 |
+| ESP LLM 小智智能体 | [ai_agent/esp_llm_xiaozhi_agent_app](./ai_agent/esp_llm_xiaozhi_agent_app) | 基于 `esp_llm_xiaozhi` 的小智语音对话，完成 Wi-Fi 配网和设备激活后开始会话；支持 ESP32-S3。 |
+| ESP LLM 小智精简版 | [ai_agent/esp_llm_xiaozhi_lite_app](./ai_agent/esp_llm_xiaozhi_lite_app) | 基于 `esp_lite_audio_service` 的小智语音对话，支持 ESP32-C3、C5 和 C6。 |
 | ESP 音频分析工具示例 | [checks/esp_audio_analyzer_app](./checks/esp_audio_analyzer_app) | 基于 ESP 音频分析工具全面测试麦克风、扬声器及 AEC 功能的示例。 |
 | 服务中枢综合示例 | [services_hub](./services_hub) | 通过 `adf_event_hub` 与 `esp_service_manager` 集成 Wi-Fi、OTA、CLI 与按键服务的多服务编排示例，可选支持 MCP。 |
 | 音视频录制与实时显示 | [recorder/av_record_live_display](./recorder/av_record_live_display) | 基于 `esp_capture` 的音视频采集、MP4 录制与 LCD 实时显示示例，支持 ESP32S3、ESP32S31 和 ESP32P4。 |

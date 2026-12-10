@@ -1,0 +1,10 @@
+dependencies:
+  espressif/esp_llm_xiaozhi:
+    require: public
+    version: "*"
+    override_path: "../.."
+  espressif/cjson:
+    require: private
+    version: "^1.7.19"
+    rules:
+      - if: "idf_version >=6.0"

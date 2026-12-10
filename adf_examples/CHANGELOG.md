@@ -1,10 +1,12 @@
 # Changelog
 
-## unreleased
+## v1.0.0-beta1
 
 ### Features
 
 - Added `vision/led_vision` for camera color sampling and WS2811 ambient lighting, with browser calibration and parameter controls on ESP32-S3 and ESP32-S31
+- Added `esp_llm_xiaozhi_agent_app` for Xiaozhi voice conversation via `esp_llm_xiaozhi`
+- Added `esp_llm_xiaozhi_lite_app` for Xiaozhi voice conversation via `esp_lite_audio_service`
 
 ## v0.2.8~2
 
