@@ -103,66 +103,101 @@ static int __aes_cbc(bool encrypt, const unsigned char* key, unsigned char* iv, 
     psa_destroy_key(key_id);
     return (status == PSA_SUCCESS) ? 0 : -1;
 #else
+    int ret = 0;
     int mode = encrypt ? MBEDTLS_AES_ENCRYPT : MBEDTLS_AES_DECRYPT;
     mbedtls_aes_context aes_ctx;
     mbedtls_aes_init(&aes_ctx);
-    mbedtls_aes_setkey_dec(&aes_ctx, key, key_bits);
-    mbedtls_aes_crypt_cbc(&aes_ctx, mode, ilen, iv, (const unsigned char *)input, output);
+    ret = mbedtls_aes_setkey_dec(&aes_ctx, key, key_bits);
+    if (ret == 0) {
+        ret = mbedtls_aes_crypt_cbc(&aes_ctx, mode, ilen, iv, (const unsigned char *)input, output);
+    }
     mbedtls_aes_free(&aes_ctx);
 
-    return 0;
-#endif
+    return ret == 0 ? 0 : -1;
+#endif  /* VOLC_MBEDTLS_V4 */
 }
 
-#define AES_KEY_SIZE 16 // AES key size in bytes
-#define AES_KEY_SIZE_24 24
-char* volc_aes_decode(const char* secret, const char* input, const bool partial_secret) {
+#define AES_KEY_SIZE     16  // AES key size in bytes
+#define AES_KEY_SIZE_24  24
+#define AES_BLOCK_SIZE   16
+
+char *volc_aes_decode(const char *secret, const char *input, const bool partial_secret)
+{
     size_t decoded_len = 0;
+    size_t buf_len = 0;
     size_t secret_len = 0;
+    size_t key_len = 0;
     int key_bits = 0;
-    char* key = NULL;
-    unsigned char iv[16] = {0};
-    unsigned char* decoded_payload = NULL;
+    unsigned char key[AES_KEY_SIZE_24] = {0};
+    unsigned char iv[AES_BLOCK_SIZE] = {0};
+    unsigned char *decoded_payload = NULL;
+    uint8_t *output = NULL;
     if (input == NULL || strlen(input) == 0) {
         LOGE("Input is NULL or empty");
         return NULL;
     }
-
-    if (partial_secret) {
-        // If partial secret is used, we only use the first 8 bytes of the key and iv
-        key = (char *)volc_osal_calloc(AES_KEY_SIZE, 1);
-        memcpy(key, secret, AES_KEY_SIZE);
-        key_bits = 128; // AES-128
-    } else {
-        secret_len = strlen(secret);
-        if (secret_len < AES_KEY_SIZE_24) {
-            LOGE("Secret length is less than 24, secret: %s", secret);
-            return NULL;
-        }
-        key = (char *)volc_osal_calloc(AES_KEY_SIZE_24, 1); // +1 for null terminator
-        memcpy(key, secret, AES_KEY_SIZE_24);
-        key_bits = 192; // AES-192
-    }
-
-    decoded_len = volc_base64_decoded_length((const uint8_t*)input, strlen(input));
-    decoded_payload = (unsigned char *)volc_osal_calloc(decoded_len + 1, 1);
-    if (!decoded_payload) {
-        LOGE("Failed to allocate memory for decoded payload");
+    if (secret == NULL) {
+        LOGE("Secret is NULL");
         return NULL;
     }
-    volc_base64_decode((unsigned char *)decoded_payload, decoded_len, &decoded_len, (const unsigned char *)input, strlen(input));
-    LOGV("decoded payload: %s, len: %zu", decoded_payload, decoded_len);
 
-    uint8_t *output = volc_osal_calloc(decoded_len + 16, 1); // +1 for null terminator
+    secret_len = strlen(secret);
+    // partial secret: AES-128 with the first 16 bytes; otherwise AES-192 with the first 24 bytes
+    key_len = partial_secret ? AES_KEY_SIZE : AES_KEY_SIZE_24;
+    key_bits = partial_secret ? 128 : 192;
+    if (secret_len < key_len) {
+        LOGE("Secret length is less than %d: %d", (int)key_len, (int)secret_len);
+        return NULL;
+    }
+    memcpy(key, secret, key_len);
+    memcpy(iv, secret, AES_BLOCK_SIZE);  // Use the same secret for IV
 
-    memcpy(iv, secret, AES_KEY_SIZE); // Use the same secret for IV
-    __aes_cbc(false, (const unsigned char *)key, (unsigned char *)iv, (const unsigned char *)decoded_payload, decoded_len, key_bits, output);
+    size_t input_len = strlen(input);
+    int expected_len = volc_base64_decoded_length((const uint8_t *)input, (int)input_len);
+    if (expected_len <= 0) {
+        LOGE("Invalid base64 payload length: %d", expected_len);
+        goto err_out_label;
+    }
+    buf_len = (size_t)expected_len;
+    decoded_payload = (unsigned char *)volc_osal_calloc(buf_len + 1, 1);
+    if (!decoded_payload) {
+        LOGE("Failed to allocate memory for decoded payload");
+        goto err_out_label;
+    }
+    if (volc_base64_decode((unsigned char *)decoded_payload, buf_len, &decoded_len, (const unsigned char *)input, input_len) != 0) {
+        LOGE("Failed to base64 decode payload");
+        goto err_out_label;
+    }
+    LOGV("decoded payload len: %zu", decoded_len);
+    if (decoded_len == 0 || decoded_len % AES_BLOCK_SIZE != 0) {
+        LOGE("Invalid encrypted payload length: %zu", decoded_len);
+        goto err_out_label;
+    }
+
+    output = volc_osal_calloc(decoded_len + AES_BLOCK_SIZE, 1);  // room for the terminator
+    if (!output) {
+        LOGE("Failed to allocate memory for decrypted payload");
+        goto err_out_label;
+    }
+
+    if (__aes_cbc(false, key, iv, decoded_payload, decoded_len, key_bits, output) != 0) {
+        LOGE("Failed to decrypt payload");
+        volc_osal_secure_zero(output, decoded_len + AES_BLOCK_SIZE);
+        HAL_SAFE_FREE(output);
+        goto err_out_label;
+    }
 
     _right_trim_pred(output, _url_trim_pred);
 
-    LOGV("trimmed decrypted payload: %s, len: %d", output, (int)strlen((const char*)output));
-    HAL_SAFE_FREE(decoded_payload);
-    HAL_SAFE_FREE(key);
+    /* The plaintext is the device secret: never log its content. */
+    LOGV("trimmed decrypted payload len: %d", (int)strlen((const char *)output));
+err_out_label:
+    if (decoded_payload) {
+        volc_osal_secure_zero(decoded_payload, buf_len + 1);
+        HAL_SAFE_FREE(decoded_payload);
+    }
+    volc_osal_secure_zero(key, sizeof(key));
+    volc_osal_secure_zero(iv, sizeof(iv));
     return (char *)output;
 }
 

@@ -19,6 +19,7 @@
 
 #include <stddef.h>
 
+/* Default trust anchor; CONFIG_ESP_LLM_VOLC_TLS_USE_CRT_BUNDLE switches to esp_crt_bundle. */
 const char GLOBAL_ROOT_CERT[] =
 "-----BEGIN CERTIFICATE-----\n"
 "MIIDjjCCAnagAwIBAgIQAzrx5qcRqaC7KGSxHQn65TANBgkqhkiG9w0BAQsFADBh\n"

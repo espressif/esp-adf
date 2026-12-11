@@ -11,39 +11,42 @@ extern "C"
 {
 #endif
 
-    typedef enum
-    {
-        VOLC_LOG_LEVEL_ERROR,
-        VOLC_LOG_LEVEL_WARN,
-        VOLC_LOG_LEVEL_INFO,
-        VOLC_LOG_LEVEL_DEBUG,
-        VOLC_LOG_LEVEL_VERBOSE,
-        VOLC_LOG_LEVEL_NONE, // 不输出日志
-    } volc_log_level_e;
+typedef enum {
+    VOLC_LOG_LEVEL_NONE  = -1,  // 不输出日志
+    VOLC_LOG_LEVEL_ERROR = 0,
+    VOLC_LOG_LEVEL_WARN,
+    VOLC_LOG_LEVEL_INFO,
+    VOLC_LOG_LEVEL_DEBUG,
+    VOLC_LOG_LEVEL_VERBOSE,
+} volc_log_level_e;
 
-#define VOLC_LOG_LEVEL_DEFAULT VOLC_LOG_LEVEL_INFO
+/* Compile-time level; override with -DVOLC_LOG_LEVEL_DEFAULT=<level>. Credentials
+   (tokens, signatures, secrets, raw server responses) must never be logged at any level. */
+#ifndef VOLC_LOG_LEVEL_DEFAULT
+#define VOLC_LOG_LEVEL_DEFAULT  VOLC_LOG_LEVEL_INFO
+#endif  /* VOLC_LOG_LEVEL_DEFAULT */
 
 // 日志级别颜色定义
-#define LOG_COLOR_RESET "\033[0m"
-#define LOG_COLOR_RED "\033[31m"
-#define LOG_COLOR_GREEN "\033[32m"
-#define LOG_COLOR_YELLOW "\033[33m"
-#define LOG_COLOR_BLUE "\033[34m"
-#define LOG_COLOR_PRUPLE "\033[35m"
+#define LOG_COLOR_RESET   "\033[0m"
+#define LOG_COLOR_RED     "\033[31m"
+#define LOG_COLOR_GREEN   "\033[32m"
+#define LOG_COLOR_YELLOW  "\033[33m"
+#define LOG_COLOR_BLUE  \
+    "\033[34m"
+#define LOG_COLOR_PRUPLE  \
+    "\033[35m"
 
-#ifndef __FILENAME__
-#define __FILENAME__ (__builtin_strrchr(__FILE__, '/') ? __builtin_strrchr(__FILE__, '/') + 1 : __FILE__)
-#endif
+#define VOLC_LOG_FILENAME  \
+    (__builtin_strrchr(__FILE__, '/') ? __builtin_strrchr(__FILE__, '/') + 1 : __FILE__)
 // 通用日志宏
-#define LOG(level, tag, color, format, ...)                                                                      \
-    do                                                                                                           \
-    {                                                                                                            \
-        if (level <= VOLC_LOG_LEVEL_DEFAULT)                                                                     \
-        {                                                                                                        \
-            printf(color "[%s|%s:%d]" format LOG_COLOR_RESET "\n", tag, __FILENAME__, __LINE__, ##__VA_ARGS__); \
-            fflush(stdout);                                                                                      \
-        }                                                                                                        \
-    } while (0)
+#define LOG(level, tag, color, format, ...)  do {                                                                 \
+    if ((int)(VOLC_LOG_LEVEL_DEFAULT) != (int)VOLC_LOG_LEVEL_NONE &&                                              \
+        (int)(level) <= (int)(VOLC_LOG_LEVEL_DEFAULT))                                                            \
+    {                                                                                                             \
+        printf(color "[%s|%s:%d]" format LOG_COLOR_RESET "\n", tag, VOLC_LOG_FILENAME, __LINE__, ##__VA_ARGS__);  \
+        fflush(stdout);                                                                                           \
+    }                                                                                                             \
+} while (0)
 
 // 分级日志实现
 #define LOGV(format, ...) LOG(VOLC_LOG_LEVEL_VERBOSE, "VRB", LOG_COLOR_PRUPLE, format, ##__VA_ARGS__)

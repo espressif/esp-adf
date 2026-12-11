@@ -14,7 +14,7 @@ The adapter owns the DashScope session only. Capture and player objects stay wit
 - Upstream type selectable between audio only and audio plus video for vision applications
 - One-shot image input: push a JPEG as a VIDEO `esp_media_frame_t` through `esp_llm_service_send_frame()`
 - Image intent chosen per frame: a prompt string in `frame.user_data` requests a reply, NULL updates the session image only
-- Text input through `esp_llm_service_send_text()` and cancellation through `esp_llm_service_cancel_response()`
+- Cancellation through `esp_llm_service_cancel_response()` (text input via `esp_llm_service_send_text()` is not supported)
 - Dialog state and spoken response text forwarded as `esp_llm_service` events
 - Audio AI features attached to the application capture: AEC, NS, VAD, and WakeNet
 - No RTC video track; `VIDEO_UP` stays disabled and no `video_up` slot is required
@@ -26,7 +26,6 @@ esp_llm_tongyi/
 ├── include/esp_llm_tongyi.h       Typed configuration, DEFAULT macro, and create function
 ├── src/esp_llm_tongyi_adapter.c   Adapter implementation over esp_tongyi
 ├── components/esp_tongyi/         DashScope WebSocket SDK
-├── examples/tongyi_chat/          In-component chat example
 ├── test_apps/                     Offline create, stream info, and control-plane tests
 ├── Kconfig                        Audio profile options
 └── agent.md                       Adapter implementation, events, and vision guide
@@ -34,10 +33,10 @@ esp_llm_tongyi/
 
 ## Quick Start
 
-The product example is [`adf_examples/ai_agent/esp_llm_tongyi_agent`](../../adf_examples/ai_agent/esp_llm_tongyi_agent). It keeps media ownership in the application and demonstrates both the dialog and the vision flows:
+The product example is [`adf_examples/ai_agent/esp_llm_tongyi_agent_app`](../../adf_examples/ai_agent/esp_llm_tongyi_agent_app). It keeps media ownership in the application and demonstrates both the dialog and the vision flows:
 
 ```bash
-cd adf_examples/ai_agent/esp_llm_tongyi_agent
+cd adf_examples/ai_agent/esp_llm_tongyi_agent_app
 idf.py set-target esp32s3
 idf.py bmgr -b esp32_s3_korvo_2_3
 idf.py menuconfig   # Wi-Fi plus DashScope API key, workspace ID, and application ID
@@ -62,7 +61,7 @@ ESP_ERROR_CHECK(esp_llm_tongyi_create(&cfg, &llm));
 esp_service_start(ESP_SERVICE_BASE(llm));
 ```
 
-`examples/tongyi_chat` is a smaller in-component example that exercises the adapter without the full application media graph.
+`CONFIG_TONGYI_API_KEY` keeps the example short, but a Kconfig key is stored in plain text in `sdkconfig` and in the firmware image. In products, load the key at runtime instead, for example from an encrypted NVS partition or from provisioning. The adapter does not keep its own copy of `api_key`; the SDK keeps one deep copy and wipes it on destroy (note that `esp_websocket_client` internally retains its own `Authorization` header copy, which is freed without zeroization on `esp_tongyi_destroy()`), so the caller may wipe and free its buffer after `esp_llm_tongyi_create()` returns.
 
 ## Vision
 

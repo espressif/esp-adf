@@ -15,6 +15,7 @@
  * 2021-06-09     xiangxistu   add shard download function
  */
 
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -98,31 +99,48 @@ static int webclient_read_line(struct webclient_session *session, char *buffer, 
   RT_ASSERT(session);
   RT_ASSERT(buffer);
 
-  /* Keep reading until we fill the buffer. */
-  while (count < size) {
-    rc = webclient_recv(session, (unsigned char *)&ch, 1, 0);
+  /* Keep reading until CRLF or buffer overflow. */
+  while (1) {
+      rc = webclient_recv(session, (unsigned char *)&ch, 1, 0);
 #if defined(CONFIG_WEBCLIENT_HTTPS_SUPPORTED)
-    if (session->is_tls && (rc == MBEDTLS_ERR_SSL_WANT_READ || rc == MBEDTLS_ERR_SSL_WANT_WRITE)) {
-      continue;
-    }
-#endif
-    if (rc <= 0)
-      return rc;
+      if (session->is_tls && (rc == MBEDTLS_ERR_SSL_WANT_READ || rc == MBEDTLS_ERR_SSL_WANT_WRITE)) {
+          continue;
+      }
+#endif  /* defined(CONFIG_WEBCLIENT_HTTPS_SUPPORTED) */
+      if (rc <= 0) {
+          return rc;
+      }
 
-    if (ch == '\n' && last_ch == '\r')
-      break;
+      if (ch == '\n' && last_ch == '\r') {
+          break;
+      }
 
-    buffer[count++] = ch;
+      if (count >= size) {
+          LOGE("read line failed. The line data length is out of buffer size(%d)!", size);
+          return -WEBCLIENT_ERROR;
+      }
 
-    last_ch = ch;
-  }
+      buffer[count++] = ch;
 
-  if (count > size) {
-    LOGE( "read line failed. The line data length is out of buffer size(%d)!", count);
-    return -WEBCLIENT_ERROR;
+      last_ch = ch;
   }
 
   return count;
+}
+
+static int webclient_parse_chunk_sz(const char *line, int *out_sz)
+{
+    char *end = RT_NULL;
+    errno = 0;
+    long val = strtol(line, &end, 16);
+    if (errno == ERANGE || end == line || val < 0 || val > INT_MAX) {
+        return -WEBCLIENT_ERROR;
+    }
+    if (*end != '\0' && *end != '\r' && *end != ';' && *end != ' ' && *end != '\t') {
+        return -WEBCLIENT_ERROR;
+    }
+    *out_sz = (int)val;
+    return WEBCLIENT_OK;
 }
 
 /**
@@ -697,20 +715,22 @@ int webclient_handle_response(struct webclient_session *session)
     return -WEBCLIENT_NOMEM;
   }
 
-  if (rt_strstr(mime_ptr, "HTTP/1.")) {
-    char *ptr = mime_ptr;
+  {
+      char *ptr = rt_strstr(mime_ptr, "HTTP/1.");
+      if (ptr != RT_NULL && rt_strlen(ptr) >= rt_strlen("HTTP/1.x")) {
+          ptr += rt_strlen("HTTP/1.x");
 
-    ptr += rt_strlen("HTTP/1.x");
+          while (*ptr && (*ptr == ' ' || *ptr == '\t')) {
+              ptr++;
+          }
 
-    while (*ptr && (*ptr == ' ' || *ptr == '\t'))
-      ptr++;
+          /* Terminate string after status code */
+          for (i = 0; (ptr[i] != '\0') && (ptr[i] != ' ') && (ptr[i] != '\t'); i++)
+              ;
+          ptr[i] = '\0';
 
-    /* Terminate string after status code */
-    for (i = 0; ((ptr[i] != ' ') && (ptr[i] != '\t')); i++)
-      ;
-    ptr[i] = '\0';
-
-    session->resp_status = (int)strtol(ptr, RT_NULL, 10);
+          session->resp_status = (int)strtol(ptr, RT_NULL, 10);
+      }
   }
 
   /* get content length */
@@ -721,12 +741,24 @@ int webclient_handle_response(struct webclient_session *session)
 
   transfer_encoding = webclient_header_fields_get(session, "Transfer-Encoding");
   if (transfer_encoding && rt_strcmp(transfer_encoding, "chunked") == 0) {
-    char line[16];
+      char line[64];
+      int line_len;
 
-    /* chunk mode, we should get the first chunk size */
-    webclient_read_line(session, line, session->header->size);
-    session->chunk_sz = strtol(line, RT_NULL, 16);
-    session->chunk_offset = 0;
+      rt_memset(line, 0x00, sizeof(line));
+      /* chunk mode, we should get the first chunk size */
+      line_len = webclient_read_line(session, line, sizeof(line) - 1);
+      if (line_len > 0) {
+          line[line_len] = '\0';
+          if (webclient_parse_chunk_sz(line, &session->chunk_sz) != WEBCLIENT_OK) {
+              LOGE("invalid initial chunk size line: %s", line);
+              session->chunk_sz = 0;
+              rc = -WEBCLIENT_ERROR;
+          }
+      } else {
+          session->chunk_sz = 0;
+          rc = (line_len < 0) ? line_len : -WEBCLIENT_ERROR;
+      }
+      session->chunk_offset = 0;
   }
 
   HAL_SAFE_FREE(mime_ptr);
@@ -1110,24 +1142,33 @@ static int webclient_next_chunk(struct webclient_session *session)
   RT_ASSERT(session);
 
   rt_memset(line, 0x00, sizeof(line));
-  length = webclient_read_line(session, line, sizeof(line));
+  length = webclient_read_line(session, line, sizeof(line) - 1);
   if (length > 0) {
-    if (rt_strcmp(line, "\r") == 0) {
-      length = webclient_read_line(session, line, sizeof(line));
-      if (length <= 0) {
-         close(session->socket);
-        session->socket = -1;
-        return length;
+      line[length] = '\0';
+      if (rt_strcmp(line, "\r") == 0) {
+          rt_memset(line, 0x00, sizeof(line));
+          length = webclient_read_line(session, line, sizeof(line) - 1);
+          if (length <= 0) {
+              close(session->socket);
+              session->socket = -1;
+              return length;
+          }
+          line[length] = '\0';
       }
-    }
   } else {
-     close(session->socket);
-    session->socket = -1;
+      close(session->socket);
+      session->socket = -1;
 
-    return length;
+      return length;
   }
 
-  session->chunk_sz = strtol(line, RT_NULL, 16);
+  if (webclient_parse_chunk_sz(line, &session->chunk_sz) != WEBCLIENT_OK) {
+      LOGE("invalid chunk size line: %s", line);
+      close(session->socket);
+      session->socket = -1;
+      session->chunk_sz = 0;
+      return -WEBCLIENT_ERROR;
+  }
   session->chunk_offset = 0;
 
   if (session->chunk_sz == 0) {
@@ -1385,29 +1426,62 @@ int webclient_response(struct webclient_session *session, void **response, size_
 
     total_read = 0;
     while (1) {
-      unsigned char *new_resp = RT_NULL;
+        unsigned char *new_resp = RT_NULL;
+        size_t  chunk_sz;
 
-      result_sz = total_read + WEBCLIENT_RESPONSE_BUFSZ;
-      new_resp = volc_osal_realloc(response_buf, result_sz + 1);
-      if (new_resp == RT_NULL) {
-        LOGE( "no memory for realloc new response buffer!");
-        break;
-      }
+        if (total_read >= WEBCLIENT_RESPONSE_MAX_SZ) {
+            /* Probe one extra byte: EOF means the body is exactly WEBCLIENT_RESPONSE_MAX_SZ,
+               while any additional byte exceeds the cap and any negative return is a read error. */
+            unsigned char  probe = 0;
+            length = webclient_read(session, &probe, 1);
+            if (length > 0) {
+                LOGE("response exceeds %d bytes, dropped", WEBCLIENT_RESPONSE_MAX_SZ);
+                HAL_SAFE_FREE(response_buf);
+                return -WEBCLIENT_NOMEM;
+            }
+#if defined(CONFIG_WEBCLIENT_HTTPS_SUPPORTED)
+            if (session->is_tls && length == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) {
+                /* A clean TLS close_notify at the cap means EOF, not a read error. */
+                break;
+            }
+#endif  /* defined(CONFIG_WEBCLIENT_HTTPS_SUPPORTED) */
+            if (length < 0) {
+                HAL_SAFE_FREE(response_buf);
+                return length;
+            }
+            break;
+        }
+        chunk_sz = (size_t)(WEBCLIENT_RESPONSE_MAX_SZ - total_read);
+        if (chunk_sz > WEBCLIENT_RESPONSE_BUFSZ) {
+            chunk_sz = WEBCLIENT_RESPONSE_BUFSZ;
+        }
+        result_sz = (size_t)total_read + chunk_sz;
+        new_resp = volc_osal_realloc(response_buf, result_sz + 1);
+        if (new_resp == RT_NULL) {
+            LOGE("no memory for realloc new response buffer!");
+            HAL_SAFE_FREE(response_buf);
+            return -WEBCLIENT_NOMEM;
+        }
 
-      response_buf = new_resp;
-      buf_ptr = (unsigned char *)response_buf + total_read;
+        response_buf = new_resp;
+        buf_ptr = (unsigned char *)response_buf + total_read;
 
-      /* read result */
-      length = webclient_read(session, buf_ptr, result_sz - total_read);
-      if (length <= 0)
-        break;
+        /* read result */
+        length = webclient_read(session, buf_ptr, result_sz - total_read);
+        if (length <= 0) {
+            break;
+        }
 
-      total_read += length;
+        total_read += length;
     }
   } else {
     int result_sz;
 
     result_sz = session->content_length;
+    if (result_sz > WEBCLIENT_RESPONSE_MAX_SZ) {
+        LOGE("response Content-Length %d exceeds %d bytes, dropped", result_sz, WEBCLIENT_RESPONSE_MAX_SZ);
+        return -WEBCLIENT_NOMEM;
+    }
     response_buf = volc_osal_calloc(1, result_sz + 1);
     if (response_buf == RT_NULL) {
       return -WEBCLIENT_NOMEM;

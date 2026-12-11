@@ -34,4 +34,8 @@ add_prebuilt_library(libbrtc
 target_link_libraries(${COMPONENT_LIB} INTERFACE libbrtc)
 idf_component_optional_requires(PRIVATE json espressif__cjson)
 
-target_link_libraries(${COMPONENT_LIB} INTERFACE "-u _ctype_")
+# picolibc has no `_ctype_`; force the shim from esp_llm_baidu_libc_compat.c so libbrtc
+# resolves it. With newlib the real libc table must win, so do not force the shim.
+if(CONFIG_LIBC_PICOLIBC)
+    target_link_libraries(${COMPONENT_LIB} INTERFACE "-u _ctype_")
+endif()

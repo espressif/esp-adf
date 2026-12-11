@@ -15,10 +15,14 @@
 #include <mbedtls/error.h>
 #include "psa/crypto.h"
 
-/* Prebuilt RTC was built against mbedtls 3.x entropy context layout. */
-struct mbedtls_entropy_context {
-    unsigned char opaque[512];
-};
+/**
+ * Forward declaration only: prebuilt libVolcEngineRTCLite.a allocates only
+ * 420 bytes (0x1a4) for mbedtls_entropy_context (older mbedtls 3.x ABI),
+ * whereas a 512-byte placeholder struct causes a deterministic 92-byte heap
+ * overflow when zeroed. mbedtls_entropy_func() uses PSA RNG directly without
+ * touching ctx internals, so init/free must remain no-ops.
+ */
+struct mbedtls_entropy_context;
 
 #define MBEDTLS_ERR_ENTROPY_SOURCE_FAILED (-0x003C)
 
@@ -65,16 +69,14 @@ int mbedtls_sha1(const unsigned char *input, size_t ilen, unsigned char output[2
 
 void mbedtls_entropy_init(struct mbedtls_entropy_context *ctx)
 {
-    if (ctx != NULL) {
-        memset(ctx, 0, sizeof(*ctx));
-    }
+    /* No-op: prebuilt libVolcEngineRTCLite.a allocates 420 bytes (0x1a4), not 512 bytes. */
+    (void)ctx;
 }
 
 void mbedtls_entropy_free(struct mbedtls_entropy_context *ctx)
 {
-    if (ctx != NULL) {
-        memset(ctx, 0, sizeof(*ctx));
-    }
+    /* No-op: prebuilt libVolcEngineRTCLite.a allocates 420 bytes (0x1a4), not 512 bytes. */
+    (void)ctx;
 }
 
 int mbedtls_entropy_func(void *data, unsigned char *output, size_t len)

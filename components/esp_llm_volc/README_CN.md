@@ -26,17 +26,16 @@ esp_llm_volc/
 ├── include/esp_llm_volc.h   Typed 配置、DEFAULT 宏和公开 API
 ├── components/volc_conv_ai/ 随附的火山 SDK 源码，编进本组件
 ├── src/                     基于 volc_conv_ai 的 adapter 实现
-├── examples/volc_chat/      组件内对话示例
 ├── Kconfig                  音频档位与视频 RTC 档位选项
 └── agent.md                 Adapter 实现、IoT 凭据与事件说明
 ```
 
 ## 快速开始
 
-产品例程是 [`adf_examples/ai_agent/esp_llm_volc_agent`](../../adf_examples/ai_agent/esp_llm_volc_agent)。它把媒体所有权留在应用侧，是接入本 adapter 的参考实现：
+产品例程是 [`adf_examples/ai_agent/esp_llm_volc_agent_app`](../../adf_examples/ai_agent/esp_llm_volc_agent_app)。它把媒体所有权留在应用侧，是接入本 adapter 的参考实现：
 
 ```bash
-cd adf_examples/ai_agent/esp_llm_volc_agent
+cd adf_examples/ai_agent/esp_llm_volc_agent_app
 idf.py set-target esp32s3
 idf.py bmgr -b esp32_s3_korvo_2_3
 idf.py menuconfig   # Wi-Fi 以及火山 IoT 凭据和 bot ID
@@ -53,7 +52,7 @@ cfg.iot.instance_id = CONFIG_VOLC_IOT_INSTANCE_ID;
 cfg.iot.product_key = CONFIG_VOLC_IOT_PRODUCT_KEY;
 cfg.iot.product_secret = CONFIG_VOLC_IOT_PRODUCT_SECRET;
 cfg.iot.device_name = CONFIG_VOLC_IOT_DEVICE_NAME;
-cfg.bot_id = CONFIG_VOLC_BOT_ID;
+cfg.iot.bot_id = CONFIG_VOLC_BOT_ID;
 cfg.service.audio_ai_cfg.capture = capture;           /* 由应用持有 */
 cfg.service.audio_ai_cfg.feature_mask = ai_features;  /* 为零时关闭 audio AI */
 
@@ -62,11 +61,9 @@ ESP_ERROR_CHECK(esp_llm_volc_create(&cfg, &llm));
 esp_service_start(ESP_SERVICE_BASE(llm));
 ```
 
-`examples/volc_chat` 是组件内的小型示例，不搭建完整应用媒体图即可验证 adapter。
-
 ## 配置
 
-`esp_llm_volc_create()` 要求 IoT 的 `instance_id`、`product_key`、`product_secret`、`device_name` 以及一个 `bot_id`。音频编码、采样率和码率来自 `cfg.service.streams[]`，DEFAULT 宏会按 Kconfig 音频档位预填。除非应用拥有相机和显示屏，否则请关闭 `VIDEO_UP` 和 `VIDEO_DN`，因为没有任何一处会连接这两路流。
+`esp_llm_volc_create()` 要求 IoT 的 `instance_id`、`product_key`、`product_secret`、`device_name`。`iot.bot_id` 在服务启动时检查，为 NULL 或空字符串时启动失败。音频编码、采样率和码率来自 `cfg.service.streams[]`，DEFAULT 宏会按 Kconfig 音频档位预填。除非应用拥有相机和显示屏，否则请关闭 `VIDEO_UP` 和 `VIDEO_DN`，因为没有任何一处会连接这两路流。
 
 组件 Kconfig 位于 `ESP LLM Volc` 菜单下：
 
@@ -100,6 +97,13 @@ esp_service_start(ESP_SERVICE_BASE(llm));
 - 下行 TTS 走服务下行通路，因此必须把 player link 到 `AUDIO_DN` 才能听到声音。
 - `esp_llm_volc_backend_acquire()` 必须与 `esp_llm_volc_backend_release()` 在同一线程内成对使用。
 - IoT product secret 属于凭据。量产构建中请勿把它留在提交的默认值里。
+
+## 第三方预编译库说明
+
+本组件内嵌的 `components/volc_conv_ai` 源码部分沿用原开源协议提供并随本组件维护；其底层依赖的火山引擎 RTC 引擎静态库 `libVolcEngineRTCLite.a` 为第三方预编译二进制库，按原样（AS IS）随组件发布。
+
+- **责任边界**：乐鑫无法从源码层面审计或修改 `libVolcEngineRTCLite.a` 的内部实现。任何源自该预编译二进制内部逻辑或火山引擎云端服务的行为限制、异常或缺陷（包括通过 `esp_llm_volc_backend_acquire()` 直接调用原生接口的情况），均超出本组件可控与修复范围。
+- **问题归属**：组件源码层仅能在外围接口与调用边界做适配和有限规避。若问题定位在 `libVolcEngineRTCLite.a` 内部或云端服务侧，请携带芯片型号、组件信息与异常日志向火山引擎技术支持反馈，并在其更新预编译库后跟进升级。
 
 ## 性能
 

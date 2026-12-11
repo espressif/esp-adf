@@ -45,7 +45,8 @@ typedef enum {
     ESP_COZE_ASR_EVENT_CHAT_CREATED         = 2,  /*!< event_data: NULL (server returned chat.created) */
     ESP_COZE_ASR_EVENT_SPEECH_STARTED       = 3,  /*!< event_data: NULL (server VAD) */
     ESP_COZE_ASR_EVENT_SPEECH_STOPPED       = 4,  /*!< event_data: NULL (server VAD) */
-    ESP_COZE_ASR_EVENT_TRANSCRIPT_UPDATE    = 5,  /*!< event_data: const char * (current transcript text) */
+    ESP_COZE_ASR_EVENT_TRANSCRIPT_UPDATE    = 5,  /*!< event_data: const char * (current transcript text, may be
+                                                       NULL) */
     ESP_COZE_ASR_EVENT_TRANSCRIPT_COMPLETED = 6,  /*!< event_data: const char * (final transcript, may be NULL) */
     ESP_COZE_ASR_EVENT_ERROR                = 7,  /*!< event_data: const char * (raw JSON) */
     ESP_COZE_ASR_EVENT_CUSTOMER_DATA        = 8,  /*!< event_data: const char * (raw JSON of unknown event_type) */
@@ -70,23 +71,34 @@ typedef void *esp_coze_asr_handle_t;
 /**
  * @brief  ASR-only configuration. Strings are deep-copied at #esp_coze_asr_init time.
  *
- * @note  Each handle owns one WebSocket connection and one mutex. APIs on the
- *         same handle are safe to call from multiple tasks (serialised by the
- *         internal mutex); none of them are ISR-safe. Callbacks run on the
- *         WebSocket client task; keep callback bodies short.
+ * @note  Each handle owns one WebSocket connection. Send APIs on the same handle
+ *         may be called from multiple tasks (frames are serialised by the WebSocket
+ *         client), except #esp_coze_asr_deinit, which requires that no other task is
+ *         still using the handle. None of them are ISR-safe. Callbacks run on the
+ *         WebSocket client task; keep callback bodies short and do not call
+ *         #esp_coze_asr_stop or #esp_coze_asr_deinit from them.
  */
 typedef struct {
-    char                          *ws_base_url;                /*!< WebSocket base URL; default #COZE_DEFAULT_WS_BASE_URL */
+    char                          *ws_base_url;                /*!< WebSocket base URL; default
+                                                                    #COZE_DEFAULT_WS_BASE_URL */
     char                          *bot_id;                     /*!< Bot ID (required) */
     char                          *access_token;               /*!< PAT or OAuth/JWT bearer token (required) */
     char                          *user_id;                    /*!< Optional user ID */
     esp_coze_audio_type_t          uplink_audio_type;          /*!< Uplink codec: OPUS / PCM / G711A / G711U */
-    int                            websocket_connect_timeout;  /*!< Wait-for-connected timeout in ms (overridden by Kconfig at init) */
+    int                            websocket_connect_timeout;  /*!< Wait-for-connected timeout in ms; <= 0 uses
+                                                                    CONFIG_ESP_COZE_WS_CONNECT_TIMEOUT_MS */
     esp_coze_asr_turn_detection_t  turn_detection;             /*!< Server VAD vs application-driven turn detection */
-    int                            vad_prefix_padding_ms;      /*!< Used when turn_detection == #ESP_COZE_ASR_TURN_DETECTION_SERVER_VAD */
-    int                            vad_silence_duration_ms;    /*!< Used when turn_detection == #ESP_COZE_ASR_TURN_DETECTION_SERVER_VAD */
-    esp_coze_asr_event_callback_t  event_callback;             /*!< Optional event callback; NULL to suppress notifications */
+    int                            vad_prefix_padding_ms;      /*!< Used when turn_detection ==
+                                                                    #ESP_COZE_ASR_TURN_DETECTION_SERVER_VAD */
+    int                            vad_silence_duration_ms;    /*!< Used when turn_detection ==
+                                                                    #ESP_COZE_ASR_TURN_DETECTION_SERVER_VAD */
+    esp_coze_asr_event_callback_t  event_callback;             /*!< Optional event callback; NULL to suppress
+                                                                    notifications */
     void                          *event_callback_ctx;         /*!< Context forwarded to event_callback */
+    const char                    *cert_pem;                   /*!< Optional PEM CA certificate (NUL-terminated) used
+                                                                    to verify the server instead of the certificate
+                                                                    bundle; copied at init. NULL uses the bundle
+                                                                    (CONFIG_MBEDTLS_CERTIFICATE_BUNDLE) */
 } esp_coze_asr_config_t;
 
 #define ESP_COZE_ASR_DEFAULT_CONFIG()  {                                  \
@@ -95,7 +107,7 @@ typedef struct {
     .access_token              = NULL,                                    \
     .user_id                   = NULL,                                    \
     .uplink_audio_type         = ESP_COZE_AUDIO_TYPE_OPUS,                \
-    .websocket_connect_timeout = 30000,                                   \
+    .websocket_connect_timeout = 0,                                       \
     .turn_detection            = ESP_COZE_ASR_TURN_DETECTION_SERVER_VAD,  \
     .vad_prefix_padding_ms     = 600,                                     \
     .vad_silence_duration_ms   = 500,                                     \
@@ -127,12 +139,14 @@ esp_err_t esp_coze_asr_init(const esp_coze_asr_config_t *config, esp_coze_asr_ha
  * @brief  Stop (if running) and free the ASR session.
  *
  * @note  Safe to call when not started. After return, handle is invalid and
- *         must not be reused.
+ *         must not be reused. Must not be called from a ASR callback (WebSocket task),
+ *         and no other task may still be using the handle.
  *
  * @param[in]  handle  Handle returned by #esp_coze_asr_init, or NULL
  *
  * @return
- *       - ESP_OK  Always; passing NULL is a tolerated no-op
+ *       - ESP_OK                 On success; passing NULL is a tolerated no-op
+ *       - ESP_ERR_INVALID_STATE  Called from a ASR callback; nothing was freed
  */
 esp_err_t esp_coze_asr_deinit(esp_coze_asr_handle_t handle);
 
@@ -153,11 +167,14 @@ esp_err_t esp_coze_asr_start(esp_coze_asr_handle_t handle);
 /**
  * @brief  Stop the WebSocket. Safe to call when not started.
  *
+ * @note  Must not be called from a ASR callback (WebSocket task).
+ *
  * @param[in]  handle  Handle returned by #esp_coze_asr_init
  *
  * @return
- *       - ESP_OK               On success
- *       - ESP_ERR_INVALID_ARG  handle is NULL
+ *       - ESP_OK                 On success
+ *       - ESP_ERR_INVALID_ARG    handle is NULL
+ *       - ESP_ERR_INVALID_STATE  Called from a ASR callback; the session keeps running
  */
 esp_err_t esp_coze_asr_stop(esp_coze_asr_handle_t handle);
 
@@ -188,10 +205,11 @@ esp_err_t esp_coze_asr_send_audio(esp_coze_asr_handle_t handle, const uint8_t *d
  * @param[in]  handle  Handle returned by #esp_coze_asr_init
  *
  * @return
- *       - ESP_OK               On success
- *       - ESP_ERR_INVALID_ARG  handle is NULL
- *       - ESP_ERR_NO_MEM       Allocation failed while building the envelope
- *       - ESP_FAIL             WebSocket send failed after retries
+ *       - ESP_OK                 On success
+ *       - ESP_ERR_INVALID_ARG    handle is NULL
+ *       - ESP_ERR_NO_MEM         Allocation failed while building the envelope
+ *       - ESP_ERR_INVALID_STATE  Connection dropped while sending (not retried)
+ *       - ESP_FAIL               WebSocket send failed after retries
  */
 esp_err_t esp_coze_asr_send_audio_complete(esp_coze_asr_handle_t handle);
 
@@ -203,10 +221,11 @@ esp_err_t esp_coze_asr_send_audio_complete(esp_coze_asr_handle_t handle);
  * @param[in]  handle  Handle returned by #esp_coze_asr_init
  *
  * @return
- *       - ESP_OK               On success
- *       - ESP_ERR_INVALID_ARG  handle is NULL
- *       - ESP_ERR_NO_MEM       Allocation failed while building the envelope
- *       - ESP_FAIL             WebSocket send failed after retries
+ *       - ESP_OK                 On success
+ *       - ESP_ERR_INVALID_ARG    handle is NULL
+ *       - ESP_ERR_NO_MEM         Allocation failed while building the envelope
+ *       - ESP_ERR_INVALID_STATE  Connection dropped while sending (not retried)
+ *       - ESP_FAIL               WebSocket send failed after retries
  */
 esp_err_t esp_coze_asr_clear_buffer(esp_coze_asr_handle_t handle);
 

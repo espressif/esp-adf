@@ -33,36 +33,37 @@
 
 static const char *TAG = "COZE_TEST";
 
-#define DEVICE_PUBLIC_KEY  "ZomHzG_rqYph5eRjuy786tghyO6LyfSCF84_uGrKBqw"
+/* Dummy test-only key material generated offline for JWT unit tests; never registered. */
+#define DEVICE_PUBLIC_KEY  "test-dummy-kid-for-unit-test-only-00000001"
 
 static const char device_private_pem[] =
     "-----BEGIN PRIVATE KEY-----\n"
-    "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQChkZmcn8YJgscI\n"
-    "lTNbTJhZwoUwuD/eqUyoKuSTiOzrdV5uW2rwr5ehTjHVpvW+XwFfRQjaZMxa6/as\n"
-    "iPk3oLEjYIMH48Y0zoFkjojDBHQWBJxMnYNs2GLzkVctJYPafjUZE+2CxvnFzP/4\n"
-    "HRh7g0vhdHEchLoJaGk2F0Ue1cXXmCrLcMohwPGnt2lMLUo9YoFWASzgdrHBVzX7\n"
-    "5DoCSgS1qPK/i0QhUkYX6eZ+FyM+MtJsBJcz/03HDo94VIZuYG2AG5qAJDVvUNfK\n"
-    "oA2+oAWD1awMpEChVrcz/JmaXWAB/SQFQ9lMqQrr6FTGUs2/3FT0iJpqQbtqzIYx\n"
-    "6tQBel8zAgMBAAECggEAPIMdPtGCaPZ/mAHVecjeuKOHod8oILtU2Bk0geNDJM7R\n"
-    "HtEDZQDG8CWquYPuPy4zA90Fu1IMTbNZsHYerQx0u7S+bpqLFiUPxjsyEqRc3BA+\n"
-    "/9zwp7gFm4bgWSrXTuJ8/Zb+mj/utXwZlHJFRKFArsCfSpiVWsetvBIME8fp8NxW\n"
-    "6lQoEWWlQ6X85lvhShizNNOJF5O0i64vu5sYM4WO/6i6ifsRcBtOjzX0ovEEVgxt\n"
-    "GY38TH9BnRhJXEyZ7YTl9wIkIahnfrgcfTuCvpCkPodB71uq1Cu0W8V5A7OvRwd2\n"
-    "tzYH4oACefgub08qQJZB7VEHrqnEUtu5TcrdlwG7BQKBgQC+//CLD0yCAceevrO2\n"
-    "PTt5XdHFHjHPyfmyQVsrPi0Lb0rdTK52JRbibrcoYFxUAHCOMKZQYK2MDkFWICGr\n"
-    "CZLEbaxhKz/fD/L6alSBFeezhGlnVYbeyIlzvg/ruuZ/GbTQt1fxUf7M7E/QH9NO\n"
-    "aTwrlSWlXSEPqI1NZkMcAhks1wKBgQDYjZsOiDlIbLDuc/S5ZW3nAvowZwxxCnWg\n"
-    "9F/k3n3+ti5VwBEMIi11dXjvfbDjWU5RqlqkuohmyaQsa9006OwZc7iEPo/QcdIc\n"
-    "a2hp5COAjxiTjoWLxo4LTCUwZc0G/9B96ai6YW3W3uMJ6jISk2YcOa3CJxu6OSzh\n"
-    "M8hZWFCZBQKBgF32aW7v8tKOb5b/+EcyLn0Rk64moZi4o1d3YZOPffd/I9Rk8fr7\n"
-    "WhvBHegGJ8XHhZfeBSPLu/UH2kq1efq7tfFehwwyi7SAEyfwgWwTy637+SK156jX\n"
-    "/Q7stMZiZxymF9cKK4Bztyc3JjicP4b2rHxAXonQnAApCoLGSUORILN3AoGAe7jz\n"
-    "xOq5Z5KJx8LCKAY2M0z1KiBF8HOcXvgfrYAcliD5+g4A72C7fic+j/3MySel4myk\n"
-    "2wajla5QuPxrZqZI9gWyfwPLYLkW5RvMjOtGCVY4IV3FGOW5E+VOPgd7iysusDGG\n"
-    "L+4oNiIjru956jkCls+xYYK8ibnO1V+jcMBPVA0CgYEAqufoMXmoxn0vZ8eaVWjg\n"
-    "DTp6IDPB8hKfmw+A/Ll1+2WZqRjA7QwgIBV6aTflGa0Q3ybz67ECF14SFF2rj7vX\n"
-    "NdA7e3IMhFv+9ln0Gg2qoSNdqH7fb+CVZwb0f9CJcs65ZaKClmQwtGGTk1c+cq7Y\n"
-    "hg/YuNckD3PFGiJiR+6Rjas=\n"
+    "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQCdI6XkAv/jSWXG\n"
+    "PdMxb0nPKp+Yd8Ptl5yi5d/dR5uS2CujYqLAmkiRIG5EvT/K5VdJHY3NftLglaMx\n"
+    "fC2X3Aq2gZ/gn5m9R3BV7OzfxbxNdR2o//z6ZvpQzMrx30V9h0zQEJSuVwrn+gAF\n"
+    "5yfwtq7dOyV2TnV3392UFwHud0SdMc4v6EtPV6pSKhzPzZJ7TGX/rcM1S3GugteL\n"
+    "LaYsGCQnRKQOT1NiEwhpa+YNiHjcH/4BQWVR8sfLsIOIJsOLhO1+kc/149cX23FW\n"
+    "DkdsPqbmenK0Qz0Nwbb3RZkDkAQ/ryWRU6ebCFZ1X9rKyTPHvN3LZFUNShujRl4x\n"
+    "qA6zSRhDAgMBAAECggEABjeFqykxOCv3DP+fg4+sbbf5Jh5AOqiqZ57M8Li8tMkS\n"
+    "T5L/RGZ2ONj9yStsQtni+P9kf6elA9dNDw/4z87CqmjOIKQVKty7hYgWRl4mLob+\n"
+    "fD6weAmrR+y/mg/OydduAwynjTmKssB8er9OoGKMitp5sh4K3goV0/OQaH+rJRrm\n"
+    "RkBteB7VhzMTrVmrY97fZS7opiYzkLfeuGYy2tZ3uKd5Z4ytH+tjBdSKD7a7o5VC\n"
+    "Ir+i5hNpgdptshP6k5gUD+5VxHCOYkI6dsxH/DHADrKHGufsbRywirW4o0EJsUNo\n"
+    "Sqt+0ZN0LqHqcyIvR0XZnNWRulxGE+oM12/D55t9VQKBgQC9hmQJjVSMEKjWCTg5\n"
+    "v2R+JdEjG7iLF1dl+cxfnExgdRqXLBhysJirRZuJeAPkNCsq/4rhe3Jsg0Lcqp0i\n"
+    "mcWUhSarUAnHKtNnLZMY4epga3uu/ppXupk0XKaro310SnJX+3vvA9QCreDiOpkG\n"
+    "/N0X6Q/A3oam/0K5Fv2u/n22hQKBgQDUQVDxYkbApyyCYpkGgFfxMTpCCKwW7bdW\n"
+    "wGbUOXiK5UXFsb6ejHfaEOJCdeCqFT+LRqbNQiPJGRNOQFHlDAMDmgTeTk8UPTVi\n"
+    "xN4Z+Sam5imE6+k8xDadKCViedMdYXTLzOyWgQc61ysjT19pSZpCYrL6grhJ0jFI\n"
+    "tQqjbwRCJwKBgQCtSAKO+TkkFtdHWoadxfALpmfgwaepBF5UTmAdyrnKN0dokFiK\n"
+    "BAySC8J5ndFxBIGzfpFsN4IW1Kx9NUEWMaIEePkyCKvn/a/r1i93wJaaMauUBBT5\n"
+    "wRHyXgPFSmWZvbdt2fEmR0nAaVoDfbAMQ4WiJuTQYqSaayiGMg8fwG8QQQKBgFWM\n"
+    "FcGUKIwRVOEgOCjkpY0ymBZxRFrhaJlwZoF2wFzK13o8j2V7m/qp/2dl9yzV74yE\n"
+    "50mnNKEimCNbzSYR100mUHwA9+JiYRfz3Mh/INL3xRgrtQ+mzZQ90AOGsk4PL3HM\n"
+    "oDZwvqc6fcp3fS8EWUYUXaqV8QzfyLlTLnx8jCzVAoGAOcbL1leqBsYSQXrYIyuh\n"
+    "AvAnQSIYD/TMXiG1Osjqw+6ALDofBIAFFV50Bucp+ucIsUQ49PcY6EWNsldw6M+r\n"
+    "9q8uc2iL6Uyj+Wctb5kNzfSeY/WHKsIFKWMbYKKRheg+ZWQeFAW8Ut7L/eHL7H2v\n"
+    "2kY00taCXYBIWPf3WldfyHs=\n"
     "-----END PRIVATE KEY-----\n";
 
 /* ------------------------------------------------------------------ */
@@ -262,7 +263,8 @@ TEST_CASE("esp_coze chat: invalid args rejected", "[esp_coze][chat]")
 
     TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, esp_coze_chat_init(NULL, &chat));
     TEST_ASSERT_NULL(chat);
-    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, esp_coze_chat_deinit(NULL));
+    /* deinit(NULL) is a tolerated no-op (same as TTS / ASR) */
+    TEST_ESP_OK(esp_coze_chat_deinit(NULL));
 
     {
         esp_coze_chat_config_t cfg = ESP_COZE_CHAT_DEFAULT_CONFIG();
@@ -430,8 +432,17 @@ TEST_CASE("esp_coze TTS: invalid args rejected", "[esp_coze][tts]")
         esp_coze_tts_config_t cfg = ESP_COZE_TTS_DEFAULT_CONFIG();
         cfg.bot_id = COZE_TEST_BOT_ID;
         cfg.access_token = COZE_TEST_ACCESS_TOKEN;
-        cfg.user_id = NULL;  /* missing user_id */
+        cfg.user_id = "";  /* empty user_id */
         TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, esp_coze_tts_init(&cfg, &tts));
+    }
+    {
+        esp_coze_tts_config_t cfg = ESP_COZE_TTS_DEFAULT_CONFIG();
+        cfg.bot_id = COZE_TEST_BOT_ID;
+        cfg.access_token = COZE_TEST_ACCESS_TOKEN;
+        cfg.user_id = NULL;  /* NULL derives a per-device default */
+        TEST_ESP_OK(esp_coze_tts_init(&cfg, &tts));
+        TEST_ESP_OK(esp_coze_tts_deinit(tts));
+        tts = NULL;
     }
     {
         esp_coze_tts_config_t cfg = ESP_COZE_TTS_DEFAULT_CONFIG();

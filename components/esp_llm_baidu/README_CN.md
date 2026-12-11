@@ -31,11 +31,8 @@ esp_llm_baidu/
 │   └── esp_llm_baidu_config.h   模式、场景和视觉配置结构
 ├── src/                         基于 BRTC SDK 的 adapter 实现
 ├── components/                  随附的 BRTC 预编译 SDK
-├── examples/
-│   ├── baidu_rtc_agent/         组件内 agent 示例
-│   └── baidu_rtc_intercom/      组件内 intercom 示例
 ├── test_apps/                   离线的 create、流信息和控制面测试
-├── Kconfig                      模式、场景、音频和视频档位选项
+├── Kconfig                      音频、视频与语音打断档位选项
 └── agent.md                     Adapter 用法、场景与事件指引
 ```
 
@@ -58,8 +55,9 @@ adapter 的最简用法如下：
 ```c
 esp_llm_baidu_cfg_t cfg = ESP_LLM_BAIDU_CFG_AGENT_DEFAULT();
 cfg.agent.scene = ESP_LLM_BAIDU_SCENE_VOICE_CHAT_CFG_DEFAULT();
-cfg.agent.app_id = CONFIG_BAIDU_APP_ID;
-cfg.agent.user_id = CONFIG_BAIDU_USER_ID;
+cfg.agent.account.app_id = CONFIG_BAIDU_APP_ID;
+cfg.agent.account.user_id = CONFIG_BAIDU_USER_ID;
+cfg.agent.account.server_url = CONFIG_BAIDU_SERVER_URL;
 cfg.service.audio_ai_cfg.capture = capture;           /* 由应用持有 */
 cfg.service.audio_ai_cfg.feature_mask = ai_features;  /* 为零时关闭 audio AI */
 
@@ -68,11 +66,9 @@ ESP_ERROR_CHECK(esp_llm_baidu_create(&cfg, &llm));
 esp_service_start(ESP_SERVICE_BASE(llm));
 ```
 
-`examples/baidu_rtc_agent` 和 `examples/baidu_rtc_intercom` 是组件内的小型示例，不搭建完整应用媒体图即可分别验证两种模式。
-
 ## 模式与场景
 
-`ESP_LLM_BAIDU_MODE` 选择引擎：
+`cfg.mode`（`esp_llm_baidu_mode_t`）选择引擎：
 
 | 模式 | 说明 |
 | --- | --- |
@@ -98,17 +94,12 @@ agent 模式下，场景决定会话需要哪些媒体流。场景配置与 `esp
 
 | 选项 | 默认值 |
 | --- | --- |
-| `ESP_LLM_BAIDU_MODE` | Agent；也可选 intercom |
+| `ESP_LLM_BAIDU_ENABLE` | 开启；依赖 `ESP_LLM_SERVICE_ENABLE` |
 | `ESP_LLM_BAIDU_AGENT_AUDIO_CODEC` | 应用侧编解码并透传的 OPUS；也可选由 SDK 编成 G.722 的 PCM |
-| `ESP_LLM_BAIDU_AGENT_SCENE` | 语音对话 |
-| `ESP_LLM_BAIDU_AGENT_VISION_MODE` | Image，即云端请求时抓拍；也可选 stream |
-| `ESP_LLM_BAIDU_VISION_EXPIRE_SEC` | 10 秒 |
+| `ESP_LLM_BAIDU_VOICE_INTERRUPT_ENABLE` | 开启，`ESP_LLM_BAIDU_VOICE_INTERRUPT_LEVEL` 为 80；只影响 `ESP_LLM_BAIDU_ENGINE_CFG_DEFAULT()` 的默认值 |
 | `ESP_LLM_BAIDU_VIDEO_CODEC` | JPEG；也可选 H.264 |
-| `ESP_LLM_BAIDU_VOICE_INTERRUPT_ENABLE` | 开启，`ESP_LLM_BAIDU_VOICE_INTERRUPT_LEVEL` 为 80 |
-| `ESP_LLM_BAIDU_AGENT_AUTO_INTERRUPT_ON_WAKEUP` | 开启 |
-| `ESP_LLM_BAIDU_AGENT_GATE_UPLINK_UNTIL_WAKEUP` | 关闭 |
-| `ESP_LLM_BAIDU_INTERCOM_USING_VIDEO` | intercom 模式下开启 |
-| `ESP_LLM_BAIDU_INTERCOM_RECEIVING_VIDEO` | intercom 模式下开启 |
+
+工作模式、agent 场景、视觉模式与过期时间、intercom 视频都不是 Kconfig 选项，需在运行时通过 `esp_llm_baidu_cfg_t` 设置：`cfg.mode`、`cfg.agent.scene`、`cfg.vision.vision_mode`、`cfg.vision.vision_expire_sec`，以及 `cfg.service.streams[]` 中的视频项。
 
 ## Backend 专用 API
 
@@ -147,13 +138,20 @@ if (esp_llm_baidu_backend_acquire(llm, &backend) == ESP_OK) {
 - 许可证密钥和应用凭据属于机密。量产构建中请勿把它们留在提交的默认值里。
 - Agent 音频对齐 `multimodal_assistant_app`：`AudioIncodecType` 为 `send_audio` 载荷（`opus` 或 `pcm`）；`rtc_ac` / `AudioOutcodecType` 为 `opus`（应用侧 OPUS，SDK 不转码）或 `g722`（应用侧 PCM，SDK 内做 G.722）。
 
+## 第三方预编译库说明
+
+本组件封装的百度 BRTC SDK（`components/brtc` 下的 `libbrtc.a`，授权协议见 [components/brtc/LICENSE](./components/brtc/LICENSE)）为第三方预编译二进制库，按原样（AS IS）随组件发布。
+
+- **责任边界**：乐鑫仅维护组件源码部分，无法从源码层面审计或修改 `libbrtc.a` 的内部实现。任何源自该预编译二进制内部逻辑或百度云端服务的行为限制、异常或缺陷（包括通过 `esp_llm_baidu_backend_acquire()` 直接调用原生接口的情况），均超出本组件可控与修复范围。
+- **问题归属**：组件源码层仅能在外围接口与调用边界做适配和有限规避。若问题定位在 `libbrtc.a` 内部或云端服务侧，请携带芯片型号、SDK 版本（见 `components/brtc/BRTC_SDK_NOTES.md`）与异常日志向百度技术支持反馈，并在其更新预编译库后跟进升级。
+
 ## 性能
 
 | 项目 | 取值 |
 | --- | --- |
 | Agent 音频 | 默认 OPUS 16 kHz 单声道透传；也可选由 SDK 编成 G.722 的 PCM 16 kHz |
 | 视频 | 默认 JPEG，流宏给出 320x240 @ 3 fps；也可选 H.264 |
-| 视觉抓拍过期 | `ESP_LLM_BAIDU_VISION_EXPIRE_SEC`，默认 10 秒 |
+| 视觉抓拍过期 | `cfg.vision.vision_expire_sec`，默认 10 秒（`ESP_LLM_BAIDU_DEFAULT_VISION_EXPIRE_SEC`） |
 | 语音打断等级 | `ESP_LLM_BAIDU_VOICE_INTERRUPT_LEVEL`，默认 80（满分 100） |
 | 传输 | 每台设备一个 BRTC 房间会话 |
 | 应用分区 | 产品例程为 4 MB，另有 512 KB WakeNet 模型分区和 128 KB SPIFFS |
@@ -180,7 +178,7 @@ idf.py build
 
 **这个 adapter 的 `esp_llm_service_get_capabilities()` 返回什么？**
 
-adapter 描述符声明了一个涵盖音频、视频、文本和视觉的静态超集。实例值是该超集与 `cfg.service.streams[]` 中已启用流的交集，在 create 时一次性确定。因此 agent 与 intercom 的差异通过已启用的流和 typed 配置体现，而不是另一套掩码。应用侧的 link 不会改变它。
+agent 和 intercom 各自拥有独立的静态 adapter 描述符：agent 声明音频、视频、文本输入/输出、取消回答、视觉、FunctionCall 和自定义数据；intercom 仅声明音频、视频和自定义数据。实例值是对应模式的描述符与 `cfg.service.streams[]` 中已启用流的交集，在 create 时一次性确定。应用侧的 link 不会改变它。
 
 **选了视觉场景，但图像始终没有上云。**
 

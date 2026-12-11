@@ -29,10 +29,11 @@ static bool baidu_audio_is_opus(const esp_llm_baidu_cfg_t *cfg)
     return false;
 }
 
-static esp_err_t baidu_validate_audio(const esp_media_audio_info_t *audio, uint32_t expected_rate)
+static esp_err_t baidu_validate_audio(const esp_media_audio_info_t *audio,
+                                      uint32_t expected_rate, bool allow_opus)
 {
-    if ((audio->codec != ESP_FOURCC_PCM && audio->codec != ESP_FOURCC_OPUS) ||
-        audio->channel != 1U || audio->bits_per_sample != 16) {
+    bool codec_ok = (audio->codec == ESP_FOURCC_PCM) || (allow_opus && audio->codec == ESP_FOURCC_OPUS);
+    if (!codec_ok || audio->channel != 1U || audio->bits_per_sample != 16) {
         return ESP_ERR_NOT_SUPPORTED;
     }
     if (expected_rate != 0 && audio->sample_rate != expected_rate) {
@@ -57,23 +58,33 @@ esp_err_t baidu_validate_streams(const esp_llm_baidu_cfg_t *cfg,
         ESP_LOGE(TAG, "Validate streams failed: cfg is NULL");
         return ESP_ERR_INVALID_ARG;
     }
-    uint32_t expected_rate = cfg->mode == ESP_LLM_BAIDU_MODE_INTERCOM ?
-                             BAIDU_INTERCOM_PCM_RATE : BAIDU_TTS_PCM_RATE;
-    if (baidu_stream_on(cfg, ESP_LLM_MEDIA_STREAM_AUDIO_UP)) {
+    bool allow_opus = cfg->mode == ESP_LLM_BAIDU_MODE_AGENT;
+    uint32_t expected_rate = cfg->mode == ESP_LLM_BAIDU_MODE_INTERCOM ? BAIDU_INTERCOM_PCM_RATE : BAIDU_TTS_PCM_RATE;
+    bool audio_up_on = baidu_stream_on(cfg, ESP_LLM_MEDIA_STREAM_AUDIO_UP);
+    bool audio_dn_on = baidu_stream_on(cfg, ESP_LLM_MEDIA_STREAM_AUDIO_DN);
+    if (audio_up_on) {
         esp_err_t ret = baidu_validate_audio(
-            &baidu_stream_info(cfg, ESP_LLM_MEDIA_STREAM_AUDIO_UP)->info.audio, expected_rate);
+            &baidu_stream_info(cfg, ESP_LLM_MEDIA_STREAM_AUDIO_UP)->info.audio,
+            expected_rate, allow_opus);
         if (ret != ESP_OK) {
             ESP_LOGE(TAG, "Validate streams failed: audio uplink format is not supported");
             return ret;
         }
     }
-    if (baidu_stream_on(cfg, ESP_LLM_MEDIA_STREAM_AUDIO_DN)) {
+    if (audio_dn_on) {
         esp_err_t ret = baidu_validate_audio(
-            &baidu_stream_info(cfg, ESP_LLM_MEDIA_STREAM_AUDIO_DN)->info.audio, expected_rate);
+            &baidu_stream_info(cfg, ESP_LLM_MEDIA_STREAM_AUDIO_DN)->info.audio,
+            expected_rate, allow_opus);
         if (ret != ESP_OK) {
             ESP_LOGE(TAG, "Validate streams failed: audio downlink format is not supported");
             return ret;
         }
+    }
+    if (audio_up_on && audio_dn_on &&
+        baidu_stream_info(cfg, ESP_LLM_MEDIA_STREAM_AUDIO_UP)->info.audio.codec !=
+            baidu_stream_info(cfg, ESP_LLM_MEDIA_STREAM_AUDIO_DN)->info.audio.codec) {
+        ESP_LOGE(TAG, "Validate streams failed: audio uplink and downlink codecs must match");
+        return ESP_ERR_NOT_SUPPORTED;
     }
     if (baidu_stream_on(cfg, ESP_LLM_MEDIA_STREAM_VIDEO_UP)) {
         if (cfg->mode == ESP_LLM_BAIDU_MODE_AGENT &&

@@ -20,10 +20,13 @@ Official platform docs:
 Supported chips: **ESP32-S3**, **ESP32-S31**, **ESP32-P4**.
 
 Product example: `adf_examples/ai_agent/esp_llm_baidu_agent_app`.
-In-component: `examples/baidu_rtc_agent` and `examples/baidu_rtc_intercom`.
 
 Only **one** Baidu adapter instance may exist. BRTC C callbacks have no user
 context; a second `esp_llm_baidu_create()` returns `ESP_ERR_INVALID_STATE`.
+
+`components/brtc` ships Baidu's prebuilt `libbrtc.a`; internal behavior inside
+the prebuilt binary cannot be audited or modified in source (see
+`README.md#third-party-prebuilt-library-notice`).
 
 ## Modes
 
@@ -82,8 +85,10 @@ Vision uplink mode (`cfg.vision.vision_mode`):
 Camera JPEG size is independent of the LCD. Fill
 `cfg.service.streams[VIDEO_UP].info.info.video` before create.
 
-Static capabilities include audio, text, vision, function-call, video in/out.
-`esp_llm_service_get_capabilities()` intersects that mask with enabled streams.
+Agent static capabilities include audio, text input/output, cancel response,
+vision, function-call, custom data, and video in/out; intercom advertises
+audio, video in/out, and custom data only. `esp_llm_service_get_capabilities()`
+intersects the mode mask with enabled streams.
 
 ## Agent Audio
 
@@ -156,10 +161,10 @@ When the LCD player is used, TTS audio and generated video share one player.
 
 | `common_id` | Typical `backend_event_name` | Payload |
 |---|---|---|
-| `CONNECTED` | `CALL_STATE` / `CONNECTION_STATE` | join / connected |
+| `CONNECTED` | `CALL_STATE` / `CONNECTION_STATE` | join / connected; emitted once per down-to-up transition |
 | `DISCONNECTED` | `CONNECTION_STATE` | engine down |
 | `MEDIA_READY` | `MEDIA_SETUP` | media path ready |
-| `TEXT` | `ASR` / `AGENT_SUBTITLE` | user or assistant text |
+| `TEXT` | `ASR` / `AGENT_SUBTITLE` | user or assistant text; `last_payload` is false for partial results |
 | `ERROR` | `ERROR` / `CALL_STATE` / `RECONNECT_FAILED` | text |
 | `WAKEUP` / `VAD` | — | from AFE |
 
@@ -171,7 +176,7 @@ Raw backend names (`ESP_LLM_EVENT_NONE`):
 | `AUDIO_PLAYER_START` / `AUDIO_PLAYER_STOP` | URL mix start / stop |
 | `SPEAKING` | assistant speaking flag |
 | `VISION_IMAGE_REQUEST` / `VISION_IMAGE_ACK` | snapshot request / ack |
-| `MEDIA_GENERATE_RESULT` / `MEDIA_GENERATE_ACK` | generated image |
+| `MEDIA_GENERATE_RESULT` / `MEDIA_GENERATE_ACK` | cloud generate result text (including its error code) / generated image ack |
 | `LICENSE` | license check result |
 | `AGENT_EVENT` | other engine JSON |
 
@@ -188,8 +193,8 @@ Typical product flow (see the example):
 3. After the ding finishes: `cancel_response()` again (sends the listen
    command) and `keep_awake(false)`
 
-`cfg.agent.wakeup_interrupt_cmd` defaults to `[B]:[BEGIN]:0`. Do not send
-BEGIN before the ding, or the 2000 ms skip eats the prompt.
+`cfg.agent.wakeup_interrupt_cmd` defaults to `[B]:[BEGIN]:2000`. Do not send
+that command before the ding, or the 2000 ms skip eats the prompt.
 
 ## Review Checklist
 

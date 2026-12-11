@@ -3,10 +3,14 @@
  * SPDX-License-Identifier: LicenseRef-Espressif-Modified-MIT
  */
 
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "sdkconfig.h"
+
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 
 #include "esp_log.h"
 
@@ -16,40 +20,26 @@
 static const char *TAG = "ESP_LLM_TONGYI";
 
 typedef struct {
-    esp_llm_event_dispatch_cb_t event_cb;
-    void                     *event_ctx;
-    esp_llm_downlink_frame_cb_t downlink_frame;
-    void                     *downlink_frame_ctx;
-    esp_llm_tongyi_cfg_t      cfg;
-    char                     *api_key;
-    char                     *workspace_id;
-    char                     *app_id;
-    char                     *task_id;
-    esp_tongyi_handle_t       tongyi;
-    bool                      started;
-    bool                      tts_stream_start;
-    uint32_t                  downlink_rate;
-    uint8_t                   downlink_channel;
-    uint8_t                   downlink_bits;
-    uint64_t                  pcm_bytes;
+    esp_llm_event_dispatch_cb_t  event_cb;
+    void                        *event_ctx;
+    esp_llm_downlink_frame_cb_t  downlink_frame;
+    void                        *downlink_frame_ctx;
+    esp_tongyi_handle_t          tongyi;
+    bool                         started;
+    atomic_bool                  callbacks_enabled;
+    bool                         video_channel;
+    SemaphoreHandle_t            tts_lock;
+    bool                         tts_stream_start;
+    bool                         tts_active;
+    bool                         tts_drop;
+    uint32_t                     downlink_rate;
+    uint8_t                      downlink_channel;
+    uint8_t                      downlink_bits;
+    bool                         downlink_opus;
+    uint32_t                     downlink_frame_ms;
+    uint64_t                     pcm_bytes;
+    uint64_t                     opus_samples_48k;
 } esp_llm_tongyi_ctx_t;
-
-static char *tongyi_strdup(const char *value)
-{
-    return value == NULL ? NULL : strdup(value);
-}
-
-static void tongyi_free_strings(esp_llm_tongyi_ctx_t *ctx)
-{
-    free(ctx->api_key);
-    free(ctx->workspace_id);
-    free(ctx->app_id);
-    free(ctx->task_id);
-    ctx->api_key = NULL;
-    ctx->workspace_id = NULL;
-    ctx->app_id = NULL;
-    ctx->task_id = NULL;
-}
 
 static esp_err_t tongyi_emit(esp_llm_tongyi_ctx_t *ctx,
                              esp_llm_event_common_id_t common_id,
@@ -73,17 +63,6 @@ static esp_err_t tongyi_emit(esp_llm_tongyi_ctx_t *ctx,
         .payload_len = payload_len,
     };
     return ctx->event_cb(ctx->event_ctx, &event);
-}
-
-static uint8_t tongyi_pcm_bits(esp_media_codec_fourcc_t codec, uint8_t bits_per_sample)
-{
-    if (bits_per_sample >= 8U) {
-        return bits_per_sample;
-    }
-    if (codec == ESP_FOURCC_ALAW || codec == ESP_FOURCC_ULAW) {
-        return 8U;
-    }
-    return 16U;
 }
 
 static bool tongyi_stream_on(const esp_llm_tongyi_cfg_t *cfg, esp_llm_media_stream_t stream)
@@ -164,19 +143,55 @@ static void tongyi_apply_streams_to_sdk(esp_llm_tongyi_cfg_t *cfg)
     }
 }
 
-static void tongyi_apply_downlink_profile(esp_llm_tongyi_ctx_t *ctx)
+static void tongyi_apply_downlink_profile(esp_llm_tongyi_ctx_t *ctx, const esp_llm_tongyi_cfg_t *cfg)
 {
-    if (tongyi_stream_on(&ctx->cfg, ESP_LLM_MEDIA_STREAM_AUDIO_DN)) {
+    if (tongyi_stream_on(cfg, ESP_LLM_MEDIA_STREAM_AUDIO_DN)) {
         const esp_media_audio_info_t *audio =
-            &tongyi_stream_info(&ctx->cfg, ESP_LLM_MEDIA_STREAM_AUDIO_DN)->info.audio;
+            &tongyi_stream_info(cfg, ESP_LLM_MEDIA_STREAM_AUDIO_DN)->info.audio;
         ctx->downlink_rate = audio->sample_rate;
         ctx->downlink_channel = audio->channel != 0 ? audio->channel : 1U;
-        ctx->downlink_bits = tongyi_pcm_bits(audio->codec, (uint8_t)audio->bits_per_sample);
+        ctx->downlink_bits = audio->bits_per_sample >= 8U ? (uint8_t)audio->bits_per_sample : 16U;
+        ctx->downlink_opus = (audio->codec == ESP_FOURCC_OPUS);
     } else {
         ctx->downlink_rate = 16000;
         ctx->downlink_channel = 1U;
         ctx->downlink_bits = 16U;
+        ctx->downlink_opus = false;
     }
+    ctx->downlink_frame_ms = cfg->downstream.frame_size > 0 ? (uint32_t)cfg->downstream.frame_size : (uint32_t)ESP_TONGYI_DEFAULT_FRAME_SIZE_MS;
+}
+
+static uint32_t tongyi_opus_packet_samples_48k(const uint8_t *packet, size_t len)
+{
+    /* RFC 6716 section 3.1/3.2: duration in 48 kHz samples from the TOC byte; 0 if unknown */
+    static const uint16_t silk_samples[4] = {480U, 960U, 1920U, 2880U};
+    static const uint16_t celt_samples[4] = {120U, 240U, 480U, 960U};
+    if (packet == NULL || len == 0) {
+        return 0;
+    }
+    uint8_t config = packet[0] >> 3;
+    uint32_t frame_samples;
+    if (config < 12U) {
+        frame_samples = silk_samples[config & 3U];
+    } else if (config < 16U) {
+        frame_samples = (config & 1U) ? 960U : 480U;
+    } else {
+        frame_samples = celt_samples[config & 3U];
+    }
+    uint32_t frame_count;
+    switch (packet[0] & 3U) {
+        case 0:
+            frame_count = 1U;
+            break;
+        case 1:
+        case 2:
+            frame_count = 2U;
+            break;
+        default:
+            frame_count = len >= 2U ? (uint32_t)(packet[1] & 0x3FU) : 0U;
+            break;
+    }
+    return frame_samples * frame_count;
 }
 
 static esp_err_t tongyi_feed_tts(esp_llm_tongyi_ctx_t *ctx, const void *data, size_t len, bool eos)
@@ -204,12 +219,88 @@ static esp_err_t tongyi_feed_tts(esp_llm_tongyi_ctx_t *ctx, const void *data, si
         frame.flags |= ESP_MEDIA_FRAME_FLAG_KEY;
         ctx->tts_stream_start = false;
         ctx->pcm_bytes = 0;
+        ctx->opus_samples_48k = 0;
     }
-    uint8_t channel = ctx->downlink_channel != 0 ? ctx->downlink_channel : 1U;
-    uint8_t bits = ctx->downlink_bits >= 8U ? ctx->downlink_bits : 16U;
-    uint32_t rate = ctx->downlink_rate != 0 ? ctx->downlink_rate : 16000U;
-    frame.pts = esp_llm_pts_from_pcm(rate, channel, bits, &ctx->pcm_bytes, frame.size);
+    if (ctx->downlink_opus) {
+        /* Compressed packets: advance by packet duration, not by byte count */
+        frame.pts = (int64_t)(ctx->opus_samples_48k / 48U);
+        if (!eos) {
+            uint32_t samples = tongyi_opus_packet_samples_48k((const uint8_t *)data, len);
+            if (samples == 0) {
+                samples = ctx->downlink_frame_ms * 48U;
+            }
+            ctx->opus_samples_48k += samples;
+        }
+    } else {
+        uint8_t channel = ctx->downlink_channel != 0 ? ctx->downlink_channel : 1U;
+        uint8_t bits = ctx->downlink_bits >= 8U ? ctx->downlink_bits : 16U;
+        uint32_t rate = ctx->downlink_rate != 0 ? ctx->downlink_rate : 16000U;
+        frame.pts = esp_llm_pts_from_pcm(rate, channel, bits, &ctx->pcm_bytes, frame.size);
+    }
     return ctx->downlink_frame(ctx->downlink_frame_ctx, &frame);
+}
+
+static void tongyi_tts_begin(esp_llm_tongyi_ctx_t *ctx)
+{
+    /* tts_lock serialises utterance state across WS callbacks and control threads */
+    xSemaphoreTake(ctx->tts_lock, portMAX_DELAY);
+    ctx->tts_stream_start = true;
+    ctx->tts_active = true;
+    ctx->tts_drop = false;
+    xSemaphoreGive(ctx->tts_lock);
+}
+
+static void tongyi_tts_audio(esp_llm_tongyi_ctx_t *ctx, const void *data, size_t len)
+{
+    xSemaphoreTake(ctx->tts_lock, portMAX_DELAY);
+    if (!ctx->tts_drop) {
+        ctx->tts_active = true;
+        (void)tongyi_feed_tts(ctx, data, len, false);
+    }
+    xSemaphoreGive(ctx->tts_lock);
+}
+
+static void tongyi_tts_finish(esp_llm_tongyi_ctx_t *ctx, bool drop_rest)
+{
+    xSemaphoreTake(ctx->tts_lock, portMAX_DELAY);
+    if (ctx->tts_active) {
+        (void)tongyi_feed_tts(ctx, NULL, 0, true);
+        ctx->tts_active = false;
+    }
+    if (drop_rest) {
+        /* Discard remaining audio frames until the next RESPONDING_STARTED */
+        ctx->tts_drop = true;
+    }
+    xSemaphoreGive(ctx->tts_lock);
+}
+
+static void tongyi_tts_reset(esp_llm_tongyi_ctx_t *ctx)
+{
+    xSemaphoreTake(ctx->tts_lock, portMAX_DELAY);
+    ctx->tts_stream_start = false;
+    ctx->tts_active = false;
+    ctx->tts_drop = false;
+    xSemaphoreGive(ctx->tts_lock);
+}
+
+static esp_llm_event_payload_type_t tongyi_error_payload_type(const char *text, size_t len)
+{
+    size_t start = 0;
+    while (start < len && (text[start] == ' ' || text[start] == '\t' ||
+                           text[start] == '\r' || text[start] == '\n')) {
+        start++;
+    }
+    size_t end = len;
+    while (end > start && (text[end - 1U] == ' ' || text[end - 1U] == '\t' ||
+                           text[end - 1U] == '\r' || text[end - 1U] == '\n')) {
+        end--;
+    }
+    if (end > start &&
+        ((text[start] == '{' && text[end - 1U] == '}') ||
+         (text[start] == '[' && text[end - 1U] == ']'))) {
+        return ESP_LLM_EVENT_PAYLOAD_TYPE_JSON;
+    }
+    return ESP_LLM_EVENT_PAYLOAD_TYPE_TEXT;
 }
 
 static const char *tongyi_dialog_state_name(esp_tongyi_dialog_state_t state)
@@ -233,81 +324,85 @@ static void tongyi_sdk_event_cb(esp_tongyi_handle_t handle,
                                 void *user_ctx)
 {
     esp_llm_tongyi_ctx_t *ctx = (esp_llm_tongyi_ctx_t *)user_ctx;
-    if (ctx == NULL) {
+    if (ctx == NULL || !atomic_load(&ctx->callbacks_enabled)) {
         return;
     }
 
     switch (event) {
-    case ESP_TONGYI_EVENT_AUDIO:
-        if (event_data != NULL && event_data->audio != NULL && event_data->audio_len > 0) {
-            (void)tongyi_feed_tts(ctx, event_data->audio, event_data->audio_len, false);
-        }
-        break;
-    case ESP_TONGYI_EVENT_DIALOG_STATE:
-        if (event_data != NULL) {
+        case ESP_TONGYI_EVENT_AUDIO:
+            if (event_data != NULL && event_data->audio != NULL && event_data->audio_len > 0) {
+                tongyi_tts_audio(ctx, event_data->audio, event_data->audio_len);
+            }
+            break;
+        case ESP_TONGYI_EVENT_DIALOG_STATE:
+            if (event_data != NULL) {
+                (void)tongyi_emit(ctx, ESP_LLM_EVENT_NONE,
+                                  "DIALOG_STATE", ESP_LLM_EVENT_PAYLOAD_TYPE_BINARY, ESP_LLM_ROLE_NONE,
+                                  &event_data->dialog_state, sizeof(event_data->dialog_state));
+                ESP_LOGI(TAG, "Dialog: %s", tongyi_dialog_state_name(event_data->dialog_state));
+            }
+            break;
+        case ESP_TONGYI_EVENT_RESPONDING_STARTED:
+            tongyi_tts_begin(ctx);
+            (void)esp_tongyi_post_directive(handle, ESP_TONGYI_SPEECH_ACTION_LOCAL_RESPONDING_STARTED);
             (void)tongyi_emit(ctx, ESP_LLM_EVENT_NONE,
-                             "DIALOG_STATE", ESP_LLM_EVENT_PAYLOAD_TYPE_BINARY, ESP_LLM_ROLE_NONE,
-                             &event_data->dialog_state, sizeof(event_data->dialog_state));
-            ESP_LOGI(TAG, "Dialog: %s", tongyi_dialog_state_name(event_data->dialog_state));
-        }
-        break;
-    case ESP_TONGYI_EVENT_RESPONDING_STARTED:
-        ctx->tts_stream_start = true;
-        (void)esp_tongyi_post_directive(handle, ESP_TONGYI_SPEECH_ACTION_LOCAL_RESPONDING_STARTED);
-        (void)tongyi_emit(ctx, ESP_LLM_EVENT_NONE,
-                          "RESPONDING_STARTED", ESP_LLM_EVENT_PAYLOAD_TYPE_TEXT,
-                          ESP_LLM_ROLE_ASSISTANT, NULL, 0);
-        break;
-    case ESP_TONGYI_EVENT_RESPONDING_ENDED:
-        (void)tongyi_feed_tts(ctx, NULL, 0, true);
-        (void)esp_tongyi_post_directive(handle, ESP_TONGYI_SPEECH_ACTION_LOCAL_RESPONDING_ENDED);
-        (void)tongyi_emit(ctx, ESP_LLM_EVENT_NONE,
-                          "RESPONDING_ENDED", ESP_LLM_EVENT_PAYLOAD_TYPE_TEXT,
-                          ESP_LLM_ROLE_ASSISTANT, NULL, 0);
-        break;
-    case ESP_TONGYI_EVENT_SPEECH_CONTENT:
-        if (event_data != NULL && event_data->text != NULL) {
-            (void)tongyi_emit(ctx, ESP_LLM_EVENT_TEXT,
-                              "SPEECH_CONTENT", ESP_LLM_EVENT_PAYLOAD_TYPE_TEXT, ESP_LLM_ROLE_USER,
-                              event_data->text, event_data->text_len);
-            ESP_LOGI(TAG, "ASR: len=%u", (unsigned)event_data->text_len);
-        }
-        break;
-    case ESP_TONGYI_EVENT_RESPONDING_CONTENT:
-        if (event_data != NULL && event_data->text != NULL) {
-            (void)tongyi_emit(ctx, ESP_LLM_EVENT_TEXT,
-                              "RESPONDING_CONTENT", ESP_LLM_EVENT_PAYLOAD_TYPE_JSON,
-                              ESP_LLM_ROLE_ASSISTANT,
-                              event_data->text, event_data->text_len);
-            ESP_LOGI(TAG, "Reply: len=%u", (unsigned)event_data->text_len);
-        }
-        break;
-    case ESP_TONGYI_EVENT_ERROR:
-        if (event_data != NULL && event_data->text != NULL) {
-            (void)tongyi_emit(ctx, ESP_LLM_EVENT_ERROR,
-                              "ERROR", ESP_LLM_EVENT_PAYLOAD_TYPE_JSON, ESP_LLM_ROLE_SYSTEM,
-                              event_data->text, event_data->text_len);
-            ESP_LOGW(TAG, "Error event: len=%u", (unsigned)event_data->text_len);
-        }
-        break;
-    case ESP_TONGYI_EVENT_CONNECTED:
-        (void)tongyi_emit(ctx, ESP_LLM_EVENT_CONNECTED,
-                          "CONNECTED", ESP_LLM_EVENT_PAYLOAD_TYPE_TEXT, ESP_LLM_ROLE_NONE,
-                          NULL, 0);
-        break;
-    case ESP_TONGYI_EVENT_DISCONNECTED:
-        (void)tongyi_emit(ctx, ESP_LLM_EVENT_DISCONNECTED,
-                          "DISCONNECTED", ESP_LLM_EVENT_PAYLOAD_TYPE_TEXT, ESP_LLM_ROLE_NONE,
-                          NULL, 0);
-        break;
-    case ESP_TONGYI_EVENT_SESSION_READY:
-        (void)tongyi_emit(ctx, ESP_LLM_EVENT_MEDIA_READY,
-                          "SESSION_READY", ESP_LLM_EVENT_PAYLOAD_TYPE_TEXT, ESP_LLM_ROLE_NONE,
-                          NULL, 0);
-        break;
-    case ESP_TONGYI_EVENT_SPEECH_STARTED:
-    default:
-        break;
+                              "RESPONDING_STARTED", ESP_LLM_EVENT_PAYLOAD_TYPE_TEXT,
+                              ESP_LLM_ROLE_ASSISTANT, NULL, 0);
+            break;
+        case ESP_TONGYI_EVENT_RESPONDING_ENDED:
+            tongyi_tts_finish(ctx, false);
+            (void)esp_tongyi_post_directive(handle, ESP_TONGYI_SPEECH_ACTION_LOCAL_RESPONDING_ENDED);
+            (void)tongyi_emit(ctx, ESP_LLM_EVENT_NONE,
+                              "RESPONDING_ENDED", ESP_LLM_EVENT_PAYLOAD_TYPE_TEXT,
+                              ESP_LLM_ROLE_ASSISTANT, NULL, 0);
+            break;
+        case ESP_TONGYI_EVENT_SPEECH_CONTENT:
+            if (event_data != NULL && event_data->text != NULL) {
+                (void)tongyi_emit(ctx, ESP_LLM_EVENT_TEXT,
+                                  "SPEECH_CONTENT", ESP_LLM_EVENT_PAYLOAD_TYPE_TEXT, ESP_LLM_ROLE_USER,
+                                  event_data->text, event_data->text_len);
+                ESP_LOGI(TAG, "ASR: len=%u", (unsigned)event_data->text_len);
+            }
+            break;
+        case ESP_TONGYI_EVENT_RESPONDING_CONTENT:
+            if (event_data != NULL && event_data->text != NULL) {
+                (void)tongyi_emit(ctx, ESP_LLM_EVENT_TEXT,
+                                  "RESPONDING_CONTENT", ESP_LLM_EVENT_PAYLOAD_TYPE_JSON,
+                                  ESP_LLM_ROLE_ASSISTANT,
+                                  event_data->text, event_data->text_len);
+                ESP_LOGI(TAG, "Reply: len=%u", (unsigned)event_data->text_len);
+            }
+            break;
+        case ESP_TONGYI_EVENT_ERROR:
+            if (event_data != NULL && event_data->text != NULL) {
+                esp_llm_event_payload_type_t payload_type =
+                    tongyi_error_payload_type(event_data->text, event_data->text_len);
+                (void)tongyi_emit(ctx, ESP_LLM_EVENT_ERROR,
+                                  "ERROR", payload_type, ESP_LLM_ROLE_SYSTEM,
+                                  event_data->text, event_data->text_len);
+                ESP_LOGW(TAG, "Error event: len=%u", (unsigned)event_data->text_len);
+            }
+            break;
+        case ESP_TONGYI_EVENT_CONNECTED:
+            (void)tongyi_emit(ctx, ESP_LLM_EVENT_CONNECTED,
+                              "CONNECTED", ESP_LLM_EVENT_PAYLOAD_TYPE_TEXT, ESP_LLM_ROLE_NONE,
+                              NULL, 0);
+            break;
+        case ESP_TONGYI_EVENT_DISCONNECTED:
+            /* A reply cut off by the disconnect never gets RESPONDING_ENDED */
+            tongyi_tts_finish(ctx, false);
+            (void)tongyi_emit(ctx, ESP_LLM_EVENT_DISCONNECTED,
+                              "DISCONNECTED", ESP_LLM_EVENT_PAYLOAD_TYPE_TEXT, ESP_LLM_ROLE_NONE,
+                              NULL, 0);
+            break;
+        case ESP_TONGYI_EVENT_SESSION_READY:
+            (void)tongyi_emit(ctx, ESP_LLM_EVENT_MEDIA_READY,
+                              "SESSION_READY", ESP_LLM_EVENT_PAYLOAD_TYPE_TEXT, ESP_LLM_ROLE_NONE,
+                              NULL, 0);
+            break;
+        case ESP_TONGYI_EVENT_SPEECH_STARTED:
+        default:
+            break;
     }
 }
 
@@ -330,54 +425,54 @@ static esp_err_t tongyi_adapter_create(const void *adapter_cfg, size_t adapter_c
     ctx->event_ctx = cbs->event_ctx;
     ctx->downlink_frame = cbs->downlink_frame;
     ctx->downlink_frame_ctx = cbs->downlink_frame_ctx;
-    memcpy(&ctx->cfg, adapter_cfg, sizeof(ctx->cfg));
-    ctx->cfg.service.name = NULL;
-    ctx->cfg.service.audio_ai_cfg = (esp_llm_audio_ai_cfg_t){0};
-    ctx->cfg.service.downlink_cb = NULL;
-    ctx->cfg.service.downlink_cb_ctx = NULL;
+    atomic_init(&ctx->callbacks_enabled, false);
+    /* The adapter config and its strings are only valid during create: work on a
+       local copy and keep nothing that points into caller memory */
+    esp_llm_tongyi_cfg_t cfg;
+    memcpy(&cfg, adapter_cfg, sizeof(cfg));
 
-    esp_err_t valid = tongyi_validate_streams(&ctx->cfg);
+    esp_err_t valid = tongyi_validate_streams(&cfg);
     if (valid != ESP_OK) {
         free(ctx);
         return valid;
     }
-    tongyi_apply_streams_to_sdk(&ctx->cfg);
-    tongyi_apply_downlink_profile(ctx);
+    tongyi_apply_streams_to_sdk(&cfg);
+    tongyi_apply_downlink_profile(ctx, &cfg);
+    ctx->video_channel = cfg.upstream.type != NULL && strcmp(cfg.upstream.type, ESP_TONGYI_UPSTREAM_TYPE_AUDIO_VIDEO) == 0;
 
-    if (ctx->cfg.api_key == NULL || ctx->cfg.workspace_id == NULL || ctx->cfg.app_id == NULL) {
+    if (cfg.api_key == NULL || cfg.workspace_id == NULL || cfg.app_id == NULL) {
         ESP_LOGE(TAG, "Create failed: api_key, workspace_id and app_id are required");
         free(ctx);
         return ESP_ERR_INVALID_ARG;
     }
 
-    ctx->api_key = tongyi_strdup(ctx->cfg.api_key);
-    ctx->workspace_id = tongyi_strdup(ctx->cfg.workspace_id);
-    ctx->app_id = tongyi_strdup(ctx->cfg.app_id);
-    ctx->task_id = tongyi_strdup(ctx->cfg.task_id);
-    if (ctx->api_key == NULL || ctx->workspace_id == NULL || ctx->app_id == NULL) {
-        ESP_LOGE(TAG, "Create failed: credential copy allocation failed");
-        tongyi_free_strings(ctx);
+    /* esp_tongyi_create() deep-copies every string (and wipes the key on destroy),
+       so the caller's credentials are passed through without an extra copy */
+    esp_tongyi_cfg_t tongyi_cfg = ESP_TONGYI_CFG_DEFAULT();
+    tongyi_cfg.api_key = cfg.api_key;
+    tongyi_cfg.workspace_id = cfg.workspace_id;
+    tongyi_cfg.app_id = cfg.app_id;
+    tongyi_cfg.task_id = cfg.task_id;
+    tongyi_cfg.event_cb = tongyi_sdk_event_cb;
+    tongyi_cfg.event_ctx = ctx;
+    tongyi_cfg.upstream = cfg.upstream;
+    tongyi_cfg.downstream = cfg.downstream;
+    tongyi_cfg.client = cfg.client;
+    tongyi_cfg.reconnect = cfg.reconnect;
+    if (cfg.connect_timeout_ms > 0) {
+        tongyi_cfg.transport.connect_timeout_ms = (int)cfg.connect_timeout_ms;
+    }
+
+    ctx->tts_lock = xSemaphoreCreateMutex();
+    if (ctx->tts_lock == NULL) {
+        ESP_LOGE(TAG, "Create failed: TTS lock allocation failed");
         free(ctx);
         return ESP_ERR_NO_MEM;
     }
 
-    esp_tongyi_cfg_t tongyi_cfg = ESP_TONGYI_CFG_DEFAULT();
-    tongyi_cfg.api_key = ctx->api_key;
-    tongyi_cfg.workspace_id = ctx->workspace_id;
-    tongyi_cfg.app_id = ctx->app_id;
-    tongyi_cfg.task_id = ctx->task_id;
-    tongyi_cfg.event_cb = tongyi_sdk_event_cb;
-    tongyi_cfg.event_ctx = ctx;
-    tongyi_cfg.upstream = ctx->cfg.upstream;
-    tongyi_cfg.downstream = ctx->cfg.downstream;
-    tongyi_cfg.client = ctx->cfg.client;
-    if (ctx->cfg.connect_timeout_ms > 0) {
-        tongyi_cfg.transport.connect_timeout_ms = (int)ctx->cfg.connect_timeout_ms;
-    }
-
     esp_err_t ret = esp_tongyi_create(&tongyi_cfg, &ctx->tongyi);
     if (ret != ESP_OK) {
-        tongyi_free_strings(ctx);
+        vSemaphoreDelete(ctx->tts_lock);
         free(ctx);
         return ret;  /* esp_tongyi_create already logged */
     }
@@ -402,7 +497,10 @@ static esp_err_t tongyi_adapter_destroy(void *adapter_ctx)
         (void)esp_tongyi_destroy(ctx->tongyi);
         ctx->tongyi = NULL;
     }
-    tongyi_free_strings(ctx);
+    if (ctx->tts_lock != NULL) {
+        vSemaphoreDelete(ctx->tts_lock);
+        ctx->tts_lock = NULL;
+    }
     free(ctx);
     return ESP_OK;
 }
@@ -418,19 +516,24 @@ static esp_err_t tongyi_adapter_start(void *adapter_ctx)
         return ESP_OK;
     }
 
+    /* Reset previous session TTS state so a prior stop/cancel drop flag cannot persist */
+    tongyi_tts_reset(ctx);
+    atomic_store(&ctx->callbacks_enabled, true);
     esp_err_t ret = esp_tongyi_start(ctx->tongyi);
     if (ret != ESP_OK) {
+        /* Return to a clean stopped state; the service does not call stop() after a failed start */
+        atomic_store(&ctx->callbacks_enabled, false);
+        (void)esp_tongyi_stop(ctx->tongyi);
         return ret;  /* esp_tongyi_start already logged */
     }
 
     ctx->started = true;
-    if (ctx->cfg.upstream.type != NULL &&
-        strcmp(ctx->cfg.upstream.type, ESP_TONGYI_UPSTREAM_TYPE_AUDIO_VIDEO) == 0) {
+    if (ctx->video_channel) {
         ret = esp_tongyi_connect_video_channel(ctx->tongyi);
         if (ret != ESP_OK) {
             ESP_LOGW(TAG, "Open LiveAI video channel failed: %s", esp_err_to_name(ret));
         } else {
-            ESP_LOGI(TAG, "Open LiveAI video channel (探索视界)");
+            ESP_LOGI(TAG, "Open LiveAI video channel");
         }
     }
     return ESP_OK;
@@ -439,11 +542,19 @@ static esp_err_t tongyi_adapter_start(void *adapter_ctx)
 static esp_err_t tongyi_adapter_stop(void *adapter_ctx)
 {
     esp_llm_tongyi_ctx_t *ctx = (esp_llm_tongyi_ctx_t *)adapter_ctx;
-    if (ctx == NULL || !ctx->started) {
+    if (ctx == NULL || ctx->tongyi == NULL) {
         return ESP_OK;
     }
 
+    /* Silence adapter event callbacks before stopping the backend (adapter contract),
+       especially when disconnect_after_stop is false and the WebSocket stays open.
+       esp_tongyi_stop() is idempotent; call it even when not started so a pending
+       SDK reconnect cannot keep the backend alive. */
+    atomic_store(&ctx->callbacks_enabled, false);
     (void)esp_tongyi_stop(ctx->tongyi);
+    /* Close a reply interrupted by stop; the downlink is still alive here.
+       Residual audio of that reply is dropped until the next RESPONDING_STARTED */
+    tongyi_tts_finish(ctx, true);
     ctx->started = false;
     return ESP_OK;
 }
@@ -485,12 +596,19 @@ static esp_err_t tongyi_adapter_cancel_response(void *adapter_ctx)
         ESP_LOGE(TAG, "Cancel response failed: adapter is not initialized");
         return ESP_ERR_INVALID_STATE;
     }
-    return esp_tongyi_send_directive(ctx->tongyi, ESP_TONGYI_SPEECH_ACTION_REQUEST_TO_SPEAK);
+    /* End the interrupted utterance locally and drop its in-flight audio */
+    tongyi_tts_finish(ctx, true);
+    esp_err_t ret = esp_tongyi_send_directive(ctx->tongyi, ESP_TONGYI_SPEECH_ACTION_REQUEST_TO_SPEAK);
+    if (ret == ESP_ERR_NOT_ALLOWED) {
+        /* RequestToSpeak is throttled to once per second: an interrupt is already in progress */
+        return ESP_OK;
+    }
+    return ret;
 }
 
-#define ESP_LLM_TONGYI_CAPABILITIES  ((esp_llm_capability_t)(                            \
-                                      ESP_LLM_CAP_AUDIO_INPUT | ESP_LLM_CAP_AUDIO_OUTPUT \
-                                      | ESP_LLM_CAP_CANCEL_RESPONSE | ESP_LLM_CAP_VISION))
+#define ESP_LLM_TONGYI_CAPABILITIES  ((esp_llm_capability_t)(ESP_LLM_CAP_AUDIO_INPUT | ESP_LLM_CAP_AUDIO_OUTPUT       \
+                                                             | ESP_LLM_CAP_TEXT_OUTPUT | ESP_LLM_CAP_CANCEL_RESPONSE  \
+                                                             | ESP_LLM_CAP_VISION))
 
 static const esp_llm_adapter_ops_t s_tongyi_ops = {
     .create           = tongyi_adapter_create,

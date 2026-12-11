@@ -31,11 +31,8 @@ esp_llm_baidu/
 │   └── esp_llm_baidu_config.h   Mode, scene, and vision configuration structures
 ├── src/                         Adapter implementation over the BRTC SDK
 ├── components/                  Bundled BRTC prebuilt SDK
-├── examples/
-│   ├── baidu_rtc_agent/         In-component agent example
-│   └── baidu_rtc_intercom/      In-component intercom example
 ├── test_apps/                   Offline create, stream info, and control-plane tests
-├── Kconfig                      Mode, scene, audio, and video profile options
+├── Kconfig                      Audio, video, and voice-interrupt profile options
 └── agent.md                     Adapter usage, scenes, and event guide
 ```
 
@@ -58,8 +55,9 @@ The minimal adapter usage is:
 ```c
 esp_llm_baidu_cfg_t cfg = ESP_LLM_BAIDU_CFG_AGENT_DEFAULT();
 cfg.agent.scene = ESP_LLM_BAIDU_SCENE_VOICE_CHAT_CFG_DEFAULT();
-cfg.agent.app_id = CONFIG_BAIDU_APP_ID;
-cfg.agent.user_id = CONFIG_BAIDU_USER_ID;
+cfg.agent.account.app_id = CONFIG_BAIDU_APP_ID;
+cfg.agent.account.user_id = CONFIG_BAIDU_USER_ID;
+cfg.agent.account.server_url = CONFIG_BAIDU_SERVER_URL;
 cfg.service.audio_ai_cfg.capture = capture;           /* application-owned */
 cfg.service.audio_ai_cfg.feature_mask = ai_features;  /* zero disables audio AI */
 
@@ -68,11 +66,9 @@ ESP_ERROR_CHECK(esp_llm_baidu_create(&cfg, &llm));
 esp_service_start(ESP_SERVICE_BASE(llm));
 ```
 
-`examples/baidu_rtc_agent` and `examples/baidu_rtc_intercom` are smaller in-component examples that exercise each mode without the full application media graph.
-
 ## Modes and Scenes
 
-`ESP_LLM_BAIDU_MODE` selects the engine:
+`cfg.mode` (`esp_llm_baidu_mode_t`) selects the engine:
 
 | Mode | Description |
 | --- | --- |
@@ -98,17 +94,12 @@ Component Kconfig lives under `ESP LLM Baidu`:
 
 | Option | Default |
 | --- | --- |
-| `ESP_LLM_BAIDU_MODE` | Agent; intercom also selectable |
+| `ESP_LLM_BAIDU_ENABLE` | Enabled; depends on `ESP_LLM_SERVICE_ENABLE` |
 | `ESP_LLM_BAIDU_AGENT_AUDIO_CODEC` | OPUS passthrough with application encode and decode; PCM with SDK-side G.722 also selectable |
-| `ESP_LLM_BAIDU_AGENT_SCENE` | Voice chat |
-| `ESP_LLM_BAIDU_AGENT_VISION_MODE` | Image, a snapshot on cloud request; stream also selectable |
-| `ESP_LLM_BAIDU_VISION_EXPIRE_SEC` | 10 seconds |
+| `ESP_LLM_BAIDU_VOICE_INTERRUPT_ENABLE` | Enabled, with `ESP_LLM_BAIDU_VOICE_INTERRUPT_LEVEL` at 80; only seeds `ESP_LLM_BAIDU_ENGINE_CFG_DEFAULT()` |
 | `ESP_LLM_BAIDU_VIDEO_CODEC` | JPEG; H.264 also selectable |
-| `ESP_LLM_BAIDU_VOICE_INTERRUPT_ENABLE` | Enabled, with `ESP_LLM_BAIDU_VOICE_INTERRUPT_LEVEL` at 80 |
-| `ESP_LLM_BAIDU_AGENT_AUTO_INTERRUPT_ON_WAKEUP` | Enabled |
-| `ESP_LLM_BAIDU_AGENT_GATE_UPLINK_UNTIL_WAKEUP` | Disabled |
-| `ESP_LLM_BAIDU_INTERCOM_USING_VIDEO` | Enabled in intercom mode |
-| `ESP_LLM_BAIDU_INTERCOM_RECEIVING_VIDEO` | Enabled in intercom mode |
+
+Mode, agent scene, vision mode and expiry, and intercom video are not Kconfig options. Set them at runtime in `esp_llm_baidu_cfg_t`: `cfg.mode`, `cfg.agent.scene`, `cfg.vision.vision_mode`, `cfg.vision.vision_expire_sec`, and the video entries of `cfg.service.streams[]`.
 
 ## Backend-Specific API
 
@@ -147,13 +138,20 @@ if (esp_llm_baidu_backend_acquire(llm, &backend) == ESP_OK) {
 - The license key and application credentials are secrets. Keep them out of committed defaults in product builds.
 - Agent audio follows `multimodal_assistant_app`: `AudioIncodecType` is the `send_audio` payload (`opus` or `pcm`); `rtc_ac` / `AudioOutcodecType` is `opus` (application OPUS, no SDK transcode) or `g722` (application PCM, G.722 inside the SDK).
 
+## Third-Party Prebuilt Library Notice
+
+This component wraps the Baidu BRTC SDK (`components/brtc/libs/<target>/libbrtc.a` for `esp32s3`, `esp32s31`, and `esp32p4`, licensed by Baidu under [components/brtc/LICENSE](./components/brtc/LICENSE)) as a third-party prebuilt binary library provided as-is.
+
+- **Scope of responsibility**: Espressif maintains the component source code only and cannot audit or modify the internal implementation of `libbrtc.a`. Any behavioral limitations, errors, or defects originating inside the prebuilt binary or Baidu cloud services (including direct SDK calls made via `esp_llm_baidu_backend_acquire()`) are outside the control and maintenance scope of this component.
+- **Issue reporting**: Component source code can only provide boundary isolation and limited workarounds at the integration layer. Issues isolated to `libbrtc.a` or Baidu cloud services should be reported to Baidu support with chip target, SDK version (`components/brtc/BRTC_SDK_NOTES.md`), and logs, and will be picked up when Baidu releases an updated prebuilt library.
+
 ## Performance
 
 | Item | Value |
 | --- | --- |
 | Agent audio | OPUS 16 kHz mono passthrough by default; PCM 16 kHz with SDK-side G.722 also selectable |
 | Video | JPEG by default, 320x240 at 3 fps from the stream macro; H.264 also selectable |
-| Vision snapshot expiry | `ESP_LLM_BAIDU_VISION_EXPIRE_SEC`, default 10 seconds |
+| Vision snapshot expiry | `cfg.vision.vision_expire_sec`, default 10 seconds (`ESP_LLM_BAIDU_DEFAULT_VISION_EXPIRE_SEC`) |
 | Voice interrupt level | `ESP_LLM_BAIDU_VOICE_INTERRUPT_LEVEL`, default 80 of 100 |
 | Transport | One BRTC room session per device |
 | Application partition | 4 MB in the product example, plus 512 KB for the WakeNet model and 128 KB SPIFFS |
@@ -180,7 +178,7 @@ idf.py build
 
 **What does `esp_llm_service_get_capabilities()` return for this adapter?**
 
-The adapter descriptor advertises a static superset covering audio, video, text, and vision. The instance value is that superset intersected with the streams enabled in `cfg.service.streams[]`, resolved once at create time. Agent and intercom differences are therefore expressed through the enabled streams and the typed configuration, not through a separate mask. Application links do not change it.
+Agent and intercom each have their own static adapter descriptor. Agent advertises audio, video, text input/output, cancel response, vision, function call, and custom data; intercom advertises audio, video, and custom data only. The instance value is that mode's descriptor intersected with the streams enabled in `cfg.service.streams[]`, resolved once at create time. Application links do not change it.
 
 **A vision scene is selected but no image ever reaches the cloud.**
 

@@ -63,7 +63,15 @@ static esp_err_t on_audio_delta(void *ctx, cJSON *root, const char *raw)
         return ESP_OK;
     }
 
-    /* Build the legacy flexible-array event struct for backwards compatibility. */
+    esp_coze_dbg_ws_audio_dl((int)decoded_len);
+    if (chat->config.audio_callback != NULL) {
+        /* Direct path: hand the decoded buffer over without a second copy. */
+        chat->config.audio_callback(decoded, (int)decoded_len, chat->config.audio_callback_ctx);
+        free(decoded);
+        return ESP_OK;
+    }
+
+    /* Build the legacy flexible-array event struct for event_callback users. */
     size_t total = sizeof(esp_coze_chat_audio_data_t) + decoded_len;
     esp_coze_chat_audio_data_t *evt = (esp_coze_chat_audio_data_t *)malloc(total);
     if (evt == NULL) {
@@ -75,7 +83,6 @@ static esp_err_t on_audio_delta(void *ctx, cJSON *root, const char *raw)
     evt->len = (int)decoded_len;
     free(decoded);
 
-    esp_coze_dbg_ws_audio_dl(evt->len);
     esp_coze_post_event_blob(chat, ESP_COZE_CHAT_EVENT_AUDIO_DATA,
                              evt, sizeof(*evt) + decoded_len);
     free(evt);
@@ -136,14 +143,14 @@ static esp_err_t on_chat_created(void *ctx, cJSON *root, const char *raw)
 
 static esp_err_t on_error(void *ctx, cJSON *root, const char *raw)
 {
-    (void)raw;
     coze_chat_t *chat = (coze_chat_t *)ctx;
     char *json = cJSON_PrintUnformatted(root);
-    ESP_LOGE(TAG, "Coze websocket error: %s", json ? json : "(null)");
-    if (json) {
-        esp_coze_post_event_text(chat, ESP_COZE_CHAT_EVENT_CHAT_ERROR, json);
-        free(json);
+    const char *payload = json ? json : raw;
+    ESP_LOGE(TAG, "Coze websocket error: %s", payload ? payload : "(null)");
+    if (payload) {
+        esp_coze_post_event_text(chat, ESP_COZE_CHAT_EVENT_CHAT_ERROR, payload);
     }
+    free(json);
     return ESP_OK;
 }
 

@@ -52,6 +52,22 @@ menu "ESP LLM Volc"
 
     endmenu
 
+    config ESP_LLM_VOLC_TLS_USE_CRT_BUNDLE
+        bool "Verify Volc servers with the ESP-IDF certificate bundle"
+        default n
+        depends on MBEDTLS_CERTIFICATE_BUNDLE
+        help
+            By default the Volc TLS clients (device registration and RTC signalling)
+            trust only the single root certificate built into the component. Enable
+            this to verify servers against the ESP-IDF certificate bundle
+            (esp_crt_bundle) instead, so a server CA change can be handled by the
+            bundle configuration without a component update.
+
+            Note: Device registration uses the bundle on both ESP-IDF 5.x and 6.x.
+            RTC signalling overrides the prebuilt library's TLS verify hook from
+            ESP-IDF 6.x (Mbed TLS 4) onward; on ESP-IDF 5.x, RTC signalling
+            continues to use the built-in root certificate.
+
     rsource "components/volc_conv_ai/Kconfig"
 
 endmenu

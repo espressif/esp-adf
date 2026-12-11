@@ -1,8 +1,8 @@
 dependencies:
   idf:
     version: ">=5.5"
-  esp_llm_volc:
-    version: "*"
+  espressif/esp_llm_volc:
+    version: "~1.0.0-beta1"
     override_path: "../../../../components/esp_llm_volc"
   espressif/esp_audio_capture_service:
     version: "~1.0.0-beta1"

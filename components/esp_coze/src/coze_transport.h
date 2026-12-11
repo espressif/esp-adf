@@ -32,7 +32,8 @@ typedef enum {
     COZE_TRANSPORT_EVENT_DISCONNECTED = 2,  /*!< Connection closed */
     COZE_TRANSPORT_EVENT_ERROR        = 3,  /*!< Client reported an error */
     COZE_TRANSPORT_EVENT_FINISH       = 4,  /*!< WebSocket task ended */
-    COZE_TRANSPORT_EVENT_RAW_WS       = 5,  /*!< Relay of WEBSOCKET_EVENT_* (raw_evt_id valid) */
+    COZE_TRANSPORT_EVENT_RAW_WS       = 5,  /*!< Relay of connection-level WEBSOCKET_EVENT_* (raw_evt_id valid);
+                                                 not emitted for WEBSOCKET_EVENT_DATA */
 } coze_transport_event_t;
 
 /**
@@ -52,7 +53,7 @@ typedef void (*coze_transport_observer_cb_t)(void *ctx,
 /**
  * @brief  Parameters passed to #coze_transport_create.
  *
- * @note  String pointers (uri, bearer_token, task_name) are read only
+ * @note  String pointers (uri, bearer_token, task_name, cert_pem) are read only
  *        during create; they must remain valid until #coze_transport_create returns.
  */
 typedef struct {
@@ -67,6 +68,7 @@ typedef struct {
     bool        task_core_id_set;      /*!< When true, pin the worker to task_core_id */
     int         task_core_id;          /*!< Core index when task_core_id_set is true */
     bool        use_crt_bundle;        /*!< Attach esp_crt_bundle when certificate bundle is enabled */
+    const char *cert_pem;              /*!< Optional PEM CA (NUL-terminated); copied. When set it replaces the bundle */
 } coze_transport_cfg_t;
 
 /** Opaque WebSocket transport wrapper. */
@@ -91,6 +93,10 @@ esp_err_t coze_transport_create(const coze_transport_cfg_t *cfg, coze_transport_
 
 /**
  * @brief  Stop (if started) and free the transport.
+ *
+ * @note  Must not be called from the WebSocket task (any observer/router callback):
+ *        the client task would keep running on freed memory. Callers check
+ *        #coze_transport_in_ws_task first.
  *
  * @param[in]  t  Transport handle, or NULL (no-op).
  */
@@ -121,9 +127,10 @@ void coze_transport_set_observer(coze_transport_t *t,
  * @param[in]  t  Transport handle.
  *
  * @return
- *       - ESP_OK               On success
- *       - ESP_ERR_INVALID_ARG  t or the internal client handle is NULL
- *       - Other                As returned by esp_websocket_client_start
+ *       - ESP_OK                 On success
+ *       - ESP_ERR_INVALID_ARG    t or the internal client handle is NULL
+ *       - ESP_ERR_INVALID_STATE  Transport is already started
+ *       - Other                  As returned by esp_websocket_client_start
  */
 esp_err_t coze_transport_start(coze_transport_t *t);
 
@@ -133,8 +140,9 @@ esp_err_t coze_transport_start(coze_transport_t *t);
  * @param[in]  t  Transport handle.
  *
  * @return
- *       - ESP_OK               On success (including already stopped)
- *       - ESP_ERR_INVALID_ARG  t or the internal client handle is NULL
+ *       - ESP_OK                 On success (including already stopped)
+ *       - ESP_ERR_INVALID_ARG    t or the internal client handle is NULL
+ *       - ESP_ERR_INVALID_STATE  Called from the WebSocket task (an event callback); nothing was stopped
  */
 esp_err_t coze_transport_stop(coze_transport_t *t);
 
@@ -161,6 +169,32 @@ esp_err_t coze_transport_wait_connected(coze_transport_t *t, int timeout_ms);
  *       - false  NULL handle, missing client, or not connected
  */
 bool coze_transport_is_connected(coze_transport_t *t);
+
+/**
+ * @brief  Check whether the calling task is this transport's WebSocket client task.
+ *
+ * @param[in]  t  Transport handle, or NULL.
+ *
+ * @return
+ *       - true   Caller runs on the WebSocket task (inside an event callback)
+ *       - false  Otherwise, or t is NULL
+ */
+bool coze_transport_in_ws_task(coze_transport_t *t);
+
+/**
+ * @brief  Return the WebSocket session sequence number.
+ *
+ * @note  The value starts at 0 and is incremented each time the client reports
+ *        WEBSOCKET_EVENT_CONNECTED, including automatic reconnects. A server-side
+ *        session (and its chat.update configuration) is bound to one value, so a
+ *        changed value means the session configuration must be sent again.
+ *
+ * @param[in]  t  Transport handle, or NULL.
+ *
+ * @return
+ *       - Current  sequence number (0 for NULL or never connected)
+ */
+uint32_t coze_transport_get_session_seq(coze_transport_t *t);
 
 /**
  * @brief  Expose the underlying client for advanced send paths with custom timeouts.

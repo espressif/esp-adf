@@ -100,10 +100,12 @@ typedef struct {
 } volc_data_info_t;
 
 typedef enum {
-    VOLC_EV_UNKNOWN = 0,          // 未知事件
-    VOLC_EV_CONNECTED,            // 成功连接
-    VOLC_EV_DISCONNECTED,         // 断开连接
+    VOLC_EV_UNKNOWN = 0,   // 未知事件
+    VOLC_EV_CONNECTED,     // 成功连接
+    VOLC_EV_DISCONNECTED,  // 断开连接
     VOLC_EV_QUOTA_EXCEEDED,
+    VOLC_EV_USER_OFFLINE,       // 远端用户（智能体）离开房间
+    VOLC_EV_TOKEN_WILL_EXPIRE,  // 入房 Token 即将过期
 } volc_event_code_e;
 
 typedef struct {

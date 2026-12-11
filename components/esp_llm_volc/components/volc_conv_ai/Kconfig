@@ -2,6 +2,9 @@
 config VOLC_RTC_MODE
     bool "Enable Volc RTC transport"
     default y
+    help
+        Required by the esp_llm_volc adapter, which only uses the RTC transport;
+        the build fails with an explicit error when it is disabled.
 
 config VOLC_WS_MODE
     bool "Enable Volc WebSocket transport"

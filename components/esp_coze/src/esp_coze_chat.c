@@ -16,6 +16,7 @@
 #include "sdkconfig.h"
 #include "esp_log.h"
 #include "esp_check.h"
+#include "mbedtls/platform_util.h"
 
 #include "esp_coze_chat_priv.h"
 
@@ -46,30 +47,21 @@ void esp_coze_post_event_blob(coze_chat_t *chat, int32_t event_id,
         return;
     }
 
-    if (event_id == ESP_COZE_CHAT_EVENT_AUDIO_DATA &&
-        size >= sizeof(esp_coze_chat_audio_data_t)) {
-        const esp_coze_chat_audio_data_t *audio = (const esp_coze_chat_audio_data_t *)data;
-        /* Routing contract (esp_coze_chat.h): audio events go to audio_callback
-         * exclusively when one is configured; never silently fall back to
-         * event_callback, even on an empty/zero-length frame. */
-        if (chat->config.audio_callback != NULL) {
-            if (audio->len > 0) {
-                chat->config.audio_callback((const uint8_t *)audio->data, audio->len,
-                                            chat->config.audio_callback_ctx);
-            }
-            return;
-        }
-        if (chat->config.event_callback != NULL) {
-            chat->config.event_callback((esp_coze_chat_event_t)event_id, (void *)data,
-                                        chat->config.event_callback_ctx);
-        }
-        return;
-    }
-
     if (chat->config.event_callback != NULL) {
         chat->config.event_callback((esp_coze_chat_event_t)event_id, (void *)data,
                                     chat->config.event_callback_ctx);
     }
+}
+
+static bool chat_cfg_required_strings_ok(const esp_coze_chat_config_t *cfg)
+{
+    const char *ws = cfg->ws_base_url;
+    const char *bid = cfg->bot_id;
+    const char *tok = cfg->access_token;
+    const char *uid = cfg->user_id;
+    const char *vid = cfg->voice_id;
+    /* user_id may be NULL (a per-device default is derived) but not empty. */
+    return ws && ws[0] && bid && bid[0] && tok && tok[0] && (uid == NULL || uid[0]) && vid && vid[0];
 }
 
 static char *sdk_strdup(const char *str)
@@ -142,12 +134,18 @@ static void destroy_chat(coze_chat_t *chat)
     if (chat->lock) {
         vSemaphoreDelete(chat->lock);
     }
+    if (chat->update_lock) {
+        vSemaphoreDelete(chat->update_lock);
+    }
     clear_parameters(chat);
     free_string_array(chat->subscribe_event);
     free(chat->ws_base_url);
-    free(chat->conv_create_base_url);
     free(chat->bot_id);
-    free(chat->access_token);
+    if (chat->access_token) {
+        /* Bearer credential: wipe before returning the block to the heap. */
+        mbedtls_platform_zeroize(chat->access_token, strlen(chat->access_token));
+        free(chat->access_token);
+    }
     free(chat->user_id);
     free(chat->voice_id);
     free(chat->conversation_id);
@@ -161,15 +159,17 @@ esp_err_t esp_coze_chat_init(esp_coze_chat_config_t *config, esp_coze_chat_handl
     char *uri = NULL;
 
     ESP_RETURN_ON_FALSE(config != NULL && chat_hd != NULL, ESP_ERR_INVALID_ARG, TAG, "Invalid arguments");
-    ESP_RETURN_ON_FALSE(config->bot_id != NULL && config->access_token != NULL && config->voice_id != NULL,
-                        ESP_ERR_INVALID_ARG, TAG, "Fields bot_id, access_token, and voice_id are required");
-    ESP_RETURN_ON_FALSE(config->ws_base_url != NULL, ESP_ERR_INVALID_ARG, TAG, "Field ws_base_url is required");
+    ESP_RETURN_ON_FALSE(chat_cfg_required_strings_ok(config), ESP_ERR_INVALID_ARG, TAG,
+                        "ws_base_url, bot_id, access_token, voice_id required (non-NULL, non-empty); user_id non-empty or NULL");
 
     chat = (coze_chat_t *)calloc(1, sizeof(coze_chat_t));
     ESP_RETURN_ON_FALSE(chat != NULL, ESP_ERR_NO_MEM, TAG, "No memory for chat instance");
 
     memcpy(&chat->config, config, sizeof(esp_coze_chat_config_t));
-    chat->config.websocket_connect_timeout = CONFIG_ESP_COZE_WS_CONNECT_TIMEOUT_MS;
+    if (chat->config.websocket_connect_timeout <= 0) {
+        /* Kconfig is only the default; an explicit positive value takes precedence. */
+        chat->config.websocket_connect_timeout = CONFIG_ESP_COZE_WS_CONNECT_TIMEOUT_MS;
+    }
     chat->config.ws_base_url = NULL;
     chat->config.conv_create_base_url = NULL;
     chat->config.bot_id = NULL;
@@ -177,29 +177,36 @@ esp_err_t esp_coze_chat_init(esp_coze_chat_config_t *config, esp_coze_chat_handl
     chat->config.user_id = NULL;
     chat->config.voice_id = NULL;
     chat->config.subscribe_event = NULL;
+    chat->config.cert_pem = NULL;  /* copied by the transport */
 
     chat->ws_base_url = sdk_strdup(config->ws_base_url);
-    chat->conv_create_base_url = sdk_strdup(config->conv_create_base_url);
     chat->bot_id = sdk_strdup(config->bot_id);
     chat->access_token = sdk_strdup(config->access_token);
-    chat->user_id = sdk_strdup(config->user_id);
+    if (config->user_id != NULL) {
+        chat->user_id = sdk_strdup(config->user_id);
+    } else {
+        /* Per-device default so that devices do not share one Coze user identity. */
+        char default_uid[COZE_DEFAULT_USER_ID_BUF_LEN];
+        ESP_GOTO_ON_ERROR(coze_env_default_user_id(default_uid, sizeof(default_uid)), fail, TAG,
+                          "Default user_id generation failed");
+        chat->user_id = sdk_strdup(default_uid);
+    }
     chat->voice_id = sdk_strdup(config->voice_id);
     chat->subscribe_event = dup_string_array(config->subscribe_event);
 
     ESP_GOTO_ON_FALSE(chat->ws_base_url && chat->bot_id && chat->access_token && chat->voice_id &&
-                          (config->user_id == NULL || chat->user_id != NULL) &&
-                          (config->conv_create_base_url == NULL || chat->conv_create_base_url != NULL) &&
+                          chat->user_id != NULL &&
                           (config->subscribe_event == NULL || chat->subscribe_event != NULL),
                       ESP_ERR_NO_MEM, fail, TAG, "Out of memory while duplicating configuration strings");
 
     chat->lock = xSemaphoreCreateMutex();
     ESP_GOTO_ON_FALSE(chat->lock != NULL, ESP_ERR_NO_MEM, fail, TAG, "Failed to create chat mutex");
+    chat->update_lock = xSemaphoreCreateMutex();
+    ESP_GOTO_ON_FALSE(chat->update_lock != NULL, ESP_ERR_NO_MEM, fail, TAG, "Failed to create update mutex");
 
     /* Build URI: "<ws_base_url>?bot_id=<bot_id>" */
-    size_t uri_len = strlen(chat->ws_base_url) + strlen("?bot_id=") + strlen(chat->bot_id) + 1;
-    uri = (char *)malloc(uri_len);
+    uri = coze_env_build_ws_uri(chat->ws_base_url, chat->bot_id);
     ESP_GOTO_ON_FALSE(uri != NULL, ESP_ERR_NO_MEM, fail, TAG, "No memory for WebSocket URI");
-    snprintf(uri, uri_len, "%s?bot_id=%s", chat->ws_base_url, chat->bot_id);
 
     const char *ws_task_name = CONFIG_ESP_COZE_WS_TASK_NAME;
 #if CONFIG_ESP_COZE_WS_TASK_CORE_ID_SET
@@ -222,6 +229,7 @@ esp_err_t esp_coze_chat_init(esp_coze_chat_config_t *config, esp_coze_chat_handl
         .task_core_id_set = ws_core_set,
         .task_core_id = ws_core_id,
         .use_crt_bundle = true,
+        .cert_pem = config->cert_pem,
     };
     ESP_GOTO_ON_ERROR(coze_transport_create(&tcfg, &chat->transport), fail, TAG,
                       "transport create failed");
@@ -247,7 +255,13 @@ fail:
 
 esp_err_t esp_coze_chat_deinit(esp_coze_chat_handle_t chat_hd)
 {
-    ESP_RETURN_ON_FALSE(chat_hd != NULL, ESP_ERR_INVALID_ARG, TAG, "Invalid handle");
+    if (chat_hd == NULL) {
+        return ESP_OK;  /* Tolerated no-op, same as the TTS / ASR deinit */
+    }
+    /* Freeing the client, router and instance under the running WebSocket task
+     * would leave it executing on freed memory once the callback returns. */
+    ESP_RETURN_ON_FALSE(!coze_transport_in_ws_task(((coze_chat_t *)chat_hd)->transport),
+                        ESP_ERR_INVALID_STATE, TAG, "Deinit must not be called from a chat callback");
     destroy_chat((coze_chat_t *)chat_hd);
     return ESP_OK;
 }
@@ -267,7 +281,13 @@ esp_err_t esp_coze_chat_start(esp_coze_chat_handle_t chat_hd)
         return err;
     }
     ESP_LOGI(TAG, "WebSocket session connected");
-    return esp_coze_proto_send_update(chat);
+    err = esp_coze_proto_ensure_session_config(chat);
+    if (err != ESP_OK) {
+        /* Do not leave the client task running (and auto-reconnecting) after a failed start. */
+        ESP_LOGE(TAG, "Initial 'chat.update' failed: %s", esp_err_to_name(err));
+        coze_transport_stop(chat->transport);
+    }
+    return err;
 }
 
 esp_err_t esp_coze_chat_stop(esp_coze_chat_handle_t chat_hd)
@@ -339,7 +359,6 @@ esp_err_t esp_coze_set_chat_config_conversation_id(esp_coze_chat_handle_t chat_h
     ESP_COZE_LOCK(chat);
     free(chat->conversation_id);
     chat->conversation_id = copy;
-    chat->conversation_id_set = true;
     ESP_COZE_UNLOCK(chat);
     return ESP_OK;
 }

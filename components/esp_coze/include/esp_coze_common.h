@@ -14,7 +14,12 @@
 extern "C" {
 #endif  /* __cplusplus */
 
-/** Default Coze streaming WebSocket base URL (path `/v1/chat`). */
+/**
+ * Default Coze streaming WebSocket base URL (path `/v1/chat`).
+ *
+ * @note  This is the bot conversation endpoint; chat, TTS and ASR all use it. It is
+ *        not Coze's dedicated speech-synthesis WebSocket (see esp_coze_tts.h).
+ */
 #define COZE_DEFAULT_WS_BASE_URL  "wss://ws.coze.cn/v1/chat"
 
 /**

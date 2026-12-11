@@ -18,6 +18,10 @@ extern "C" {
 
 /**
  * @brief  Volc IoT credentials
+ *
+ * @note  Unless engine.config_json_raw is set, the first four strings are placed in the
+ *        generated engine JSON as is; create rejects values containing double quotes,
+ *        backslashes or control characters with ESP_ERR_INVALID_ARG.
  */
 typedef struct {
     const char *instance_id;     /*!< Volc IoT instance ID, required */
@@ -153,7 +157,8 @@ esp_err_t esp_llm_volc_backend_acquire(esp_llm_service_t *service,
  * @return
  *       - ESP_OK                 On success
  *       - ESP_ERR_INVALID_ARG    If service is NULL
- *       - ESP_ERR_INVALID_STATE  If no borrow is outstanding
+ *       - ESP_ERR_INVALID_STATE  If no borrow is outstanding, or the caller is not the
+ *                                task that acquired it (the borrow stays outstanding)
  *       - ESP_ERR_NOT_SUPPORTED  If service does not run the Volc adapter
  */
 esp_err_t esp_llm_volc_backend_release(esp_llm_service_t *service);

@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include "freertos/FreeRTOS.h"
@@ -61,21 +62,20 @@ typedef struct {
  *         transport and router; chat-specific configuration fields stay here.
  */
 typedef struct coze_chat {
-    coze_transport_t       *transport;                        /*!< Owns the WebSocket client */
-    coze_router_t          *router;                           /*!< Dispatches complete JSON text frames */
-    esp_coze_chat_config_t  config;                           /*!< Copy of user-facing fields (pointers cleared) */
-    char                   *ws_base_url;                      /*!< Owned deep copy */
-    char                   *conv_create_base_url;             /*!< Owned deep copy */
-    char                   *bot_id;                           /*!< Owned deep copy */
-    char                   *access_token;                     /*!< Owned deep copy */
-    char                   *user_id;                          /*!< Owned deep copy (may be NULL) */
-    char                   *voice_id;                         /*!< Owned deep copy */
-    char                  **subscribe_event;                  /*!< NULL-terminated array of owned strings */
-    char                   *conversation_id;                  /*!< Owned deep copy (may be NULL) */
-    bool                    conversation_id_set;              /*!< True after an explicit conversation id was set */
-    char                    event_id[COZE_EVENT_ID_BUF_LEN];  /*!< Last generated outbound event id */
+    coze_transport_t       *transport;        /*!< Owns the WebSocket client */
+    coze_router_t          *router;           /*!< Dispatches complete JSON text frames */
+    esp_coze_chat_config_t  config;           /*!< Copy of user-facing fields (pointers cleared) */
+    char                   *ws_base_url;      /*!< Owned deep copy */
+    char                   *bot_id;           /*!< Owned deep copy */
+    char                   *access_token;     /*!< Owned deep copy */
+    char                   *user_id;          /*!< Owned deep copy (may be NULL) */
+    char                   *voice_id;         /*!< Owned deep copy */
+    char                  **subscribe_event;  /*!< NULL-terminated array of owned strings */
+    char                   *conversation_id;  /*!< Owned deep copy (may be NULL) */
+    atomic_uint_least32_t   update_seq;       /*!< Transport session seq of the last sent chat.update */
     coze_parameter_list_t   chat_parameters;
-    SemaphoreHandle_t       lock;  /*!< Serialises configuration and sends */
+    SemaphoreHandle_t       lock;         /*!< Guards configuration fields; never held across network I/O */
+    SemaphoreHandle_t       update_lock;  /*!< Serialises reconnect chat.update re-sends */
 } coze_chat_t;
 
 /* ---- Protocol senders (chat-specific) -------------------------------------- */
@@ -92,6 +92,11 @@ typedef struct coze_chat {
  *       - ESP_FAIL             WebSocket send failed after retries
  */
 esp_err_t esp_coze_proto_send_update(coze_chat_t *chat);
+
+/**
+ * @brief  Ensure chat.update has been sent for the current transport session.
+ */
+esp_err_t esp_coze_proto_ensure_session_config(coze_chat_t *chat);
 
 /**
  * @brief  Send input_audio_buffer.append with one uplink chunk (base64 inside JSON).
@@ -205,7 +210,7 @@ void esp_coze_post_event(coze_chat_t *chat, int32_t event_id);
 void esp_coze_post_event_text(coze_chat_t *chat, int32_t event_id, const char *text);
 
 /**
- * @brief  Posts event_id with a blob payload (audio uses dedicated routing).
+ * @brief  Posts event_id with a blob payload to event_callback.
  */
 void esp_coze_post_event_blob(coze_chat_t *chat, int32_t event_id,
                               const void *data, size_t size);

@@ -18,8 +18,7 @@ Official platform docs:
 
 Default endpoint: `wss://dashscope.aliyuncs.com/api-ws/v1/inference`.
 
-Product example: `adf_examples/ai_agent/esp_llm_tongyi_agent`.
-In-component chat: `examples/tongyi_chat`.
+Product example: `adf_examples/ai_agent/esp_llm_tongyi_agent_app`.
 
 ## Ownership
 
@@ -63,7 +62,7 @@ under `ESP Tongyi` also sets WebSocket buffer, send, and image limits.
 Vision is **one-shot**, not a linked camera stream. Push a JPEG with
 `esp_llm_service_send_frame()`.
 
-Capabilities: `AUDIO_INPUT`, `AUDIO_OUTPUT`, `CANCEL_RESPONSE`, `VISION`.
+Capabilities: `AUDIO_INPUT`, `AUDIO_OUTPUT`, `TEXT_OUTPUT`, `CANCEL_RESPONSE`, `VISION`.
 `TEXT_INPUT` and `CUSTOM_DATA` are not advertised (`send_text` /
 `send_custom_data` are NULL).
 
@@ -121,7 +120,7 @@ Subscribe with `esp_service_event_subscribe()`. Common IDs:
 | `DISCONNECTED` | `DISCONNECTED` | none |
 | `MEDIA_READY` | `SESSION_READY` | session is Started |
 | `TEXT` | `SPEECH_CONTENT` / `RESPONDING_CONTENT` | user ASR or assistant text |
-| `ERROR` | `ERROR` | JSON from the platform |
+| `ERROR` | `ERROR` | JSON from the platform; plain text for SDK errors (reconnect exhausted, RX assembly failure) |
 | `FINISHED` | — | chat turn complete |
 | `WAKEUP` / `VAD` | — | from AFE, not Tongyi |
 

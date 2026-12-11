@@ -65,43 +65,54 @@ typedef void *esp_coze_tts_handle_t;
 /**
  * @brief  TTS-only configuration. Strings are deep-copied at #esp_coze_tts_init time.
  *
- *         ws_base_url, bot_id, access_token, user_id, and voice_id must all be
- *         non-NULL and non-empty. #ESP_COZE_TTS_DEFAULT_CONFIG supplies URL, user_id, and
- *         voice_id placeholders; set bot_id and access_token before init.
+ *         ws_base_url, bot_id, access_token, and voice_id must all be non-NULL and
+ *         non-empty; user_id must be non-empty or NULL (NULL derives a per-device id).
+ *         #ESP_COZE_TTS_DEFAULT_CONFIG supplies URL and voice_id placeholders; set
+ *         bot_id and access_token before init.
  *
- * @note  Each handle owns one WebSocket connection and one mutex. APIs on the
- *         same handle are safe to call from multiple tasks (serialised by the
- *         internal mutex); none of them are ISR-safe. Callbacks run on the
- *         WebSocket client task; keep callback bodies short.
+ * @note  Each handle owns one WebSocket connection. Send APIs on the same handle
+ *         may be called from multiple tasks (frames are serialised by the WebSocket
+ *         client), except #esp_coze_tts_deinit, which requires that no other task is
+ *         still using the handle. None of them are ISR-safe. Callbacks run on the
+ *         WebSocket client task; keep callback bodies short and do not call
+ *         #esp_coze_tts_stop or #esp_coze_tts_deinit from them.
  */
 typedef struct {
     char                          *ws_base_url;                /*!< WebSocket base URL (required) */
     char                          *bot_id;                     /*!< Bot ID (required) */
     char                          *access_token;               /*!< PAT or OAuth/JWT bearer token (required) */
-    char                          *user_id;                    /*!< User ID (required) */
+    char                          *user_id;                    /*!< User ID; NULL derives a per-device "esp_<base
+                                                                    MAC>", empty is rejected */
     char                          *voice_id;                   /*!< Voice ID; see Coze sys_voice list (required) */
     esp_coze_audio_type_t          downlink_audio_type;        /*!< Downlink codec: OPUS / PCM / G711A / G711U */
     int                            downlink_bitrate;           /*!< Opus bitrate in bits/s; ignored for PCM/G711 */
     int                            downlink_frame_size_ms;     /*!< Output frame size in milliseconds */
     int                            downlink_speech_rate;       /*!< Speech-rate adjustment in -50..100 (default 0) */
-    int                            websocket_connect_timeout;  /*!< Wait-for-connected timeout in ms (overridden by Kconfig at init) */
-    esp_coze_tts_event_callback_t  event_callback;             /*!< Optional event callback; NULL to suppress notifications */
-    esp_coze_tts_audio_callback_t  audio_callback;             /*!< Optional decoded-audio callback; NULL to suppress audio delivery */
+    int                            websocket_connect_timeout;  /*!< Wait-for-connected timeout in ms; <= 0 uses
+                                                                    CONFIG_ESP_COZE_WS_CONNECT_TIMEOUT_MS */
+    esp_coze_tts_event_callback_t  event_callback;             /*!< Optional event callback; NULL to suppress
+                                                                    notifications */
+    esp_coze_tts_audio_callback_t  audio_callback;             /*!< Optional decoded-audio callback; NULL to suppress
+                                                                    audio delivery */
     void                          *event_callback_ctx;         /*!< Context forwarded to event_callback */
     void                          *audio_callback_ctx;         /*!< Context forwarded to audio_callback */
+    const char                    *cert_pem;                   /*!< Optional PEM CA certificate (NUL-terminated) used
+                                                                    to verify the server instead of the certificate
+                                                                    bundle; copied at init. NULL uses the bundle
+                                                                    (CONFIG_MBEDTLS_CERTIFICATE_BUNDLE) */
 } esp_coze_tts_config_t;
 
 #define ESP_COZE_TTS_DEFAULT_CONFIG()  {                    \
     .ws_base_url               = COZE_DEFAULT_WS_BASE_URL,  \
     .bot_id                    = NULL,                      \
     .access_token              = NULL,                      \
-    .user_id                   = "device",                  \
+    .user_id                   = NULL,                      \
     .voice_id                  = "7426720361733144585",     \
     .downlink_audio_type       = ESP_COZE_AUDIO_TYPE_OPUS,  \
     .downlink_bitrate          = 16000,                     \
     .downlink_frame_size_ms    = 60,                        \
     .downlink_speech_rate      = 0,                         \
-    .websocket_connect_timeout = 30000,                     \
+    .websocket_connect_timeout = 0,                         \
     .event_callback            = NULL,                      \
     .audio_callback            = NULL,                      \
     .event_callback_ctx        = NULL,                      \
@@ -132,12 +143,14 @@ esp_err_t esp_coze_tts_init(const esp_coze_tts_config_t *config, esp_coze_tts_ha
  * @brief  Stop (if running) and free the TTS session.
  *
  * @note  Safe to call when not started. After return, handle is invalid and
- *         must not be reused.
+ *         must not be reused. Must not be called from a TTS callback (WebSocket task),
+ *         and no other task may still be using the handle.
  *
  * @param[in]  handle  Handle returned by #esp_coze_tts_init, or NULL
  *
  * @return
- *       - ESP_OK  Always; passing NULL is a tolerated no-op
+ *       - ESP_OK                 On success; passing NULL is a tolerated no-op
+ *       - ESP_ERR_INVALID_STATE  Called from a TTS callback; nothing was freed
  */
 esp_err_t esp_coze_tts_deinit(esp_coze_tts_handle_t handle);
 
@@ -158,20 +171,30 @@ esp_err_t esp_coze_tts_start(esp_coze_tts_handle_t handle);
 /**
  * @brief  Stop the WebSocket. Safe to call when not started.
  *
+ * @note  Must not be called from a TTS callback (WebSocket task).
+ *
  * @param[in]  handle  Handle returned by #esp_coze_tts_init
  *
  * @return
- *       - ESP_OK               On success
- *       - ESP_ERR_INVALID_ARG  handle is NULL
+ *       - ESP_OK                 On success
+ *       - ESP_ERR_INVALID_ARG    handle is NULL
+ *       - ESP_ERR_INVALID_STATE  Called from a TTS callback; the session keeps running
  */
 esp_err_t esp_coze_tts_stop(esp_coze_tts_handle_t handle);
 
 /**
- * @brief  Submit text to be synthesised.
+ * @brief  Submit text as a user turn and receive the bot's spoken reply.
  *
- *         Sends conversation.message.create with content_type "text".
- *         Audio comes back via audio_callback as conversation.audio.delta
- *         arrives.
+ *         Sends conversation.message.create (role "user", type "question",
+ *         content_type "text") on the bot chat endpoint. The bot generates an
+ *         answer and its speech comes back via audio_callback as
+ *         conversation.audio.delta arrives.
+ *
+ * @note  The audio is the bot's reply, not a direct synthesis of text, and each
+ *        call consumes a bot conversation turn. To have exactly text spoken
+ *        (prompts, notifications), configure the bot identified by bot_id to
+ *        repeat the user input verbatim. Coze's dedicated speech-synthesis
+ *        WebSocket is not used by this module.
  *
  * @param[in]  handle  Handle returned by #esp_coze_tts_init
  * @param[in]  text    NUL-terminated UTF-8 text to synthesise

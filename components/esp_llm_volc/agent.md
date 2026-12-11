@@ -16,11 +16,15 @@ Official platform docs:
 - [Volcengine RTC](https://www.volcengine.com/docs/6348)
 - Embedded kit notes under `components/volc_conv_ai/README.md`
 
-The product example (`adf_examples/ai_agent/esp_llm_volc_agent`) is
+The product example (`adf_examples/ai_agent/esp_llm_volc_agent_app`) is
 **audio-only RTC**. It disables `VIDEO_UP` and `VIDEO_DN`. The adapter itself
 can advertise video when those streams are enabled.
 
-In-component chat: `examples/volc_chat`.
+`components/volc_conv_ai` bundles Volcengine's prebuilt `libVolcEngineRTCLite.a`;
+internal behavior inside the prebuilt binary cannot be audited or modified in
+source, and `volc_rtc_destroy()` intentionally leaks the RTC instance on
+`on_fini_notify` timeout to prevent use-after-free (see
+`README.md#third-party-prebuilt-library-notice`).
 
 ## Ownership
 
@@ -67,7 +71,7 @@ cfg.service.streams[ESP_LLM_MEDIA_STREAM_VIDEO_UP].enabled = false;
 cfg.service.streams[ESP_LLM_MEDIA_STREAM_VIDEO_DN].enabled = false;
 ```
 
-Audio codec comes from Kconfig (Opus / G.711A / G.711U / PCM). G.711 is
+Audio codec comes from Kconfig (Opus / G.711A / G.711U). G.711 is
 8 kHz on the wire; the example keeps the I2S / AFE clock at 16 kHz and
 encodes down.
 

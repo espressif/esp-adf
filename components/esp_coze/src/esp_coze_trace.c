@@ -17,12 +17,35 @@
 
 static const char *TAG_TR = "ESP_COZE_TRACE";
 
+static bool is_audio_append_tx(const char *op, const char *data, int len)
+{
+    if (op != NULL && (strstr(op, "audio.append") != NULL ||
+                       strstr(op, "input_audio_buffer.append") != NULL)) {
+        return true;
+    }
+    static const char needle[] = "\"input_audio_buffer.append\"";
+    const size_t needle_len = sizeof(needle) - 1;
+    if (data != NULL && (size_t)len >= needle_len) {
+        for (size_t i = 0; i + needle_len <= (size_t)len; i++) {
+            if (memcmp(data + i, needle, needle_len) == 0) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 void esp_coze_dbg_ws_tx(const char *op, const char *data, int len)
 {
     if (data == NULL || len <= 0) {
         return;
     }
-    ESP_LOGI(TAG_TR, "WS TX [%s] len=%d: %.*s", op ? op : "ws", len, len, data);
+    const char *label = op ? op : "ws";
+    if (is_audio_append_tx(op, data, len)) {
+        ESP_LOGI(TAG_TR, "WS TX [%s] JSON_len=%d (base64 audio omitted)", label, len);
+        return;
+    }
+    ESP_LOGI(TAG_TR, "WS TX [%s] len=%d: %.*s", label, len, len, data);
 }
 
 void esp_coze_dbg_ws_rx_text(const char *raw)

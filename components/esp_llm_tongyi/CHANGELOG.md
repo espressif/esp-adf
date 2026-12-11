@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.0.0-beta1
+
+### Bug Fixes
+
+- Harden Tongyi session/transport lifecycle, control-thread teardown, and reconnect backoff/cancellation
+- Support RFC 6455 multi-frame WebSocket fragmentation and interleaved control frames
+- Fix Opus downlink PTS calculation, `cancel_response()` throttling/EOS handling, and `WEBSOCKET_EVENT_CLOSED` handling
+- Zero API key buffers before free, advertise `ESP_LLM_CAP_TEXT_OUTPUT`, and align `esp_llm_service` dependency to `~1.0.0-beta1`
+
 ## v0.5.0~1
 
 ### Changes

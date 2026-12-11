@@ -1,4 +1,4 @@
-version: "0.5.0~1"
+version: "1.0.0-beta1"
 description: Baidu RTC adapter for esp_llm_service (agent + intercom)
 url: https://github.com/espressif/esp-adf/tree/master/components/esp_llm_baidu
 issues: https://github.com/espressif/esp-adf/issues
@@ -18,7 +18,15 @@ targets:
   - esp32s31
   - esp32p4
 
+files:
+  exclude:
+    - "**/*.pdf"
+    - "test_apps/**/*"
+
 dependencies:
+  # Bundled libbrtc.a supports ESP-IDF >=5.4 including 6.x (components/brtc/BRTC_SDK_NOTES.md)
+  idf:
+    version: ">=5.4"
   espressif/esp_llm_service:
     require: public
     version: "~1.0.0-beta1"

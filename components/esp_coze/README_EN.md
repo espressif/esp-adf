@@ -11,14 +11,14 @@
 | API | Header | Role |
 | --- | ------ | ---- |
 | Chat (voice + text streaming) | [`esp_coze_chat.h`](./include/esp_coze_chat.h) | Full duplex: mic uplink, subtitles, downlink audio/events. |
-| TTS | [`esp_coze_tts.h`](./include/esp_coze_tts.h) | Push text; receive decoded audio in a callback. |
+| TTS | [`esp_coze_tts.h`](./include/esp_coze_tts.h) | Push text as a user turn to the bot; receive the decoded audio of the bot's reply in a callback. For verbatim playback, configure the bot to repeat its input (this is not Coze's dedicated speech-synthesis endpoint). |
 | ASR | [`esp_coze_asr.h`](./include/esp_coze_asr.h) | Stream uplink audio; receive transcripts in events. |
 
 HTTP helpers for OAuth/JWT live in [`esp_coze_jwt.h`](./include/esp_coze_jwt.h) and [`esp_coze_http.h`](./include/esp_coze_http.h).
 
 ## Kconfig (`ESP COZE Chat`)
 
-Component-wide settings live under **`menuconfig → ESP COZE Chat`** (see [`Kconfig`](./Kconfig) in this directory). Most apply at `esp_coze_chat_init()` and override matching fields in `esp_coze_chat_config_t` where noted; **`ESP_COZE_WS_BUFFER_SIZE`** and **WebSocket task affinity** (`task_core_id_set` / `task_core_id`) are applied only via Kconfig (not fields on `esp_coze_chat_config_t`).
+Component-wide settings live under **`menuconfig → ESP COZE Chat`** (see [`Kconfig`](./Kconfig) in this directory). They apply when initializing Chat, TTS, or ASR (`esp_coze_*_init()`): `ESP_COZE_WS_CONNECT_TIMEOUT_MS` acts only as the default for `websocket_connect_timeout` when that field is `<= 0` (a positive field value takes precedence), while the other WebSocket transport options (buffer size, task priority/stack/affinity, reconnect and send timeouts) are configured solely via Kconfig.
 
 | Option | Role |
 | ------ | ---- |
@@ -28,9 +28,9 @@ Component-wide settings live under **`menuconfig → ESP COZE Chat`** (see [`Kco
 | `ESP_COZE_WS_TASK_CORE_ID_SET` | If enabled, pin the worker to **`ESP_COZE_WS_TASK_CORE_ID`** (`task_core_id_set` / `task_core_id`). |
 | `ESP_COZE_WS_TASK_CORE_ID` | Core **0** or **1** when pinning is enabled (ignored otherwise). |
 | `ESP_COZE_WS_BUFFER_SIZE` | `esp_websocket_client_config_t.buffer_size`; range 1 KiB-128 KiB; default 20480. |
-| `ESP_COZE_WS_RECONNECT_TIMEOUT_MS` | `reconnect_timeout_ms` for link drops. |
+| `ESP_COZE_WS_RECONNECT_TIMEOUT_MS` | `reconnect_timeout_ms` for link drops. The client reconnects automatically; because every new session starts with server defaults, the component re-sends `chat.update` (codec, voice, subscriptions, VAD, ids) before the next uplink message after a reconnect. |
 | `ESP_COZE_WS_NETWORK_TIMEOUT_MS` | Network I/O timeout for sends/recvs. |
-| `ESP_COZE_WS_CONNECT_TIMEOUT_MS` | Max wait after start until the session reports connected (`websocket_connect_timeout`). |
+| `ESP_COZE_WS_CONNECT_TIMEOUT_MS` | Default max wait after start until the session reports connected (default 30000 ms); `*_DEFAULT_CONFIG()` sets `websocket_connect_timeout` to `0` so this Kconfig value is used when the field is `<= 0`, while a positive field value takes precedence. |
 | `ESP_COZE_WS_AUDIO_SEND_TIMEOUT_MS` | Timeout for `esp_websocket_client_send_text()` on uplink `input_audio_buffer.append` (default 20000 ms). |
 | `ESP_COZE_DEBUG_TRACE_DATA` | Log uplink/downlink JSON text at INFO; for audio-related events only byte lengths are logged to avoid huge base64 dumps. |
 
@@ -115,6 +115,8 @@ void app_demo(void)
 - Tune WebSocket buffers and timeouts from menuconfig using the **Kconfig (`ESP COZE Chat`)** section and table above.
 - All string fields in `esp_coze_chat_config_t` are deep-copied during `esp_coze_chat_init`; the caller is free to modify or release the original buffers afterwards.
 - Callbacks run **synchronously on the WebSocket client task**. Avoid blocking; copy into a queue and process from another task if needed.
+- Do **not** call `*_stop` or `*_deinit` from a callback (for example on `ERROR`/`DISCONNECTED`); they return `ESP_ERR_INVALID_STATE` there. Notify another task and stop/deinit from it. Before `*_deinit`, make sure no other task is still calling APIs on the same handle.
+- Send and setter APIs (for example `esp_coze_chat_send_audio_cancel`, `esp_coze_chat_update_chat`, setters, `esp_coze_chat_get_config_conversation_id`) may be called from a callback: the instance lock only guards configuration and is never held while a frame is being sent, so a callback does not wait for another task's pending uplink send.
 - With `audio_callback` set, decoded downlink audio is delivered only through `(data, len)`. Without `audio_callback`, `event_callback` may receive `ESP_COZE_CHAT_EVENT_AUDIO_DATA` with `esp_coze_chat_audio_data_t *` valid until the callback returns.
 - See [`esp_llm_coze_agent_app`](https://github.com/espressif/esp-adf/tree/master/adf_examples/ai_agent/esp_llm_coze_agent_app) for a complete reference application. It connects through `esp_llm_coze` and supports direct talk, wake word, and barge-in.
 

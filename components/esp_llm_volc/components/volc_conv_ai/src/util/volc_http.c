@@ -5,6 +5,7 @@
 
 #include "webclient.h"
 #include "tls_certificate.h"
+#include "volc_osal.h"
 #include "util/volc_list.h"
 #include "util/volc_log.h"
 
@@ -25,12 +26,23 @@ char* volc_http_post(const char* uri, const char* post_data, int data_len)
     webclient_header_fields_add(session, "Content-Length: %d\r\n", strlen(post_data));
 
     /* send POST request by default header */
-    if ((resp_status = webclient_post(session, uri, post_data, data_len)) != 200) {
-        LOGE("webclient POST request failed, response(%d) error.\n", resp_status);
+    resp_status = webclient_post(session, uri, post_data, data_len);
+    if (resp_status < 0) {
+        /* Transport failure: there is no response to read. */
+        LOGE("webclient POST request failed, error(%d).", resp_status);
+        goto err_out_label;
+    }
+    if (resp_status != 200) {
+        /* Keep the body: Volc OpenAPI reports errors (e.g. license exhausted) in
+           ResponseMetadata.Error, which the callers map to error codes. */
+        LOGE("webclient POST request failed, response(%d) error.", resp_status);
     }
 
-    webclient_response(session, (void**) &buffer, &res_len);
-    LOGD("url: %s, request: %s, response: %s", uri, post_data, buffer);
+    if (webclient_response(session, (void **)&buffer, &res_len) < 0) {
+        HAL_SAFE_FREE(buffer);
+    }
+    /* Request and response carry signatures and tokens; log sizes only. */
+    LOGD("url: %s, status: %d, request: <%d bytes>, response: <%d bytes>", uri, resp_status, data_len, (int)res_len);
 err_out_label:
     if (session) {
         webclient_close(session);

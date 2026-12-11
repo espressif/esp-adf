@@ -14,7 +14,7 @@ Adapter 只拥有 DashScope 会话。Capture 和 player 仍归应用所有；ada
 - upstream 类型可在纯音频与音频加视频之间选择，供视觉应用使用
 - 一次性图像输入：把 JPEG 作为 VIDEO `esp_media_frame_t` 经 `esp_llm_service_send_frame()` 推送
 - 图像意图逐帧决定：`frame.user_data` 为提示词字符串时请求回答，为 NULL 时只更新会话图像
-- 通过 `esp_llm_service_send_text()` 输入文本，通过 `esp_llm_service_cancel_response()` 取消回答
+- 通过 `esp_llm_service_cancel_response()` 取消回答（不支持通过 `esp_llm_service_send_text()` 输入文本）
 - 对话状态和朗读文本以 `esp_llm_service` 事件转发
 - Audio AI 功能挂载到应用 capture 上：AEC、NS、VAD 和 WakeNet
 - 不使用 RTC 视频轨道；`VIDEO_UP` 保持关闭，也不需要 `video_up` 槽位
@@ -26,7 +26,6 @@ esp_llm_tongyi/
 ├── include/esp_llm_tongyi.h       Typed 配置、DEFAULT 宏和 create 函数
 ├── src/esp_llm_tongyi_adapter.c   基于 esp_tongyi 的 adapter 实现
 ├── components/esp_tongyi/         DashScope WebSocket SDK
-├── examples/tongyi_chat/          组件内对话示例
 ├── test_apps/                     离线的 create、流信息和控制面测试
 ├── Kconfig                        音频档位选项
 └── agent.md                       Adapter 实现、事件与视觉指引
@@ -34,10 +33,10 @@ esp_llm_tongyi/
 
 ## 快速开始
 
-产品例程是 [`adf_examples/ai_agent/esp_llm_tongyi_agent`](../../adf_examples/ai_agent/esp_llm_tongyi_agent)。它把媒体所有权留在应用侧，并演示了对话和视觉两条流程：
+产品例程是 [`adf_examples/ai_agent/esp_llm_tongyi_agent_app`](../../adf_examples/ai_agent/esp_llm_tongyi_agent_app)。它把媒体所有权留在应用侧，并演示了对话和视觉两条流程：
 
 ```bash
-cd adf_examples/ai_agent/esp_llm_tongyi_agent
+cd adf_examples/ai_agent/esp_llm_tongyi_agent_app
 idf.py set-target esp32s3
 idf.py bmgr -b esp32_s3_korvo_2_3
 idf.py menuconfig   # Wi-Fi 以及 DashScope API key、workspace ID 和应用 ID
@@ -62,7 +61,7 @@ ESP_ERROR_CHECK(esp_llm_tongyi_create(&cfg, &llm));
 esp_service_start(ESP_SERVICE_BASE(llm));
 ```
 
-`examples/tongyi_chat` 是组件内的小型示例，不搭建完整应用媒体图即可验证 adapter。
+示例中的 `CONFIG_TONGYI_API_KEY` 只为简化代码：通过 Kconfig 配置的 key 会以明文写入 `sdkconfig` 和固件镜像。产品中应在运行时获取 key，例如从加密的 NVS 分区读取或由配网流程下发。adapter 不再保留 `api_key` 副本；SDK 只保留一份深拷贝并在 destroy 时清零（需注意 `esp_websocket_client` 内部还会持有一份 `Authorization` 请求头副本，在 `esp_tongyi_destroy()` 时直接释放而不清零），因此 `esp_llm_tongyi_create()` 返回后调用者即可清零并释放自己的缓冲区。
 
 ## 视觉
 
