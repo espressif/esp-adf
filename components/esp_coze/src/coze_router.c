@@ -20,9 +20,13 @@ static const char *TAG = "COZE_ROUTER";
 
 #define COZE_ROUTER_MAX_TABLES  4
 
+/* High-rate streaming events are not logged per frame (they would flood the
+ * console from the WebSocket task). */
 static bool should_log_rx_event(const char *event_type)
 {
-    return event_type != NULL && strcmp(event_type, "conversation.audio.delta") != 0;
+    return event_type != NULL &&
+           strcmp(event_type, "conversation.audio.delta") != 0 &&
+           strcmp(event_type, "conversation.message.delta") != 0;
 }
 
 typedef struct {
@@ -109,8 +113,10 @@ esp_err_t coze_router_dispatch_text(coze_router_t *r, const char *raw)
     cJSON *event_type = cJSON_GetObjectItem(root, "event_type");
     if (cJSON_IsString(event_type) && event_type->valuestring != NULL) {
         const char *type = event_type->valuestring;
+        /* Metadata only: payloads carry transcripts, subtitles and ids. Full frames
+         * are logged by the CONFIG_ESP_COZE_DEBUG_TRACE_DATA text tap instead. */
         if (should_log_rx_event(type)) {
-            ESP_LOGI(TAG, "WS RX event=%s: %s", type, raw);
+            ESP_LOGI(TAG, "WS RX event=%s len=%u", type, (unsigned)strlen(raw));
         }
         for (size_t t = 0; t < r->table_count; t++) {
             const router_table_t *rt = &r->tables[t];

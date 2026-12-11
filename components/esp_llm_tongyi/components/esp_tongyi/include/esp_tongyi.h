@@ -32,6 +32,8 @@ extern "C" {
 #define ESP_TONGYI_UPSTREAM_TYPE_AUDIO_VIDEO     "AudioAndVideo"
 #define ESP_TONGYI_DEFAULT_UPSTREAM_MODE         "duplex"
 #define ESP_TONGYI_DEFAULT_RECONNECT_DELAY_MS    (1000)
+#define ESP_TONGYI_RECONNECT_MAX_DELAY_MS        (30000U)
+#define ESP_TONGYI_DEFAULT_RECONNECT_ATTEMPTS    (0U)
 #define ESP_TONGYI_DEFAULT_BUFFER_SIZE           (20480)
 #define ESP_TONGYI_DEFAULT_SEND_TIMEOUT_MS       (3000)
 #define ESP_TONGYI_DEFAULT_CONNECT_TIMEOUT_MS    (5000)
@@ -101,21 +103,26 @@ typedef enum {
  * @brief  Callback event types posted by the SDK
  *
  *         Payload pointers are only valid during callback execution.
- *         Callbacks run on the WebSocket or control task. Do not call blocking
- *         send APIs from a callback; use #esp_tongyi_post_directive instead.
+ *         Callbacks usually run on the WebSocket or control task. When a send
+ *         (for example esp_tongyi_send_audio()) fails, the WebSocket client may
+ *         report ERROR or DISCONNECTED synchronously, so the callback can also
+ *         run on the thread that called the send API. Keep callbacks short and
+ *         non-blocking, and do not call blocking send APIs from a callback; use
+ *         #esp_tongyi_post_directive instead.
  */
 typedef enum {
-    ESP_TONGYI_EVENT_CONNECTED          =  1,  /*!< WebSocket connected */
-    ESP_TONGYI_EVENT_DISCONNECTED       =  2,  /*!< WebSocket disconnected */
-    ESP_TONGYI_EVENT_SESSION_READY      =  3,  /*!< Server Started; dialog_id is available */
-    ESP_TONGYI_EVENT_AUDIO              =  4,  /*!< Downlink audio bytes in event_data->audio */
-    ESP_TONGYI_EVENT_DIALOG_STATE       =  5,  /*!< Dialog state in event_data->dialog_state */
-    ESP_TONGYI_EVENT_SPEECH_STARTED     =  6,  /*!< No extra payload */
-    ESP_TONGYI_EVENT_SPEECH_CONTENT     =  7,  /*!< ASR text in event_data->text */
-    ESP_TONGYI_EVENT_RESPONDING_STARTED =  8,  /*!< No extra payload */
-    ESP_TONGYI_EVENT_RESPONDING_CONTENT =  9,  /*!< Reply JSON in event_data->text */
+    ESP_TONGYI_EVENT_CONNECTED          = 1,   /*!< WebSocket connected */
+    ESP_TONGYI_EVENT_DISCONNECTED       = 2,   /*!< WebSocket disconnected */
+    ESP_TONGYI_EVENT_SESSION_READY      = 3,   /*!< Server Started; dialog_id is available */
+    ESP_TONGYI_EVENT_AUDIO              = 4,   /*!< Downlink audio bytes in event_data->audio */
+    ESP_TONGYI_EVENT_DIALOG_STATE       = 5,   /*!< Dialog state in event_data->dialog_state */
+    ESP_TONGYI_EVENT_SPEECH_STARTED     = 6,   /*!< No extra payload */
+    ESP_TONGYI_EVENT_SPEECH_CONTENT     = 7,   /*!< ASR text in event_data->text */
+    ESP_TONGYI_EVENT_RESPONDING_STARTED = 8,   /*!< No extra payload */
+    ESP_TONGYI_EVENT_RESPONDING_CONTENT = 9,   /*!< Reply JSON in event_data->text */
     ESP_TONGYI_EVENT_RESPONDING_ENDED   = 10,  /*!< No extra payload */
-    ESP_TONGYI_EVENT_ERROR              = 11,  /*!< Error JSON in event_data->text */
+    ESP_TONGYI_EVENT_ERROR              = 11,  /*!< Error JSON from platform or plain text for local SDK error
+                                                    in event_data->text */
 } esp_tongyi_event_t;
 
 /**
@@ -196,18 +203,26 @@ typedef struct {
 
 /**
  * @brief  Session-level reconnect after disconnect, error, or task-failed
+ *
+ *         Consecutive attempts back off exponentially: the delay doubles from
+ *         @c delay_ms up to #ESP_TONGYI_RECONNECT_MAX_DELAY_MS (or @c delay_ms if larger).
+ *         The attempt counter resets when the server confirms Started or on the next
+ *         esp_tongyi_start(). When @c max_attempts is exhausted, the SDK stops
+ *         reconnecting and posts #ESP_TONGYI_EVENT_ERROR.
  */
 typedef struct {
-    bool      enabled;   /*!< Enable automatic session restart */
-    uint32_t  delay_ms;  /*!< Delay before reconnect in milliseconds; 0 uses 1000 ms */
+    bool      enabled;       /*!< Enable automatic session restart */
+    uint32_t  delay_ms;      /*!< Initial delay before reconnect in milliseconds; 0 uses 1000 ms */
+    uint32_t  max_attempts;  /*!< Consecutive attempts before giving up; 0 means unlimited */
 } esp_tongyi_reconnect_cfg_t;
 
 /**
  * @brief  Default initializer for #esp_tongyi_reconnect_cfg_t
  */
-#define ESP_TONGYI_RECONNECT_CFG_DEFAULT() {                 \
-    .enabled  = true,                                        \
-    .delay_ms = ESP_TONGYI_DEFAULT_RECONNECT_DELAY_MS,       \
+#define ESP_TONGYI_RECONNECT_CFG_DEFAULT()  {               \
+    .enabled      = true,                                   \
+    .delay_ms     = ESP_TONGYI_DEFAULT_RECONNECT_DELAY_MS,  \
+    .max_attempts = ESP_TONGYI_DEFAULT_RECONNECT_ATTEMPTS,  \
 }
 
 /**
@@ -396,7 +411,14 @@ esp_err_t esp_tongyi_destroy(esp_tongyi_handle_t handle);
  *
  *         Blocks until the server returns `Started` with a `dialog_id`, or
  *         until connect or start timeout. On success the session is READY and
- *         media may be sent. Idempotent if already READY.
+ *         media may be sent, and later disconnects, errors, and task-failed
+ *         messages trigger automatic reconnect when enabled. Idempotent if
+ *         already READY.
+ *
+ *         On failure the WebSocket is closed, the state is ERROR, and no
+ *         automatic reconnect is scheduled; call esp_tongyi_start() again to
+ *         retry. A concurrent esp_tongyi_stop() or esp_tongyi_destroy()
+ *         interrupts the wait and makes this call return ESP_ERR_INVALID_STATE.
  *
  * @note  This function is not ISR-safe. Do not call it from the event callback.
  *
@@ -405,9 +427,10 @@ esp_err_t esp_tongyi_destroy(esp_tongyi_handle_t handle);
  * @return
  *       - ESP_OK                 On success
  *       - ESP_ERR_INVALID_ARG    If @p handle is NULL
- *       - ESP_ERR_INVALID_STATE  If the session is closing
+ *       - ESP_ERR_INVALID_STATE  If the session is closing or the start was interrupted by stop
  *       - ESP_ERR_NO_MEM         If the Start JSON cannot be built
  *       - ESP_ERR_TIMEOUT        If connect or Started timed out
+ *       - ESP_FAIL               If the connection failed, dropped, or the server sent task-failed
  *       - Others                 Error returned by WebSocket start or send
  */
 esp_err_t esp_tongyi_start(esp_tongyi_handle_t handle);
@@ -465,6 +488,7 @@ esp_err_t esp_tongyi_send_audio(esp_tongyi_handle_t handle,
  *       - ESP_OK                 On success
  *       - ESP_ERR_INVALID_ARG    If @p handle is NULL or @p action is invalid
  *       - ESP_ERR_INVALID_STATE  If the session is not READY
+ *       - ESP_ERR_NOT_ALLOWED    If #ESP_TONGYI_SPEECH_ACTION_REQUEST_TO_SPEAK is throttled (max 1 Hz)
  *       - ESP_ERR_NO_MEM         If the JSON cannot be built
  *       - Others                 Error returned by WebSocket send
  */
@@ -513,11 +537,25 @@ esp_err_t esp_tongyi_send_text(esp_tongyi_handle_t handle,
                                const char *text);
 
 /**
- * @brief  Open LiveAI `voicechat_video_channel` (探索视界)
+ * @brief  Open the LiveAI `voicechat_video_channel` (vision exploration mode)
  *
- *         Required before the cloud vision agent will accept images.
+ *         Required before the cloud vision agent will accept images. Blocks until
+ *         the request is sent. When this call succeeds (`ESP_OK`), the video
+ *         channel remains enabled so the SDK automatically re-opens it after each
+ *         reconnect until #esp_tongyi_stop(). Calls that fail do not arm
+ *         automatic reopen on reconnect.
  *
  * @note  This function is not ISR-safe. Do not call it from the event callback.
+ *
+ * @param[in]  handle  Session handle returned by #esp_tongyi_create()
+ *
+ * @return
+ *       - ESP_OK                 On success
+ *       - ESP_ERR_INVALID_ARG    If @p handle is NULL
+ *       - ESP_ERR_INVALID_STATE  If the session is not READY or the WebSocket is disconnected
+ *       - ESP_ERR_INVALID_SIZE   If the dialog ID exceeds the internal buffer
+ *       - ESP_ERR_NO_MEM         If the request JSON cannot be built
+ *       - Others                 Error returned by the WebSocket send
  */
 esp_err_t esp_tongyi_connect_video_channel(esp_tongyi_handle_t handle);
 
@@ -525,6 +563,11 @@ esp_err_t esp_tongyi_connect_video_channel(esp_tongyi_handle_t handle);
  * @brief  Send an image as RequestToRespond or UpdateInfo
  *
  *         Caller retains @p req and @p req->data.
+ *
+ *         The image is base64-encoded and wrapped in a JSON message before it is
+ *         sent, so the call temporarily allocates about 2.7 times @p req->data_len
+ *         on the heap (base64 text plus the printed JSON) in addition to the
+ *         caller's image. Size limits.max_image_bytes accordingly.
  *
  * @note  This function is not ISR-safe. Do not call it from the event callback.
  *

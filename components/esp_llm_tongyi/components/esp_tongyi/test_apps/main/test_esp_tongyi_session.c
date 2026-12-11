@@ -8,6 +8,9 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+
 #include "unity.h"
 #include "unity_test_utils.h"
 
@@ -82,4 +85,44 @@ TEST_CASE("uuid v4 and base64 size checks", "[esp_tongyi]")
     const uint8_t data[] = { 'A', 'B', 'C' };
     TEST_ESP_OK(esp_tongyi_base64_encode(data, sizeof(data), buf, sizeof(buf)));
     TEST_ASSERT_EQUAL_STRING("QUJD", buf);
+}
+
+static volatile int s_link_events;
+
+static void count_link_events_cb(esp_tongyi_handle_t handle, esp_tongyi_event_t event,
+                                 const esp_tongyi_event_data_t *event_data, void *user_ctx)
+{
+    (void)handle;
+    (void)event_data;
+    (void)user_ctx;
+    if (event == ESP_TONGYI_EVENT_CONNECTED || event == ESP_TONGYI_EVENT_DISCONNECTED) {
+        s_link_events++;
+    }
+}
+
+TEST_CASE("failed start does not reconnect in background", "[esp_tongyi]")
+{
+    esp_tongyi_cfg_t cfg = valid_cfg();
+    /* Loopback port 1 refuses the connection immediately */
+    cfg.transport.uri = "ws://127.0.0.1:1";
+    cfg.transport.connect_timeout_ms = 3000;
+    cfg.reconnect.enabled = true;
+    cfg.reconnect.delay_ms = 100;
+    cfg.event_cb = count_link_events_cb;
+    s_link_events = 0;
+
+    esp_tongyi_handle_t handle = NULL;
+    TEST_ESP_OK(esp_tongyi_create(&cfg, &handle));
+    TEST_ASSERT_NOT_EQUAL(ESP_OK, esp_tongyi_start(handle));
+
+    int events_after_start = s_link_events;
+    vTaskDelay(pdMS_TO_TICKS(1500));
+    TEST_ASSERT_EQUAL(events_after_start, s_link_events);
+    TEST_ASSERT_EQUAL(ESP_TONGYI_STATE_ERROR, esp_tongyi_get_state(handle));
+    bool ready = true;
+    TEST_ESP_OK(esp_tongyi_is_ready(handle, &ready));
+    TEST_ASSERT_FALSE(ready);
+
+    TEST_ESP_OK(esp_tongyi_stop(handle));
+    TEST_ESP_OK(esp_tongyi_destroy(handle));
 }

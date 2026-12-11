@@ -1,5 +1,26 @@
 # Changelog
 
+## v1.0.1
+
+### Added
+
+- Added optional `cert_pem` support and aligned Kconfig / component manifest checks.
+
+### Changed
+
+- Default `user_id` changed from hardcoded `"your_userid"` (chat) / `"device"` (TTS) to a per-device `esp_<base MAC>` identifier; ASR now rejects empty `user_id` strings, while `esp_coze_tts_init()` now accepts `NULL` `user_id` (and continues to reject empty strings).
+- `ESP_COZE_*_EVENT_DISCONNECTED` is now emitted at most once per established connection (not emitted if connect never reached `CONNECTED`, or on normal client stop ending with `FINISH` only).
+- `ESP_COZE_CHAT_EVENT_WS_EVENT` no longer forwards high-frequency `WEBSOCKET_EVENT_DATA` frames.
+- `esp_coze_chat_deinit(NULL)` now returns `ESP_OK` instead of `ESP_ERR_INVALID_ARG`.
+- `esp_coze_*_stop()` and `esp_coze_*_deinit()` now return `ESP_ERR_INVALID_STATE` when invoked from inside a WebSocket callback.
+- A positive `websocket_connect_timeout` now takes precedence over `CONFIG_ESP_COZE_WS_CONNECT_TIMEOUT_MS` (previously Kconfig always overrode the field).
+- `esp_coze_http_post()` now caps responses at 256 KiB and returns `ESP_ERR_INVALID_SIZE` when exceeded.
+
+### Fixed
+
+- Fixed WebSocket lifecycle, reconnect `chat.update` re-sync, text frame reassembly, and callback thread safety.
+- Fixed HTTP timeout handling and sensitive credential zeroization.
+
 ## v1.0.0
 
 ### Added

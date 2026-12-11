@@ -26,6 +26,18 @@
 
 #define TAG "tls_client"
 
+#if defined(ESP_PLATFORM)
+#include "sdkconfig.h"
+#endif  /* defined(ESP_PLATFORM) */
+/* Verify servers against the ESP-IDF certificate bundle instead of the single
+   built-in root, so a server CA change can be absorbed by updating the bundle. */
+#if defined(CONFIG_ESP_LLM_VOLC_TLS_USE_CRT_BUNDLE) && CONFIG_ESP_LLM_VOLC_TLS_USE_CRT_BUNDLE
+#define VOLC_TLS_USE_CRT_BUNDLE  1
+#include "esp_crt_bundle.h"
+#else
+#define VOLC_TLS_USE_CRT_BUNDLE  0
+#endif  /* defined(CONFIG_ESP_LLM_VOLC_TLS_USE_CRT_BUNDLE) && CONFIG_ESP_LLM_VOLC_TLS_USE_CRT_BUNDLE */
+
 #include "tls_certificate.h"
 #include "tls_client.h"
 #include "volc_mbedtls_compat.h"
@@ -132,13 +144,15 @@ int mbedtls_client_context(MbedTLSSession *session)
 {
   int ret = 0;
 
+#if !VOLC_TLS_USE_CRT_BUNDLE
   ret = mbedtls_x509_crt_parse(&session->cacert, (const unsigned char *)GLOBAL_ROOT_CERT, GLOBAL_ROOT_CERT_LEN);
   if (ret < 0) {
-    LOGE("mbedtls_x509_crt_parse error,  return -0x%x", -ret);
-    return ret;
+      LOGE("mbedtls_x509_crt_parse error,  return -0x%x", -ret);
+      return ret;
   }
 
   LOGD("Loading the CA root certificate success...");
+#endif  /* !VOLC_TLS_USE_CRT_BUNDLE */
 
   /* Hostname set here should match CN in server certificate */
   if (session->host) {
@@ -157,10 +171,17 @@ int mbedtls_client_context(MbedTLSSession *session)
   }
 
   mbedtls_ssl_conf_authmode(&session->conf, MBEDTLS_SSL_VERIFY_REQUIRED);
+#if VOLC_TLS_USE_CRT_BUNDLE
+  if (esp_crt_bundle_attach(&session->conf) != 0) {
+      LOGE("esp_crt_bundle_attach error");
+      return -1;
+  }
+#else
   mbedtls_ssl_conf_ca_chain(&session->conf, &session->cacert, NULL);
+#endif  /* VOLC_TLS_USE_CRT_BUNDLE */
 #if !VOLC_MBEDTLS_V4
   mbedtls_ssl_conf_rng(&session->conf, mbedtls_ctr_drbg_random, &session->ctr_drbg);
-#endif
+#endif  /* !VOLC_MBEDTLS_V4 */
 
   mbedtls_ssl_conf_dbg(&session->conf, _ssl_debug, NULL);
 
@@ -189,7 +210,8 @@ int mbedtls_client_connect(MbedTLSSession *session)
 
   LOGD("Connected %s:%s success...", session->host, session->port);
 
-  mbedtls_ssl_set_bio(&session->ssl, &session->server_fd, mbedtls_net_send, mbedtls_net_recv, NULL);
+  mbedtls_ssl_set_bio(&session->ssl, &session->server_fd, mbedtls_net_send, mbedtls_net_recv,
+                      mbedtls_net_recv_timeout);
 
   while ((ret = mbedtls_ssl_handshake(&session->ssl)) != 0) {
     if (0 != mbedtls_ssl_certificate_verify(session)) {
@@ -221,21 +243,25 @@ int mbedtls_client_read(MbedTLSSession *session, unsigned char *buf, size_t len)
   }
 
   do {
-    ret = mbedtls_ssl_read(&session->ssl, (unsigned char *)buf, len);
-  } while (ret == MBEDTLS_ERR_SSL_WANT_READ || ret == MBEDTLS_ERR_SSL_WANT_WRITE);
+      ret = mbedtls_ssl_read(&session->ssl, (unsigned char *)buf, len);
+  } while (ret == MBEDTLS_ERR_SSL_WANT_READ || ret == MBEDTLS_ERR_SSL_WANT_WRITE
+#ifdef MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET
+           || ret == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET
+#endif  /* MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET */
+  );
   if (ret <= 0) {
-    switch (ret) {
-    case MBEDTLS_ERR_SSL_TIMEOUT:
-      LOGE("timeout");
-      break;
-    case MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY:
-      LOGE("connection was close");
-      break;
-    default:
-      mbedtls_strerror(ret, error_buf, 100);
-      LOGE("mbedtls_ssl_read failed: %d, %s", ret, error_buf);
-      break;
-    }
+      switch (ret) {
+          case MBEDTLS_ERR_SSL_TIMEOUT:
+              LOGE("timeout");
+              break;
+          case MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY:
+              LOGE("connection was close");
+              break;
+          default:
+              mbedtls_strerror(ret, error_buf, 100);
+              LOGE("mbedtls_ssl_read failed: %d, %s", ret, error_buf);
+              break;
+      }
   }
 
   return ret;

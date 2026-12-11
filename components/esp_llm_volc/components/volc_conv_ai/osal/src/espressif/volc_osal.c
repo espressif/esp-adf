@@ -10,20 +10,30 @@
 #include <unistd.h>
 #include <string.h>
 #include <sys/socket.h>
+#include "sdkconfig.h"
+#include "esp_heap_caps.h"
+#include "esp_random.h"
 #include <esp_netif.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#include "freertos/task.h"
+
+#if defined(CONFIG_SPIRAM)
+#define VOLC_OSAL_MALLOC_CAPS  (MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
+#else
+#define VOLC_OSAL_MALLOC_CAPS  (MALLOC_CAP_DEFAULT)
+#endif  /* defined(CONFIG_SPIRAM) */
 
 void* volc_osal_malloc(size_t size) {
-    return heap_caps_malloc(size,MALLOC_CAP_SPIRAM | MALLOC_CAP_DEFAULT);
+    return heap_caps_malloc(size, VOLC_OSAL_MALLOC_CAPS);
 }
 
 void* volc_osal_calloc(size_t num, size_t size) {
-    return heap_caps_calloc(num,size,MALLOC_CAP_SPIRAM | MALLOC_CAP_DEFAULT);
+    return heap_caps_calloc(num, size, VOLC_OSAL_MALLOC_CAPS);
 }
 
 void* volc_osal_realloc(void* ptr, size_t new_size) {
-    return heap_caps_realloc(ptr,new_size,MALLOC_CAP_SPIRAM | MALLOC_CAP_DEFAULT);
+    return heap_caps_realloc(ptr, new_size, VOLC_OSAL_MALLOC_CAPS);
 }
 
 void volc_osal_free(void* ptr) {
@@ -39,20 +49,33 @@ volc_osal_mutex_t volc_osal_mutex_create(void) {
         return NULL;
     }
 
-    if (0 != pthread_mutexattr_init(&attr) ||
-        0 != pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_NORMAL) ||
-        0 != pthread_mutex_init(p_mutex, &attr)) {
+    if (0 != pthread_mutexattr_init(&attr)) {
         volc_osal_free(p_mutex);
         return NULL;
     }
+    if (0 != pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_NORMAL) ||
+        0 != pthread_mutex_init(p_mutex, &attr)) {
+        pthread_mutexattr_destroy(&attr);
+        volc_osal_free(p_mutex);
+        return NULL;
+    }
+    pthread_mutexattr_destroy(&attr);
 
     return (volc_osal_mutex_t)p_mutex;
 }
-void volc_osal_mutex_lock(volc_osal_mutex_t mutex) {
+void volc_osal_mutex_lock(volc_osal_mutex_t mutex)
+{
+    if (NULL == mutex) {
+        return;
+    }
     pthread_mutex_lock((pthread_mutex_t *)mutex);
 }
 
-void volc_osal_mutex_unlock(volc_osal_mutex_t mutex) {
+void volc_osal_mutex_unlock(volc_osal_mutex_t mutex)
+{
+    if (NULL == mutex) {
+        return;
+    }
     pthread_mutex_unlock((pthread_mutex_t *)mutex);
 }
 
@@ -124,7 +147,11 @@ int volc_osal_thread_create(volc_osal_tid_t* thread, const volc_osal_thread_para
     if (NULL != param) {
         stack_size = param->stack_size <= 0 ? 8192 : param->stack_size;
         priority = param->priority <= 0 ? 3 : param->priority;
-        core_id = 1;
+        if (param->bind_cpu >= 0 && param->bind_cpu < CONFIG_FREERTOS_NUMBER_OF_CORES) {
+            core_id = (BaseType_t)param->bind_cpu;
+        } else {
+            core_id = tskNO_AFFINITY;
+        }
     } else {
         stack_size = 8192;
         priority = 3;
@@ -134,23 +161,32 @@ int volc_osal_thread_create(volc_osal_tid_t* thread, const volc_osal_thread_para
     if (NULL == handle) {
         return -1;
     }
-    *thread = (volc_osal_tid_t *)handle;
 
-    if(param->stack_in_ext) {
-        ret = xTaskCreatePinnedToCoreWithCaps(start_routine, param->name, stack_size, args, priority, handle, core_id, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    const char *task_name = (param != NULL && param->name[0] != '\0') ? param->name : "volc_task";
+#if defined(CONFIG_SPIRAM)
+    if (NULL != param && param->stack_in_ext) {
+        ret = xTaskCreatePinnedToCoreWithCaps(start_routine, task_name, stack_size, args, priority, handle, core_id, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     } else {
-        ret = xTaskCreatePinnedToCore(start_routine, param->name, stack_size, args, priority, handle, core_id);
+        ret = xTaskCreatePinnedToCore(start_routine, task_name, stack_size, args, priority, handle, core_id);
     }
+#else
+    ret = xTaskCreatePinnedToCore(start_routine, task_name, stack_size, args, priority, handle, core_id);
+#endif  /* defined(CONFIG_SPIRAM) */
     if (pdPASS != ret) {
+        volc_osal_free(handle);
         return -1;
     }
+    *thread = (volc_osal_tid_t *)handle;
     return 0;
 }
-int volc_osal_thread_detach(volc_osal_tid_t thread) {
-    return pthread_detach((pthread_t)thread);
+int volc_osal_thread_detach(volc_osal_tid_t thread)
+{
+    /* FreeRTOS tasks created via xTaskCreate* are inherently detached (not pthreads). */
+    return (thread == NULL) ? -1 : 0;
 }
 
 void volc_osal_thread_exit(volc_osal_tid_t thread) {
+    (void)thread;
     vTaskDelete(NULL);
 }
 

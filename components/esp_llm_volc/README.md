@@ -26,17 +26,16 @@ esp_llm_volc/
 ├── include/esp_llm_volc.h   Typed configuration, DEFAULT macro, and the public API
 ├── components/volc_conv_ai/ Bundled Volc SDK sources, compiled into this component
 ├── src/                     Adapter implementation over volc_conv_ai
-├── examples/volc_chat/      In-component chat example
 ├── Kconfig                  Audio profile and video RTC profile options
 └── agent.md                 Adapter implementation, IoT credentials, and events
 ```
 
 ## Quick Start
 
-The product example is [`adf_examples/ai_agent/esp_llm_volc_agent`](../../adf_examples/ai_agent/esp_llm_volc_agent). It keeps media ownership in the application and is the reference for wiring this adapter:
+The product example is [`adf_examples/ai_agent/esp_llm_volc_agent_app`](../../adf_examples/ai_agent/esp_llm_volc_agent_app). It keeps media ownership in the application and is the reference for wiring this adapter:
 
 ```bash
-cd adf_examples/ai_agent/esp_llm_volc_agent
+cd adf_examples/ai_agent/esp_llm_volc_agent_app
 idf.py set-target esp32s3
 idf.py bmgr -b esp32_s3_korvo_2_3
 idf.py menuconfig   # Wi-Fi plus Volc IoT credentials and bot ID
@@ -53,7 +52,7 @@ cfg.iot.instance_id = CONFIG_VOLC_IOT_INSTANCE_ID;
 cfg.iot.product_key = CONFIG_VOLC_IOT_PRODUCT_KEY;
 cfg.iot.product_secret = CONFIG_VOLC_IOT_PRODUCT_SECRET;
 cfg.iot.device_name = CONFIG_VOLC_IOT_DEVICE_NAME;
-cfg.bot_id = CONFIG_VOLC_BOT_ID;
+cfg.iot.bot_id = CONFIG_VOLC_BOT_ID;
 cfg.service.audio_ai_cfg.capture = capture;           /* application-owned */
 cfg.service.audio_ai_cfg.feature_mask = ai_features;  /* zero disables audio AI */
 
@@ -62,11 +61,9 @@ ESP_ERROR_CHECK(esp_llm_volc_create(&cfg, &llm));
 esp_service_start(ESP_SERVICE_BASE(llm));
 ```
 
-`examples/volc_chat` is a smaller in-component example that exercises the adapter without the full application media graph.
-
 ## Configuration
 
-`esp_llm_volc_create()` requires the IoT `instance_id`, `product_key`, `product_secret`, and `device_name`, plus a `bot_id`. Audio codec, sample rate, and bitrate come from `cfg.service.streams[]`, which the DEFAULT macro pre-fills from the Kconfig audio profile. Disable `VIDEO_UP` and `VIDEO_DN` unless the application owns a camera and a display, because nothing would link those streams.
+`esp_llm_volc_create()` requires the IoT `instance_id`, `product_key`, `product_secret`, and `device_name`. `iot.bot_id` is checked when the service starts, which fails if it is NULL or empty. Audio codec, sample rate, and bitrate come from `cfg.service.streams[]`, which the DEFAULT macro pre-fills from the Kconfig audio profile. Disable `VIDEO_UP` and `VIDEO_DN` unless the application owns a camera and a display, because nothing would link those streams.
 
 Component Kconfig lives under `ESP LLM Volc`:
 
@@ -100,6 +97,13 @@ The borrow holds the engine lock and pins the adapter context. Keep it short, pa
 - Downlink TTS is written through the service downlink path, so a player must be linked to `AUDIO_DN` for audio to be heard.
 - Always pair `esp_llm_volc_backend_acquire()` with `esp_llm_volc_backend_release()` on the same thread.
 - The IoT product secret is a credential. Keep it out of committed defaults in product builds.
+
+## Third-Party Prebuilt Library Notice
+
+The bundled `components/volc_conv_ai` source files are provided under their original open-source licenses and maintained with this component. The underlying Volcengine RTC engine static library (`libVolcEngineRTCLite.a` under `components/volc_conv_ai/src/transports/high_quality/third_party/volc_rtc_engine_lite`) is a third-party prebuilt binary library provided as-is.
+
+- **Scope of responsibility**: Espressif cannot audit or modify the internal implementation of `libVolcEngineRTCLite.a`. Any behavioral limitations, errors, or defects originating inside the prebuilt binary or Volcengine cloud services (including direct SDK calls made via `esp_llm_volc_backend_acquire()`) are outside the control and maintenance scope of this component.
+- **Issue reporting**: Component source code can only provide boundary isolation and limited workarounds at the integration layer. Issues isolated to `libVolcEngineRTCLite.a` or Volcengine cloud services should be reported to Volcengine support with chip target, component info, and logs, and will be picked up when Volcengine releases an updated prebuilt library.
 
 ## Performance
 

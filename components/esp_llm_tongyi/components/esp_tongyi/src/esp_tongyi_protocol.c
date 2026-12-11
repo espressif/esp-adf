@@ -414,9 +414,18 @@ char *esp_tongyi_proto_build_video_channel(const char *task_id, const char *dial
         cJSON_Delete(root);
         return NULL;
     }
-    if (!json_add_item(biz, "videos", videos) ||
-        !json_add_item(params, "biz_params", biz) ||
-        !json_add_item(payload, "parameters", params)) {
+    if (!json_add_item(biz, "videos", videos)) {
+        cJSON_Delete(biz);
+        cJSON_Delete(params);
+        cJSON_Delete(root);
+        return NULL;
+    }
+    if (!json_add_item(params, "biz_params", biz)) {
+        cJSON_Delete(params);
+        cJSON_Delete(root);
+        return NULL;
+    }
+    if (!json_add_item(payload, "parameters", params)) {
         cJSON_Delete(root);
         return NULL;
     }

@@ -6,6 +6,7 @@
  * See LICENSE file for details.
  */
 
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,6 +17,7 @@
 #include "sdkconfig.h"
 #include "esp_log.h"
 #include "esp_check.h"
+#include "mbedtls/platform_util.h"
 #include "cJSON.h"
 
 #include "esp_coze_tts.h"
@@ -33,9 +35,6 @@ static const char *TAG = "ESP_COZE_TTS";
 #define COZE_DOWNLINK_MAX_FRAME_NUM_OPUS_DEFAULT  18
 #define COZE_DOWNLINK_MAX_FRAME_NUM_PCM_DEFAULT   25
 
-#define LOCK(tts)    xSemaphoreTake((tts)->lock, portMAX_DELAY)
-#define UNLOCK(tts)  xSemaphoreGive((tts)->lock)
-
 static bool tts_cfg_required_strings_ok(const esp_coze_tts_config_t *cfg)
 {
     const char *ws = cfg->ws_base_url;
@@ -43,7 +42,8 @@ static bool tts_cfg_required_strings_ok(const esp_coze_tts_config_t *cfg)
     const char *tok = cfg->access_token;
     const char *uid = cfg->user_id;
     const char *vid = cfg->voice_id;
-    return ws && ws[0] && bid && bid[0] && tok && tok[0] && uid && uid[0] && vid && vid[0];
+    /* user_id may be NULL (a per-device default is derived) but not empty. */
+    return ws && ws[0] && bid && bid[0] && tok && tok[0] && (uid == NULL || uid[0]) && vid && vid[0];
 }
 
 typedef struct coze_tts {
@@ -55,8 +55,8 @@ typedef struct coze_tts {
     char                  *access_token;
     char                  *user_id;
     char                  *voice_id;
-    char                   event_id[COZE_EVENT_ID_BUF_LEN];
-    SemaphoreHandle_t      lock;
+    atomic_uint_least32_t  update_seq;   /*!< Transport session seq of the last sent chat.update */
+    SemaphoreHandle_t      update_lock;  /*!< Serialises reconnect chat.update re-sends */
 } coze_tts_t;
 
 static const char *codec_name(esp_coze_audio_type_t t)
@@ -147,15 +147,20 @@ static cJSON *build_subscriptions(void)
 
 static esp_err_t send_chat_update(coze_tts_t *tts)
 {
-    LOCK(tts);
+    /* Configuration is immutable after init, so no config lock is needed; never hold
+     * one across network I/O (a callback on the WebSocket task may call send_text). */
+    ESP_RETURN_ON_FALSE(coze_transport_is_connected(tts->transport), ESP_ERR_INVALID_STATE,
+                        TAG, "ws not connected");
     esp_err_t ret = ESP_FAIL;
+    char event_id[COZE_EVENT_ID_BUF_LEN];
+    uint32_t session_seq = coze_transport_get_session_seq(tts->transport);
     char *json = NULL;
     cJSON *data = NULL;
     cJSON *chat_config = NULL;
     cJSON *output_audio = NULL;
     cJSON *subscriptions = NULL;
 
-    ESP_GOTO_ON_ERROR(coze_env_gen_event_id(tts->event_id, sizeof(tts->event_id)),
+    ESP_GOTO_ON_ERROR(coze_env_gen_event_id(event_id, sizeof(event_id)),
                       out, TAG, "gen_event_id failed");
 
     data = cJSON_CreateObject();
@@ -167,32 +172,53 @@ static esp_err_t send_chat_update(coze_tts_t *tts)
         goto out_free;
     }
 
-    cJSON_AddBoolToObject(chat_config, "auto_save_history", true);
-    if (tts->user_id) {
-        cJSON_AddStringToObject(chat_config, "user_id", tts->user_id);
+    if (cJSON_AddBoolToObject(chat_config, "auto_save_history", true) == NULL ||
+        (tts->user_id && cJSON_AddStringToObject(chat_config, "user_id", tts->user_id) == NULL) ||
+        cJSON_AddObjectToObject(chat_config, "meta_data") == NULL ||
+        cJSON_AddObjectToObject(chat_config, "custom_variables") == NULL ||
+        cJSON_AddObjectToObject(chat_config, "extra_params") == NULL) {
+        ret = ESP_ERR_NO_MEM;
+        goto out_free;
     }
-    cJSON_AddItemToObject(chat_config, "meta_data", cJSON_CreateObject());
-    cJSON_AddItemToObject(chat_config, "custom_variables", cJSON_CreateObject());
-    cJSON_AddItemToObject(chat_config, "extra_params", cJSON_CreateObject());
 
-    cJSON_AddItemToObject(data, "chat_config", chat_config);
-    cJSON_AddItemToObject(data, "output_audio", output_audio);
-    cJSON_AddItemToObject(data, "event_subscriptions", subscriptions);
+    if (!cJSON_AddItemToObject(data, "chat_config", chat_config)) {
+        ret = ESP_ERR_NO_MEM;
+        goto out_free;
+    }
+    chat_config = NULL;
 
-    json = coze_env_make_typed(tts->event_id, "chat.update", data);
+    if (!cJSON_AddItemToObject(data, "output_audio", output_audio)) {
+        ret = ESP_ERR_NO_MEM;
+        goto out_free;
+    }
+    output_audio = NULL;
+
+    if (!cJSON_AddItemToObject(data, "event_subscriptions", subscriptions)) {
+        ret = ESP_ERR_NO_MEM;
+        goto out_free;
+    }
+    subscriptions = NULL;
+
+    json = coze_env_make_typed(event_id, "chat.update", data);
     data = NULL;  /* ownership transferred to coze_env_make_typed */
     ESP_GOTO_ON_FALSE(json != NULL, ESP_ERR_NO_MEM, out, TAG, "make_typed failed");
 
 #if CONFIG_ESP_COZE_DEBUG_TRACE_DATA
-    ESP_LOGD(TAG, "TTS chat.update: %s", json);
+    ESP_LOGI(TAG, "TTS chat.update: %s", json);
 #else
     ESP_LOGI(TAG, "Send TTS 'chat.update': %d bytes", (int)strlen(json));
 #endif  /* CONFIG_ESP_COZE_DEBUG_TRACE_DATA */
 
-    ret = coze_env_ws_send_text_retry(coze_transport_get_client(tts->transport),
+    ret = coze_env_ws_send_text_retry(tts->transport, session_seq,
                                       json, (int)strlen(json),
                                       WS_SEND_RETRY_DEFAULT, WS_SEND_RETRY_DELAY_MS,
                                       WS_SEND_TIMEOUT_MS, "tts.chat.update");
+    if (ret == ESP_OK) {
+        uint32_t cur = (uint32_t)atomic_load(&tts->update_seq);
+        while ((int32_t)(session_seq - cur) > 0 &&
+               !atomic_compare_exchange_weak(&tts->update_seq, &cur, session_seq)) {
+        }
+    }
     goto out;
 
 out_free:
@@ -202,7 +228,85 @@ out_free:
     cJSON_Delete(data);
 out:
     free(json);
-    UNLOCK(tts);
+    return ret;
+}
+
+/* Every new WebSocket session (including an automatic reconnect) starts with
+ * server defaults, so re-send chat.update before the next request. */
+static esp_err_t ensure_session_config(coze_tts_t *tts)
+{
+    if (coze_transport_get_session_seq(tts->transport) == (uint32_t)atomic_load(&tts->update_seq)) {
+        return ESP_OK;
+    }
+
+    if (coze_transport_in_ws_task(tts->transport)) {
+        if (xSemaphoreTake(tts->update_lock, 0) != pdTRUE) {
+            return ESP_ERR_INVALID_STATE;
+        }
+    } else {
+        xSemaphoreTake(tts->update_lock, portMAX_DELAY);
+    }
+
+    esp_err_t ret = ESP_OK;
+    if (coze_transport_get_session_seq(tts->transport) != (uint32_t)atomic_load(&tts->update_seq)) {
+        ESP_LOGI(TAG, "WebSocket session changed (reconnect), re-sending TTS 'chat.update'");
+        ret = send_chat_update(tts);
+    }
+
+    xSemaphoreGive(tts->update_lock);
+    return ret;
+}
+
+static esp_err_t send_with_session_config(coze_tts_t *tts, const char *json, int len,
+                                          int retries, int delay_ms, int timeout_ms,
+                                          const char *op)
+{
+    if (coze_transport_in_ws_task(tts->transport)) {
+        if (xSemaphoreTake(tts->update_lock, 0) != pdTRUE) {
+            return ESP_ERR_INVALID_STATE;
+        }
+    } else {
+        xSemaphoreTake(tts->update_lock, portMAX_DELAY);
+    }
+
+    esp_err_t ret = ESP_ERR_INVALID_STATE;
+    for (int pass = 0; pass < 2; pass++) {
+        if (!coze_transport_is_connected(tts->transport)) {
+            ret = ESP_ERR_INVALID_STATE;
+            break;
+        }
+        uint32_t seq = coze_transport_get_session_seq(tts->transport);
+        if (seq == 0U) {
+            ret = ESP_ERR_INVALID_STATE;
+            break;
+        }
+        if (seq != (uint32_t)atomic_load(&tts->update_seq)) {
+            ESP_LOGI(TAG, "WebSocket session changed (reconnect), re-sending TTS 'chat.update'");
+            ret = send_chat_update(tts);
+            if (ret != ESP_OK) {
+                if (coze_transport_is_connected(tts->transport) &&
+                    coze_transport_get_session_seq(tts->transport) != seq) {
+                    continue;
+                }
+                break;
+            }
+            seq = coze_transport_get_session_seq(tts->transport);
+            if (seq != (uint32_t)atomic_load(&tts->update_seq)) {
+                ret = ESP_ERR_INVALID_STATE;
+                continue;
+            }
+        }
+        ret = coze_env_ws_send_text_retry(tts->transport, seq, json, len,
+                                          retries, delay_ms, timeout_ms, op);
+        if (ret == ESP_OK) {
+            break;
+        }
+        if (!coze_transport_is_connected(tts->transport) ||
+            coze_transport_get_session_seq(tts->transport) == seq) {
+            break;
+        }
+    }
+    xSemaphoreGive(tts->update_lock);
     return ret;
 }
 
@@ -215,11 +319,11 @@ esp_err_t esp_coze_tts_send_text(esp_coze_tts_handle_t handle, const char *text)
     ESP_RETURN_ON_FALSE(coze_transport_is_connected(tts->transport), ESP_ERR_INVALID_STATE,
                         TAG, "ws not connected");
 
-    LOCK(tts);
     esp_err_t ret = ESP_FAIL;
     char *json = NULL;
+    char event_id[COZE_EVENT_ID_BUF_LEN];
 
-    ESP_GOTO_ON_ERROR(coze_env_gen_event_id(tts->event_id, sizeof(tts->event_id)),
+    ESP_GOTO_ON_ERROR(coze_env_gen_event_id(event_id, sizeof(event_id)),
                       out, TAG, "gen_event_id failed");
 
     cJSON *data = cJSON_CreateObject();
@@ -227,22 +331,24 @@ esp_err_t esp_coze_tts_send_text(esp_coze_tts_handle_t handle, const char *text)
         ret = ESP_ERR_NO_MEM;
         goto out;
     }
-    cJSON_AddStringToObject(data, "role", "user");
-    cJSON_AddStringToObject(data, "type", "question");
-    cJSON_AddStringToObject(data, "content_type", "text");
-    cJSON_AddStringToObject(data, "content", text);
+    if (cJSON_AddStringToObject(data, "role", "user") == NULL ||
+        cJSON_AddStringToObject(data, "type", "question") == NULL ||
+        cJSON_AddStringToObject(data, "content_type", "text") == NULL ||
+        cJSON_AddStringToObject(data, "content", text) == NULL) {
+        cJSON_Delete(data);
+        ret = ESP_ERR_NO_MEM;
+        goto out;
+    }
 
-    json = coze_env_make_typed(tts->event_id, "conversation.message.create", data);
+    json = coze_env_make_typed(event_id, "conversation.message.create", data);
     ESP_GOTO_ON_FALSE(json != NULL, ESP_ERR_NO_MEM, out, TAG, "make_typed failed");
 
-    ret = coze_env_ws_send_text_retry(coze_transport_get_client(tts->transport),
-                                      json, (int)strlen(json),
-                                      WS_SEND_RETRY_DEFAULT, WS_SEND_RETRY_DELAY_MS,
-                                      WS_SEND_TIMEOUT_MS, "tts.message.create");
+    ret = send_with_session_config(tts, json, (int)strlen(json),
+                                   WS_SEND_RETRY_DEFAULT, WS_SEND_RETRY_DELAY_MS,
+                                   WS_SEND_TIMEOUT_MS, "tts.message.create");
 
 out:
     free(json);
-    UNLOCK(tts);
     return ret;
 }
 
@@ -342,12 +448,16 @@ static void destroy_tts(coze_tts_t *tts)
     if (tts->router) {
         coze_router_destroy(tts->router);
     }
-    if (tts->lock) {
-        vSemaphoreDelete(tts->lock);
+    if (tts->update_lock) {
+        vSemaphoreDelete(tts->update_lock);
     }
     free(tts->ws_base_url);
     free(tts->bot_id);
-    free(tts->access_token);
+    if (tts->access_token) {
+        /* Bearer credential: wipe before returning the block to the heap. */
+        mbedtls_platform_zeroize(tts->access_token, strlen(tts->access_token));
+        free(tts->access_token);
+    }
     free(tts->user_id);
     free(tts->voice_id);
     free(tts);
@@ -361,34 +471,44 @@ esp_err_t esp_coze_tts_init(const esp_coze_tts_config_t *config, esp_coze_tts_ha
 
     ESP_RETURN_ON_FALSE(config != NULL && out != NULL, ESP_ERR_INVALID_ARG, TAG, "Invalid args");
     ESP_RETURN_ON_FALSE(tts_cfg_required_strings_ok(config), ESP_ERR_INVALID_ARG, TAG,
-                        "ws_base_url, bot_id, access_token, user_id, voice_id required (non-NULL, non-empty)");
+                        "ws_base_url, bot_id, access_token, voice_id required (non-NULL, non-empty); user_id non-empty or NULL");
 
     tts = calloc(1, sizeof(coze_tts_t));
     ESP_RETURN_ON_FALSE(tts != NULL, ESP_ERR_NO_MEM, TAG, "no mem");
 
+    tts->update_lock = xSemaphoreCreateMutex();
+    ESP_GOTO_ON_FALSE(tts->update_lock != NULL, ESP_ERR_NO_MEM, fail, TAG, "no mem update_lock");
+
     memcpy(&tts->config, config, sizeof(esp_coze_tts_config_t));
-    tts->config.websocket_connect_timeout = CONFIG_ESP_COZE_WS_CONNECT_TIMEOUT_MS;
+    if (tts->config.websocket_connect_timeout <= 0) {
+        /* Kconfig is only the default; an explicit positive value takes precedence. */
+        tts->config.websocket_connect_timeout = CONFIG_ESP_COZE_WS_CONNECT_TIMEOUT_MS;
+    }
     tts->config.ws_base_url = NULL;
     tts->config.bot_id = NULL;
     tts->config.access_token = NULL;
     tts->config.user_id = NULL;
     tts->config.voice_id = NULL;
+    tts->config.cert_pem = NULL;  /* copied by the transport */
 
     tts->ws_base_url = strdup(config->ws_base_url);
     tts->bot_id = strdup(config->bot_id);
     tts->access_token = strdup(config->access_token);
-    tts->user_id = strdup(config->user_id);
+    if (config->user_id != NULL) {
+        tts->user_id = strdup(config->user_id);
+    } else {
+        /* Per-device default so that devices do not share one Coze user identity. */
+        char default_uid[COZE_DEFAULT_USER_ID_BUF_LEN];
+        ESP_GOTO_ON_ERROR(coze_env_default_user_id(default_uid, sizeof(default_uid)), fail, TAG,
+                          "default user_id generation failed");
+        tts->user_id = strdup(default_uid);
+    }
     tts->voice_id = strdup(config->voice_id);
     ESP_GOTO_ON_FALSE(tts->ws_base_url && tts->bot_id && tts->access_token && tts->user_id && tts->voice_id,
                       ESP_ERR_NO_MEM, fail, TAG, "strdup failed");
 
-    tts->lock = xSemaphoreCreateMutex();
-    ESP_GOTO_ON_FALSE(tts->lock != NULL, ESP_ERR_NO_MEM, fail, TAG, "no mem (lock)");
-
-    size_t uri_len = strlen(tts->ws_base_url) + strlen("?bot_id=") + strlen(tts->bot_id) + 1;
-    uri = malloc(uri_len);
+    uri = coze_env_build_ws_uri(tts->ws_base_url, tts->bot_id);
     ESP_GOTO_ON_FALSE(uri != NULL, ESP_ERR_NO_MEM, fail, TAG, "no mem for URI");
-    snprintf(uri, uri_len, "%s?bot_id=%s", tts->ws_base_url, tts->bot_id);
 
     const char *ws_task_name = CONFIG_ESP_COZE_WS_TASK_NAME;
 #if CONFIG_ESP_COZE_WS_TASK_CORE_ID_SET
@@ -410,6 +530,7 @@ esp_err_t esp_coze_tts_init(const esp_coze_tts_config_t *config, esp_coze_tts_ha
         .task_core_id_set = ws_core_set,
         .task_core_id = ws_core_id,
         .use_crt_bundle = true,
+        .cert_pem = config->cert_pem,
     };
     ESP_GOTO_ON_ERROR(coze_transport_create(&tcfg, &tts->transport), fail, TAG, "transport create failed");
     free(uri);
@@ -440,6 +561,10 @@ esp_err_t esp_coze_tts_deinit(esp_coze_tts_handle_t handle)
     if (handle == NULL) {
         return ESP_OK;
     }
+    /* Freeing the client, router and instance under the running WebSocket task
+     * would leave it executing on freed memory once the callback returns. */
+    ESP_RETURN_ON_FALSE(!coze_transport_in_ws_task(((coze_tts_t *)handle)->transport),
+                        ESP_ERR_INVALID_STATE, TAG, "Deinit must not be called from a TTS callback");
     destroy_tts((coze_tts_t *)handle);
     return ESP_OK;
 }
@@ -457,7 +582,13 @@ esp_err_t esp_coze_tts_start(esp_coze_tts_handle_t handle)
         coze_transport_stop(tts->transport);
         return err;
     }
-    return send_chat_update(tts);
+    err = ensure_session_config(tts);
+    if (err != ESP_OK) {
+        /* Do not leave the client task running (and auto-reconnecting) after a failed start. */
+        ESP_LOGE(TAG, "Initial 'chat.update' failed: %s", esp_err_to_name(err));
+        coze_transport_stop(tts->transport);
+    }
+    return err;
 }
 
 esp_err_t esp_coze_tts_stop(esp_coze_tts_handle_t handle)

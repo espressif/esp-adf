@@ -151,6 +151,9 @@ void esp_tongyi_owned_cfg_deinit(esp_tongyi_owned_cfg_t *cfg)
     if (cfg == NULL) {
         return;
     }
+    if (cfg->api_key != NULL) {
+        esp_tongyi_secure_zero(cfg->api_key, strlen(cfg->api_key));
+    }
     free(cfg->api_key);
     free(cfg->workspace_id);
     free(cfg->app_id);
@@ -249,15 +252,20 @@ static void instance_free(esp_tongyi_t *inst)
     }
     atomic_store(&inst->closing, true);
     if (inst->event_group != NULL) {
-        xEventGroupSetBits(inst->event_group, ESP_TONGYI_BIT_FAIL | ESP_TONGYI_BIT_DISCONNECTED);
+        xEventGroupSetBits(inst->event_group,
+                           ESP_TONGYI_BIT_FAIL | ESP_TONGYI_BIT_DISCONNECTED | ESP_TONGYI_BIT_STOP);
     }
+    /* 1. Stop timers (without deleting yet) and join control thread */
     esp_tongyi_session_ctrl_stop(inst);
     if (inst->session_sem != NULL) {
         xSemaphoreTake(inst->session_sem, portMAX_DELAY);
         xSemaphoreGive(inst->session_sem);
     }
+    /* 2. Destroy WebSocket transport and wait for any active callbacks */
     esp_tongyi_transport_destroy(inst);
     wait_callbacks(inst);
+    /* 3. Delete timers, control queue, locks, and free instance */
+    esp_tongyi_session_ctrl_deinit(inst);
     if (inst->event_group != NULL) {
         vEventGroupDelete(inst->event_group);
     }
@@ -294,7 +302,10 @@ esp_err_t esp_tongyi_create(const esp_tongyi_cfg_t *cfg, esp_tongyi_handle_t *ou
     atomic_init(&inst->closing, false);
     atomic_init(&inst->user_stopped, false);
     atomic_init(&inst->reconnect_pending, false);
+    atomic_init(&inst->reconnect_attempts, 0U);
     atomic_init(&inst->in_callback, 0);
+    inst->video_channel_enabled = false;
+    inst->last_request_to_speak_ms = -1;
     inst->state = ESP_TONGYI_STATE_IDLE;
 
     ret = owned_cfg_init(&inst->cfg, cfg);
@@ -408,17 +419,52 @@ esp_err_t esp_tongyi_connect_video_channel(esp_tongyi_handle_t handle)
         ESP_LOGE(TAG, "Connect video channel failed: handle is NULL");
         return ESP_ERR_INVALID_ARG;
     }
-    if (!atomic_load(&handle->ready)) {
-        ESP_LOGE(TAG, "Connect video channel failed: session is not ready");
-        return ESP_ERR_INVALID_STATE;
-    }
+
     char dialog_id[ESP_TONGYI_ID_MAX];
-    esp_err_t ret = esp_tongyi_session_snapshot_dialog_id(handle, dialog_id, sizeof(dialog_id));
+    uint32_t snap_session_gen = 0;
+    uint32_t snap_stop_gen = 0;
+    esp_err_t ret = ESP_ERR_INVALID_STATE;
+    xSemaphoreTake(handle->lock, portMAX_DELAY);
+    if (!atomic_load(&handle->closing) && !atomic_load(&handle->user_stopped) &&
+        handle->state == ESP_TONGYI_STATE_READY && atomic_load(&handle->ready) &&
+        handle->dialog_id != NULL) {
+        size_t n = strlen(handle->dialog_id);
+        if (n + 1U > sizeof(dialog_id)) {
+            ret = ESP_ERR_INVALID_SIZE;
+        } else {
+            memcpy(dialog_id, handle->dialog_id, n + 1U);
+            snap_session_gen = handle->session_gen;
+            snap_stop_gen = handle->stop_gen;
+            ret = ESP_OK;
+        }
+    }
+    xSemaphoreGive(handle->lock);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Connect video channel failed: %s",
+                 ret == ESP_ERR_INVALID_SIZE ? "dialog id too long" : "session is not ready");
+        return ret;
+    }
+
+    char *json = esp_tongyi_proto_build_video_channel(handle->cfg.task_id, dialog_id);
+    ret = esp_tongyi_session_send_json(handle, json);
     if (ret != ESP_OK) {
         return ret;
     }
-    char *json = esp_tongyi_proto_build_video_channel(handle->cfg.task_id, dialog_id);
-    return esp_tongyi_session_send_json(handle, json);
+
+    xSemaphoreTake(handle->lock, portMAX_DELAY);
+    if (!atomic_load(&handle->closing) && !atomic_load(&handle->user_stopped) &&
+        handle->stop_gen == snap_stop_gen && handle->session_gen == snap_session_gen &&
+        handle->state == ESP_TONGYI_STATE_READY && atomic_load(&handle->ready)) {
+        handle->video_channel_enabled = true;
+        ret = ESP_OK;
+    } else {
+        ret = ESP_ERR_INVALID_STATE;
+    }
+    xSemaphoreGive(handle->lock);
+    if (ret != ESP_OK) {
+        ESP_LOGW(TAG, "Connect video channel aborted: session stopped or disconnected before commit");
+    }
+    return ret;
 }
 
 esp_err_t esp_tongyi_send_image(esp_tongyi_handle_t handle, const esp_tongyi_image_req_t *req)
@@ -466,9 +512,8 @@ esp_err_t esp_tongyi_send_image(esp_tongyi_handle_t handle, const esp_tongyi_ima
     char *json = esp_tongyi_proto_build_image(handle->cfg.task_id, dialog_id, base64_image,
                                               req->prompt,
                                               req->action == ESP_TONGYI_IMAGE_UPDATE_INFO);
-    ret = esp_tongyi_session_send_json(handle, json);
     free(base64_image);
-    return ret;
+    return esp_tongyi_session_send_json(handle, json);
 }
 
 esp_err_t esp_tongyi_send_payload_json(esp_tongyi_handle_t handle, const char *payload_json)
@@ -561,5 +606,8 @@ esp_tongyi_dialog_state_t esp_tongyi_get_dialog_state(esp_tongyi_handle_t handle
     if (handle == NULL) {
         return ESP_TONGYI_DIALOG_STATE_IDLE;
     }
-    return handle->dialog_state;
+    xSemaphoreTake(handle->lock, portMAX_DELAY);
+    esp_tongyi_dialog_state_t state = handle->dialog_state;
+    xSemaphoreGive(handle->lock);
+    return state;
 }

@@ -19,8 +19,16 @@
 #include <mbedtls/x509_crt.h>
 #include "psa/crypto.h"
 
+#include "sdkconfig.h"
 #include "tls_certificate.h"
 #include "volc_osal.h"
+
+#if defined(CONFIG_ESP_LLM_VOLC_TLS_USE_CRT_BUNDLE) && CONFIG_ESP_LLM_VOLC_TLS_USE_CRT_BUNDLE
+#define VOLC_TLS_USE_CRT_BUNDLE  1
+#include "esp_crt_bundle.h"
+#else
+#define VOLC_TLS_USE_CRT_BUNDLE  0
+#endif  /* defined(CONFIG_ESP_LLM_VOLC_TLS_USE_CRT_BUNDLE) && CONFIG_ESP_LLM_VOLC_TLS_USE_CRT_BUNDLE */
 
 typedef struct volc_tls_ctx {
     mbedtls_ssl_context ssl;
@@ -41,11 +49,13 @@ static int volc_tls_configure(volc_tls_ctx_t *ctx, const char *host, int auth_re
 {
     int ret;
 
+#if !VOLC_TLS_USE_CRT_BUNDLE
     ret = mbedtls_x509_crt_parse(&ctx->cacert, (const unsigned char *)GLOBAL_ROOT_CERT,
-                                   GLOBAL_ROOT_CERT_LEN);
+                                 GLOBAL_ROOT_CERT_LEN);
     if (ret < 0) {
         return ret;
     }
+#endif  /* !VOLC_TLS_USE_CRT_BUNDLE */
 
     ret = mbedtls_ssl_config_defaults(&ctx->conf, MBEDTLS_SSL_IS_CLIENT,
                                       MBEDTLS_SSL_TRANSPORT_STREAM,
@@ -56,8 +66,14 @@ static int volc_tls_configure(volc_tls_ctx_t *ctx, const char *host, int auth_re
 
     mbedtls_ssl_conf_authmode(&ctx->conf,
                               auth_required ? MBEDTLS_SSL_VERIFY_REQUIRED
-                                              : MBEDTLS_SSL_VERIFY_NONE);
+                                            : MBEDTLS_SSL_VERIFY_NONE);
+#if VOLC_TLS_USE_CRT_BUNDLE
+    if (esp_crt_bundle_attach(&ctx->conf) != 0) {
+        return -1;
+    }
+#else
     mbedtls_ssl_conf_ca_chain(&ctx->conf, &ctx->cacert, NULL);
+#endif  /* VOLC_TLS_USE_CRT_BUNDLE */
 
     ret = mbedtls_ssl_setup(&ctx->ssl, &ctx->conf);
     if (ret != 0) {

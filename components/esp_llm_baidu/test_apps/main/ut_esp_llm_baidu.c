@@ -3,8 +3,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <ctype.h>
+#include <stdlib.h>
 #include <string.h>
 
+#include "esp_idf_version.h"
 #include "unity.h"
 #include "unity_test_utils.h"
 
@@ -150,7 +153,11 @@ TEST_CASE("create and destroy agent without starting", "[esp_llm_baidu]")
     TEST_ESP_OK(esp_llm_service_get_capabilities(llm, &caps));
     TEST_ASSERT_TRUE((caps & ESP_LLM_CAP_AUDIO_INPUT) != 0);
     TEST_ASSERT_TRUE((caps & ESP_LLM_CAP_AUDIO_OUTPUT) != 0);
+    TEST_ASSERT_TRUE((caps & ESP_LLM_CAP_TEXT_INPUT) != 0);
+    TEST_ASSERT_TRUE((caps & ESP_LLM_CAP_TEXT_OUTPUT) != 0);
     TEST_ASSERT_TRUE((caps & ESP_LLM_CAP_CANCEL_RESPONSE) != 0);
+    TEST_ASSERT_TRUE((caps & ESP_LLM_CAP_FUNCTION_CALL) != 0);
+    TEST_ASSERT_TRUE((caps & ESP_LLM_CAP_CUSTOM_DATA) != 0);
     TEST_ASSERT_TRUE((caps & ESP_LLM_CAP_VIDEO_INPUT) == 0);
     TEST_ASSERT_TRUE((caps & ESP_LLM_CAP_VIDEO_OUTPUT) == 0);
 
@@ -190,8 +197,179 @@ TEST_CASE("create and destroy intercom without starting", "[esp_llm_baidu]")
     esp_llm_baidu_cfg_t cfg;
     fill_offline_intercom_cfg(&cfg);
 
+    TEST_ASSERT_EQUAL(ESP_FOURCC_PCM,
+                      cfg.service.streams[ESP_LLM_MEDIA_STREAM_AUDIO_UP].info.info.audio.codec);
+    TEST_ASSERT_EQUAL(ESP_FOURCC_PCM,
+                      cfg.service.streams[ESP_LLM_MEDIA_STREAM_AUDIO_DN].info.info.audio.codec);
+
     esp_llm_service_t *llm = NULL;
     TEST_ESP_OK(esp_llm_baidu_create(&cfg, &llm));
     TEST_ASSERT_NOT_NULL(llm);
+
+    esp_llm_capability_t caps = 0;
+    TEST_ESP_OK(esp_llm_service_get_capabilities(llm, &caps));
+    TEST_ASSERT_TRUE((caps & ESP_LLM_CAP_AUDIO_INPUT) != 0);
+    TEST_ASSERT_TRUE((caps & ESP_LLM_CAP_AUDIO_OUTPUT) != 0);
+    TEST_ASSERT_TRUE((caps & ESP_LLM_CAP_VIDEO_INPUT) != 0);
+    TEST_ASSERT_TRUE((caps & ESP_LLM_CAP_VIDEO_OUTPUT) != 0);
+    TEST_ASSERT_TRUE((caps & ESP_LLM_CAP_CUSTOM_DATA) != 0);
+    TEST_ASSERT_TRUE((caps & ESP_LLM_CAP_TEXT_INPUT) == 0);
+    TEST_ASSERT_TRUE((caps & ESP_LLM_CAP_TEXT_OUTPUT) == 0);
+    TEST_ASSERT_TRUE((caps & ESP_LLM_CAP_CANCEL_RESPONSE) == 0);
+    TEST_ASSERT_TRUE((caps & ESP_LLM_CAP_FUNCTION_CALL) == 0);
+    TEST_ASSERT_TRUE((caps & ESP_LLM_CAP_VISION) == 0);
+
+    destroy_llm(&llm);
+}
+
+TEST_CASE("intercom rejects OPUS and overlong user_id, agent rejects mismatched audio codecs", "[esp_llm_baidu]")
+{
+    esp_llm_baidu_cfg_t cfg;
+    esp_llm_service_t *llm = NULL;
+
+    fill_offline_intercom_cfg(&cfg);
+    cfg.service.streams[ESP_LLM_MEDIA_STREAM_AUDIO_UP].info.info.audio.codec = ESP_FOURCC_OPUS;
+    cfg.service.streams[ESP_LLM_MEDIA_STREAM_AUDIO_DN].info.info.audio.codec = ESP_FOURCC_OPUS;
+    TEST_ASSERT_EQUAL(ESP_ERR_NOT_SUPPORTED, esp_llm_baidu_create(&cfg, &llm));
+    TEST_ASSERT_NULL(llm);
+
+    fill_offline_intercom_cfg(&cfg);
+    cfg.intercom.user_id = "12345678901234567890";  /* 20 chars >= sizeof(intercom_user_id) */
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_SIZE, esp_llm_baidu_create(&cfg, &llm));
+    TEST_ASSERT_NULL(llm);
+
+    fill_offline_agent_cfg(&cfg);
+    cfg.service.streams[ESP_LLM_MEDIA_STREAM_AUDIO_UP].info.info.audio.codec = ESP_FOURCC_PCM;
+    cfg.service.streams[ESP_LLM_MEDIA_STREAM_AUDIO_DN].info.info.audio.codec = ESP_FOURCC_OPUS;
+    TEST_ASSERT_EQUAL(ESP_ERR_NOT_SUPPORTED, esp_llm_baidu_create(&cfg, &llm));
+    TEST_ASSERT_NULL(llm);
+}
+
+TEST_CASE("libc ctype and strtol classify every digit", "[esp_llm_baidu]")
+{
+    /* The libbrtc _ctype_ shim must never replace newlib's table, and under picolibc
+       it must classify like newlib's: '9' is a digit, 0x80-0xFF classify as nothing. */
+    for (int c = '0'; c <= '9'; c++) {
+        TEST_ASSERT_TRUE(isdigit(c));
+        TEST_ASSERT_TRUE(isxdigit(c));
+    }
+    TEST_ASSERT_EQUAL(19, strtol("19", NULL, 10));
+    TEST_ASSERT_EQUAL(1999, atoi("1999"));
+    TEST_ASSERT_EQUAL(0x9F, strtoul("9f", NULL, 16));
+
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0) && defined(CONFIG_LIBC_PICOLIBC)
+    /* Bind by symbol name: picolibc's ctype.h may define _ctype_ as a macro. */
+    extern const char ut_brtc_ctype_shim[] __asm__("_ctype_");
+    const char *table = ut_brtc_ctype_shim + 1;
+    for (int c = '0'; c <= '9'; c++) {
+        TEST_ASSERT_EQUAL_HEX8(0x04, table[c] & 0x04);
+        TEST_ASSERT_EQUAL_HEX8(0x00, table[c] & 0x10);
+    }
+    TEST_ASSERT_EQUAL_HEX8(0x00, table['9' + 1] & 0x04);
+    for (int c = 0x80; c <= 0xFF; c++) {
+        TEST_ASSERT_EQUAL_HEX8(0x00, (unsigned char)table[c]);
+    }
+#endif  /* ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0) && defined(CONFIG_LIBC_PICOLIBC) */
+}
+
+TEST_CASE("agent create rejects strings that do not fit the SDK", "[esp_llm_baidu]")
+{
+    static char long_value[300];
+    memset(long_value, 'k', sizeof(long_value) - 1);
+    long_value[sizeof(long_value) - 1] = '\0';
+
+    esp_llm_baidu_cfg_t cfg;
+    esp_llm_service_t *llm = NULL;
+
+    fill_offline_agent_cfg(&cfg);
+    cfg.agent.account.license_key = long_value;
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_SIZE, esp_llm_baidu_create(&cfg, &llm));
+    TEST_ASSERT_NULL(llm);
+
+    fill_offline_agent_cfg(&cfg);
+    cfg.agent.account.server_url = long_value;
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_SIZE, esp_llm_baidu_create(&cfg, &llm));
+    TEST_ASSERT_NULL(llm);
+
+    /* A value that fits is still accepted after the failed attempts. */
+    fill_offline_agent_cfg(&cfg);
+    cfg.agent.account.license_key = "ut_license";
+    TEST_ESP_OK(esp_llm_baidu_create(&cfg, &llm));
+    destroy_llm(&llm);
+}
+
+TEST_CASE("agent create rejects unsafe engine JSON values and prompt templates", "[esp_llm_baidu]")
+{
+    esp_llm_baidu_cfg_t cfg;
+    esp_llm_service_t *llm = NULL;
+
+    fill_offline_agent_cfg(&cfg);
+    cfg.agent.account.app_id = "ut\", \"injected\": \"1";
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, esp_llm_baidu_create(&cfg, &llm));
+    TEST_ASSERT_NULL(llm);
+
+    fill_offline_agent_cfg(&cfg);
+    cfg.agent.account.lang = "zh\\";
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, esp_llm_baidu_create(&cfg, &llm));
+    TEST_ASSERT_NULL(llm);
+
+    fill_offline_agent_cfg(&cfg);
+    cfg.agent.prompt.vision_prompt_cmd = "%s %s %d";
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, esp_llm_baidu_create(&cfg, &llm));
+    TEST_ASSERT_NULL(llm);
+
+    fill_offline_agent_cfg(&cfg);
+    cfg.agent.prompt.vision_prompt_cmd = "%s %s";
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, esp_llm_baidu_create(&cfg, &llm));
+    TEST_ASSERT_NULL(llm);
+
+    fill_offline_agent_cfg(&cfg);
+    cfg.agent.prompt.vision_prompt = "say \"hi\"";
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, esp_llm_baidu_create(&cfg, &llm));
+    TEST_ASSERT_NULL(llm);
+
+    /* Even backslashes before a quote leave the quote unescaped -> unsafe. */
+    fill_offline_agent_cfg(&cfg);
+    cfg.agent.prompt.vision_prompt = "say \\\\\"hi\\\\\"";
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, esp_llm_baidu_create(&cfg, &llm));
+    TEST_ASSERT_NULL(llm);
+
+    /* Odd trailing backslashes would escape the closing quote in the JSON template -> unsafe. */
+    fill_offline_agent_cfg(&cfg);
+    cfg.agent.prompt.vision_prompt = "ends with \\";
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, esp_llm_baidu_create(&cfg, &llm));
+    TEST_ASSERT_NULL(llm);
+
+    fill_offline_agent_cfg(&cfg);
+    cfg.agent.prompt.vision_prompt = "ends with \\\\\\";
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, esp_llm_baidu_create(&cfg, &llm));
+    TEST_ASSERT_NULL(llm);
+
+    /* Invalid JSON escape sequences must be rejected. */
+    fill_offline_agent_cfg(&cfg);
+    cfg.agent.prompt.vision_prompt = "bad \\q escape";
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, esp_llm_baidu_create(&cfg, &llm));
+    TEST_ASSERT_NULL(llm);
+
+    fill_offline_agent_cfg(&cfg);
+    cfg.agent.prompt.vision_prompt = "short \\u12 escape";
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, esp_llm_baidu_create(&cfg, &llm));
+    TEST_ASSERT_NULL(llm);
+
+    fill_offline_agent_cfg(&cfg);
+    cfg.agent.prompt.vision_prompt = "nonhex \\u123g escape";
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, esp_llm_baidu_create(&cfg, &llm));
+    TEST_ASSERT_NULL(llm);
+
+    /* Properly escaped quotes (odd preceding backslashes), valid JSON escapes, and even trailing backslashes are safe. */
+    fill_offline_agent_cfg(&cfg);
+    cfg.agent.prompt.vision_prompt = "say \\\"hi\\\" \\n \\u4e2d and \\\\\\\"ok\\\\\\\" \\\\";
+    TEST_ESP_OK(esp_llm_baidu_create(&cfg, &llm));
+    destroy_llm(&llm);
+
+    /* A valid custom template (100%% literal allowed) is accepted. */
+    fill_offline_agent_cfg(&cfg);
+    cfg.agent.prompt.vision_prompt_cmd = "%s{\\\"model_type\\\":\\\"%s\\\",\\\"prompt\\\":\\\"%s 100%%\\\"}";
+    TEST_ESP_OK(esp_llm_baidu_create(&cfg, &llm));
     destroy_llm(&llm);
 }

@@ -25,9 +25,24 @@ extern "C" {
 #define ESP_LLM_BAIDU_AGENT_SAMPLE_RATE           (16000U)
 #define ESP_LLM_BAIDU_INTERCOM_SAMPLE_RATE        (8000U)
 
+/* Kconfig emits no symbol for a disabled bool or for an int that depends on it. */
+#ifdef CONFIG_ESP_LLM_BAIDU_VOICE_INTERRUPT_ENABLE
+#define ESP_LLM_BAIDU_DEFAULT_VOICE_INTERRUPT_ENABLE  (true)
+#else
+#define ESP_LLM_BAIDU_DEFAULT_VOICE_INTERRUPT_ENABLE  (false)
+#endif  /* CONFIG_ESP_LLM_BAIDU_VOICE_INTERRUPT_ENABLE */
+#ifdef CONFIG_ESP_LLM_BAIDU_VOICE_INTERRUPT_LEVEL
+#define ESP_LLM_BAIDU_DEFAULT_VOICE_INTERRUPT_LEVEL  CONFIG_ESP_LLM_BAIDU_VOICE_INTERRUPT_LEVEL
+#else
+#define ESP_LLM_BAIDU_DEFAULT_VOICE_INTERRUPT_LEVEL  (80)
+#endif  /* CONFIG_ESP_LLM_BAIDU_VOICE_INTERRUPT_LEVEL */
+
 #define ESP_LLM_BAIDU_AUDIO_STREAM_CFG(en, rate) \
     ESP_LLM_STREAM_CFG_AUDIO((en), ESP_LLM_BAIDU_DEFAULT_AUDIO_FOURCC, (rate), 16, 1, \
                              ESP_LLM_BAIDU_DEFAULT_AUDIO_BITRATE)
+
+#define ESP_LLM_BAIDU_INTERCOM_AUDIO_STREAM_CFG(en)  \
+    ESP_LLM_STREAM_CFG_AUDIO((en), ESP_FOURCC_PCM, ESP_LLM_BAIDU_INTERCOM_SAMPLE_RATE, 16, 1, 0)
 
 #define ESP_LLM_BAIDU_VIDEO_STREAM_CFG(en)                             \
     ESP_LLM_STREAM_CFG_VIDEO((en), ESP_LLM_BAIDU_DEFAULT_VIDEO_FOURCC, \
@@ -122,16 +137,16 @@ typedef struct {
     esp_llm_baidu_region_t  region;                  /*!< Agent platform region */
 } esp_llm_baidu_engine_cfg_t;
 
-#define ESP_LLM_BAIDU_ENGINE_CFG_DEFAULT() {                                      \
-    .config_json_raw        = NULL,                                               \
-    .cer                    = ESP_LLM_BAIDU_DEFAULT_CER,                          \
-    .dfda                   = ESP_LLM_BAIDU_DEFAULT_DFDA,                         \
-    .level_voice_interrupt  = CONFIG_ESP_LLM_BAIDU_VOICE_INTERRUPT_LEVEL,         \
-    .verbose                = false,                                              \
-    .enable_local_agent     = true,                                               \
-    .enable_voice_interrupt = CONFIG_ESP_LLM_BAIDU_VOICE_INTERRUPT_ENABLE,        \
-    .disable_send_mute_data = true,                                               \
-    .region                 = ESP_LLM_BAIDU_REGION_MAINLAND,                      \
+#define ESP_LLM_BAIDU_ENGINE_CFG_DEFAULT()  {                                \
+    .config_json_raw        = NULL,                                          \
+    .cer                    = ESP_LLM_BAIDU_DEFAULT_CER,                     \
+    .dfda                   = ESP_LLM_BAIDU_DEFAULT_DFDA,                    \
+    .level_voice_interrupt  = ESP_LLM_BAIDU_DEFAULT_VOICE_INTERRUPT_LEVEL,   \
+    .verbose                = false,                                         \
+    .enable_local_agent     = true,                                          \
+    .enable_voice_interrupt = ESP_LLM_BAIDU_DEFAULT_VOICE_INTERRUPT_ENABLE,  \
+    .disable_send_mute_data = true,                                          \
+    .region                 = ESP_LLM_BAIDU_REGION_MAINLAND,                 \
 }
 
 /**
@@ -220,16 +235,20 @@ typedef struct {
     const char *display_name;  /*!< Display name shown in the room */
     const char *token;         /*!< Room token; default no_token */
     const char *cer;           /*!< Certificate path; required */
+    bool        enable_log;    /*!< True to enable verbose BRTC SDK logs; default false */
+    bool        disable_nack;  /*!< True to disable BRTC NACK; default false (NACK enabled) */
 } esp_llm_baidu_intercom_cfg_t;
 
-#define ESP_LLM_BAIDU_INTERCOM_CFG_DEFAULT() { \
-    .app_id       = NULL,                      \
-    .server_url   = NULL,                      \
-    .room_name    = NULL,                      \
-    .user_id      = NULL,                      \
-    .display_name = "espcall",                 \
-    .token        = "no_token",                \
-    .cer          = NULL,                      \
+#define ESP_LLM_BAIDU_INTERCOM_CFG_DEFAULT()  {  \
+    .app_id       = NULL,                        \
+    .server_url   = NULL,                        \
+    .room_name    = NULL,                        \
+    .user_id      = NULL,                        \
+    .display_name = "espcall",                   \
+    .token        = "no_token",                  \
+    .cer          = NULL,                        \
+    .enable_log   = false,                       \
+    .disable_nack = false,                       \
 }
 
 /**
@@ -281,23 +300,25 @@ typedef struct {
         },                                                                                 \
     })
 
-#define ESP_LLM_BAIDU_CFG_INTERCOM_DEFAULT()                                                  \
-    ((esp_llm_baidu_cfg_t) {                                                                  \
-        .mode = ESP_LLM_BAIDU_MODE_INTERCOM,                                                  \
-        .vision = ESP_LLM_BAIDU_VISION_CFG_DEFAULT(),                                         \
-        .connect_timeout_ms = ESP_LLM_BAIDU_DEFAULT_CONNECT_TIMEOUT_MS,                       \
-        .intercom = ESP_LLM_BAIDU_INTERCOM_CFG_DEFAULT(),                                     \
-        .service = {                                                                          \
-            .streams = {                                                                      \
-                [ESP_LLM_MEDIA_STREAM_AUDIO_UP] =                                             \
-                    ESP_LLM_BAIDU_AUDIO_STREAM_CFG(true, ESP_LLM_BAIDU_INTERCOM_SAMPLE_RATE), \
-                [ESP_LLM_MEDIA_STREAM_AUDIO_DN] =                                             \
-                    ESP_LLM_BAIDU_AUDIO_STREAM_CFG(true, ESP_LLM_BAIDU_INTERCOM_SAMPLE_RATE), \
-                [ESP_LLM_MEDIA_STREAM_VIDEO_UP] = ESP_LLM_BAIDU_VIDEO_STREAM_CFG(true),       \
-                [ESP_LLM_MEDIA_STREAM_VIDEO_DN] = ESP_LLM_BAIDU_VIDEO_STREAM_CFG(true),       \
-            },                                                                                \
-        },                                                                                    \
+/* clang-format off */
+#define ESP_LLM_BAIDU_CFG_INTERCOM_DEFAULT()                                               \
+    ((esp_llm_baidu_cfg_t) {                                                               \
+        .mode = ESP_LLM_BAIDU_MODE_INTERCOM,                                               \
+        .vision = ESP_LLM_BAIDU_VISION_CFG_DEFAULT(),                                      \
+        .connect_timeout_ms = ESP_LLM_BAIDU_DEFAULT_CONNECT_TIMEOUT_MS,                    \
+        .intercom = ESP_LLM_BAIDU_INTERCOM_CFG_DEFAULT(),                                  \
+        .service = {                                                                       \
+            .streams = {                                                                   \
+                [ESP_LLM_MEDIA_STREAM_AUDIO_UP] =                                          \
+                    ESP_LLM_BAIDU_INTERCOM_AUDIO_STREAM_CFG(true),                         \
+                [ESP_LLM_MEDIA_STREAM_AUDIO_DN] =                                          \
+                    ESP_LLM_BAIDU_INTERCOM_AUDIO_STREAM_CFG(true),                         \
+                [ESP_LLM_MEDIA_STREAM_VIDEO_UP] = ESP_LLM_BAIDU_VIDEO_STREAM_CFG(true),    \
+                [ESP_LLM_MEDIA_STREAM_VIDEO_DN] = ESP_LLM_BAIDU_VIDEO_STREAM_CFG(true),    \
+            },                                                                             \
+        },                                                                                 \
     })
+/* clang-format on */
 
 /**
  * @brief  Borrowed BRTC backend handles

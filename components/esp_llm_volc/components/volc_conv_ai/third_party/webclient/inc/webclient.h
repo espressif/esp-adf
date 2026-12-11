@@ -100,8 +100,12 @@ extern "C" {
 #define WEBCLIENT_SW_VERSION "2.2.0"
 #define WEBCLIENT_SW_VERSION_NUM 0x20200
 
-#define WEBCLIENT_HEADER_BUFSZ 4096
-#define WEBCLIENT_RESPONSE_BUFSZ 4096
+#define WEBCLIENT_HEADER_BUFSZ    4096
+#define WEBCLIENT_RESPONSE_BUFSZ  4096
+/* Upper bound for a buffered response body (webclient_response); larger bodies are rejected. */
+#ifndef WEBCLIENT_RESPONSE_MAX_SZ
+#define WEBCLIENT_RESPONSE_MAX_SZ  (16 * 1024)
+#endif  /* WEBCLIENT_RESPONSE_MAX_SZ */
 
 enum WEBCLIENT_STATUS {
   WEBCLIENT_OK,

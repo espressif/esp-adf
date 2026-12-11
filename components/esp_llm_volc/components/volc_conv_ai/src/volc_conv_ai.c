@@ -14,9 +14,10 @@
 #if defined(ENABLE_RTC_MODE)
 #include "VolcEngineRTCLite.h"
 #include "volc_rtc.h"
-#elif defined(ENABLE_WS_MODE)
+#endif  /* defined(ENABLE_RTC_MODE) */
+#if defined(ENABLE_WS_MODE)
 #include "volc_ws.h"
-#endif
+#endif  /* defined(ENABLE_WS_MODE) */
 
 #include "cJSON.h"
 
@@ -62,13 +63,15 @@ typedef struct {
     volc_event_handler_t event_handler;
 } volc_engine_impl_t;
 
-static void _iot_info_free(volc_iot_info_t* info) {
+static void _iot_info_free(volc_iot_info_t *info)
+{
     if (info) {
         HAL_SAFE_FREE(info->device_name);
-        HAL_SAFE_FREE(info->device_secret);
+        volc_osal_secret_free(&info->device_secret);
         HAL_SAFE_FREE(info->instance_id);
-        HAL_SAFE_FREE(info->product_key);
-        HAL_SAFE_FREE(info->product_secret);
+        volc_osal_secret_free(&info->product_key);
+        volc_osal_secret_free(&info->product_secret);
+        HAL_SAFE_FREE(info->rtc_app_id);
     }
 }
 
@@ -85,7 +88,7 @@ static void __realtime_event_2_user_event(void* context, volc_msg_t* msg) {
         return;
     }
 
-    volc_engine_impl_t* impl = (volc_engine_impl_t*)context;
+    volc_engine_impl_t *impl = (volc_engine_impl_t *)context;
     switch (msg->code) {
         case VOLC_MSG_CONNECTED:
             event.code = VOLC_EV_CONNECTED;
@@ -94,9 +97,12 @@ static void __realtime_event_2_user_event(void* context, volc_msg_t* msg) {
             event.code = VOLC_EV_DISCONNECTED;
             break;
         case VOLC_MSG_USER_JOINED:
+            return;
         case VOLC_MSG_USER_OFFLINE:
+            event.code = VOLC_EV_USER_OFFLINE;
             break;
         case VOLC_MSG_TOKEN_EXPIRED:
+            event.code = VOLC_EV_TOKEN_WILL_EXPIRE;
             break;
         case VOLC_MSG_KEY_FRAME_REQ:
             impl->b_key_frame_request = true;
@@ -112,7 +118,7 @@ static void __realtime_event_2_user_event(void* context, volc_msg_t* msg) {
             break;
         default:
             LOGW("Unknown message type: %d", msg->code);
-            return; // Ignore unknown messages
+            return;  // Ignore unknown messages
     }
 
     if (impl->event_handler.on_volc_event) {
@@ -158,7 +164,6 @@ static void __realtime_video_router(volc_engine_impl_t* impl, const void* data, 
 }
 
 static void __realtime_message_router(volc_engine_impl_t* impl, const void* data, size_t len, volc_data_info_t* info) {
-    int ret = 0;
     if (impl->event_handler.on_volc_message_data) {
         impl->event_handler.on_volc_message_data(impl, data, len, &info->info.message, impl->user_data);
     }
@@ -237,14 +242,19 @@ int volc_create(volc_engine_t* handle, const char* config_json, volc_event_handl
     engine->mode = VOLC_MODE_UNKNOWN;
 
     config = cJSON_Parse(config_json);
+    if (config == NULL) {
+        LOGE("Failed to parse configuration JSON");
+        ret = VOLC_ERR_FAILED;
+        goto err_out_label;
+    }
 
-    cJSON* iot_config = cJSON_GetObjectItem(config, "iot");
+    cJSON *iot_config = cJSON_GetObjectItem(config, "iot");
     if (iot_config) {
-       ret = __config_iot_parse(iot_config, engine);
-       if (ret != 0) {
-           LOGE("Failed to parse IoT configuration");
-           goto err_out_label;
-       }
+        ret = __config_iot_parse(iot_config, engine);
+        if (ret != 0) {
+            LOGE("Failed to parse IoT configuration");
+            goto err_out_label;
+        }
         ret = volc_device_register(&engine->info, &engine->info.device_secret);
         if (ret != 0) {
             LOGE("Failed to register device error code: %d", ret);
@@ -252,13 +262,19 @@ int volc_create(volc_engine_t* handle, const char* config_json, volc_event_handl
         }
     } else {
         LOGE("IoT configuration is NULL");
+        ret = VOLC_ERR_FAILED;
         goto err_out_label;
     }
 
-    cJSON* rtc_cfg = cJSON_GetObjectItem(config, "rtc");
+    cJSON *rtc_cfg = cJSON_GetObjectItem(config, "rtc");
     if (rtc_cfg) {
 #if defined(ENABLE_RTC_MODE)
         engine->rtc = volc_rtc_create(engine->info.rtc_app_id, engine, rtc_cfg, __realtime_user_event_router, __realtime_data_router);
+        if (engine->rtc == NULL) {
+            LOGE("Failed to create RTC transport");
+            ret = VOLC_ERR_FAILED;
+            goto err_out_label;
+        }
 #else
         LOGW("RTC mode is not enabled");
 #endif
@@ -285,32 +301,30 @@ err_out_label:
     return ret;
 }
 
-void volc_destroy(volc_engine_t handle) {
-    volc_engine_impl_t* engine = (volc_engine_impl_t *)handle;
+void volc_destroy(volc_engine_t handle)
+{
+    volc_engine_impl_t *engine = (volc_engine_impl_t *)handle;
     if (NULL == engine) {
         return;
     }
     // if (engine->status == VOLC_RT_STATE_STARTED) {
     //     volc_stop(handle);
     // }
-    switch(engine->mode) {
-        case VOLC_MODE_WS:
+    /* Release every transport that volc_create allocated, whatever mode the last
+       volc_start selected: a start rejected before the mode is set (e.g. an empty
+       bot id) still owns the RTC instance created here. */
 #if defined(ENABLE_WS_MODE)
-            volc_ws_destroy(engine->ws);
-#else
-            LOGW("WS mode is not enabled");
-#endif
-            break;
-        case VOLC_MODE_RTC:
-#if defined(ENABLE_RTC_MODE)
-            volc_rtc_destroy(engine->rtc);
-#else
-            LOGW("RTC mode is not enabled");
-#endif
-            break;
-        default:
-            break;
+    if (engine->ws != NULL) {
+        volc_ws_destroy(engine->ws);
+        engine->ws = NULL;
     }
+#endif  /* defined(ENABLE_WS_MODE) */
+#if defined(ENABLE_RTC_MODE)
+    if (engine->rtc != NULL) {
+        volc_rtc_destroy(engine->rtc);
+        engine->rtc = NULL;
+    }
+#endif  /* defined(ENABLE_RTC_MODE) */
     _iot_info_free(&engine->info);
     HAL_SAFE_FREE(engine);
 }
@@ -340,16 +354,24 @@ int volc_start(volc_engine_t handle, volc_opt_t* opt) {
 #else
         LOGE("WS mode is not enabled");
         ret = -1;
-#endif
+#endif  /* defined(ENABLE_WS_MODE) */
     } else if (opt->mode == VOLC_MODE_RTC) {
 #if defined(ENABLE_RTC_MODE)
         ret = volc_rtc_start(engine->rtc, opt->bot_id, &engine->info, opt->params);
 #else
         LOGE("RTC mode is not enabled");
         ret = -1;
-#endif
+#endif  /* defined(ENABLE_RTC_MODE) */
+    } else {
+        LOGE("unsupported mode: %d", (int)opt->mode);
+        ret = -1;
     }
 
+    if (ret != 0) {
+        /* Keep the previous state so data paths keep rejecting the engine. */
+        LOGE("engine start failed: %d", ret);
+        return ret;
+    }
     engine->status = VOLC_RT_STATE_STARTED;
     LOGI("engine started successfully");
     return ret;
@@ -395,7 +417,6 @@ int volc_stop(volc_engine_t handle) {
 }
 
 int volc_update(volc_engine_t handle, const void* data_ptr, size_t data_len) {
-    int ret = 0;
     volc_message_info_t info = { 0 };
     volc_engine_impl_t* engine = (volc_engine_impl_t*)handle;
     if (engine == NULL) {
@@ -411,12 +432,13 @@ int volc_update(volc_engine_t handle, const void* data_ptr, size_t data_len) {
     return volc_send_message(handle, data_ptr, data_len, &info);
 }
 
-int volc_send_audio_data(volc_engine_t handle, const void* data_ptr, size_t data_len, volc_audio_frame_info_t* info_ptr) {
+int volc_send_audio_data(volc_engine_t handle, const void *data_ptr, size_t data_len, volc_audio_frame_info_t *info_ptr)
+{
     int ret = 0;
-    volc_data_info_t info = { 0 };
-    volc_engine_impl_t* engine = (volc_engine_impl_t*)handle;
-    if (engine == NULL || data_ptr == NULL || data_len == 0) {
-        LOGE("engine %p, data_ptr %p, or data_len %zu is NULL or zero", engine, data_ptr, data_len);
+    volc_data_info_t info = {0};
+    volc_engine_impl_t *engine = (volc_engine_impl_t *)handle;
+    if (engine == NULL || data_ptr == NULL || data_len == 0 || info_ptr == NULL) {
+        LOGE("engine %p, data_ptr %p, data_len %zu, or info_ptr %p is invalid", engine, data_ptr, data_len, info_ptr);
         return -1;
     }
     if (engine->status != VOLC_RT_STATE_STARTED) {
@@ -452,12 +474,13 @@ int volc_send_audio_data(volc_engine_t handle, const void* data_ptr, size_t data
     return ret;
 }
 
-int volc_send_video_data(volc_engine_t handle, const void* data_ptr, size_t data_len, volc_video_frame_info_t* info_ptr) {
+int volc_send_video_data(volc_engine_t handle, const void *data_ptr, size_t data_len, volc_video_frame_info_t *info_ptr)
+{
     int ret = 0;
-    volc_data_info_t info = { 0 };
-    volc_engine_impl_t* engine = (volc_engine_impl_t*)handle;
-    if (engine == NULL || data_ptr == NULL || data_len == 0) {
-        LOGE("engine %p, data_ptr %p, or data_len %zu is NULL or zero", engine, data_ptr, data_len);
+    volc_data_info_t info = {0};
+    volc_engine_impl_t *engine = (volc_engine_impl_t *)handle;
+    if (engine == NULL || data_ptr == NULL || data_len == 0 || info_ptr == NULL) {
+        LOGE("engine %p, data_ptr %p, data_len %zu, or info_ptr %p is invalid", engine, data_ptr, data_len, info_ptr);
         return -1;
     }
     if (engine->status != VOLC_RT_STATE_STARTED) {
@@ -474,7 +497,7 @@ int volc_send_video_data(volc_engine_t handle, const void* data_ptr, size_t data
 #else
             LOGE("RTC mode is not enabled");
             ret = -1;
-#endif
+#endif  /* defined(ENABLE_RTC_MODE) */
             break;
         case VOLC_MODE_WS:
 #if defined(ENABLE_WS_MODE)
@@ -482,12 +505,12 @@ int volc_send_video_data(volc_engine_t handle, const void* data_ptr, size_t data
 #else
             LOGE("WS mode is not enabled");
             ret = -1;
-#endif
+#endif  /* defined(ENABLE_WS_MODE) */
             break;
         default:
             break;
     }
-    return 0;
+    return ret;
 }
 
 int volc_send_message(volc_engine_t handle, const void* data_ptr, size_t data_len, volc_message_info_t* info_ptr) {

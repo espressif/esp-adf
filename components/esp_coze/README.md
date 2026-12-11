@@ -11,14 +11,14 @@
 | API | 头文件 | 作用 |
 | --- | ------ | ---- |
 | Chat（语音 + 文本流式） | [`esp_coze_chat.h`](./include/esp_coze_chat.h) | 全双工：麦克风上行、字幕、下行音频与事件。 |
-| TTS | [`esp_coze_tts.h`](./include/esp_coze_tts.h) | 提交文本，在回调中接收解码后的音频。 |
+| TTS | [`esp_coze_tts.h`](./include/esp_coze_tts.h) | 把文本作为用户提问发给智能体，在回调中接收智能体回复的解码音频。若需逐字播报，请把智能体配置为复述输入（本模块不使用 Coze 专用的语音合成接口）。 |
 | ASR | [`esp_coze_asr.h`](./include/esp_coze_asr.h) | 上行音频流，在事件中接收识别结果。 |
 
 OAuth / JWT 相关辅助接口见 [`esp_coze_jwt.h`](./include/esp_coze_jwt.h)、[`esp_coze_http.h`](./include/esp_coze_http.h)。
 
 ## Kconfig（`ESP COZE Chat`）
 
-组件级配置位于 **`menuconfig → ESP COZE Chat`**（见当前目录下的 [`Kconfig`](./Kconfig)）。大多数配置会在 `esp_coze_chat_init()` 时生效，并在说明处覆盖 `esp_coze_chat_config_t` 中的对应字段；**`ESP_COZE_WS_BUFFER_SIZE`** 和 **WebSocket 任务绑核配置**（`task_core_id_set` / `task_core_id`）仅可通过 Kconfig 配置，不属于 `esp_coze_chat_config_t` 字段。
+组件级配置位于 **`menuconfig → ESP COZE Chat`**（见当前目录下的 [`Kconfig`](./Kconfig)）。这些配置会在 Chat / TTS / ASR 初始化（`esp_coze_*_init()`）时生效：其中 `ESP_COZE_WS_CONNECT_TIMEOUT_MS` 仅作为 `websocket_connect_timeout` 字段的默认值（字段为 `<= 0` 时使用该值，正数配置优先），其余 WebSocket 传输层选项（如 buffer 大小、任务优先级/栈/绑核、重连与发送超时等）仅通过 Kconfig 配置。
 
 | 选项 | 作用 |
 | ------ | ---- |
@@ -28,9 +28,9 @@ OAuth / JWT 相关辅助接口见 [`esp_coze_jwt.h`](./include/esp_coze_jwt.h)�
 | `ESP_COZE_WS_TASK_CORE_ID_SET` | 启用后，将工作任务绑定到 **`ESP_COZE_WS_TASK_CORE_ID`**（对应 `task_core_id_set` / `task_core_id`）。 |
 | `ESP_COZE_WS_TASK_CORE_ID` | 启用绑核时可选 **0** 或 **1**；未启用时忽略。 |
 | `ESP_COZE_WS_BUFFER_SIZE` | `esp_websocket_client_config_t.buffer_size`；范围 1 KiB–128 KiB；默认 20480。 |
-| `ESP_COZE_WS_RECONNECT_TIMEOUT_MS` | 链路断开后的 `reconnect_timeout_ms`。 |
+| `ESP_COZE_WS_RECONNECT_TIMEOUT_MS` | 链路断开后的 `reconnect_timeout_ms`。客户端会自动重连；由于新会话使用服务端默认配置，组件会在重连后的下一条上行消息之前自动重发 `chat.update`（编解码、音色、事件订阅、VAD、各类 id）。 |
 | `ESP_COZE_WS_NETWORK_TIMEOUT_MS` | 网络发送/接收超时时间。 |
-| `ESP_COZE_WS_CONNECT_TIMEOUT_MS` | 启动后等待连接成功上报的最长时间（`websocket_connect_timeout`）。 |
+| `ESP_COZE_WS_CONNECT_TIMEOUT_MS` | 启动后等待连接成功上报的默认最长时间（默认 30000 ms）；各 `*_DEFAULT_CONFIG()` 将 `websocket_connect_timeout` 初始化为 `0`，字段为 `<= 0` 时使用该 Kconfig 值，设置为正数时以字段值为准。 |
 | `ESP_COZE_WS_AUDIO_SEND_TIMEOUT_MS` | 上行 `input_audio_buffer.append` 调用 `esp_websocket_client_send_text()` 的超时时间（默认 20000 ms）。 |
 | `ESP_COZE_DEBUG_TRACE_DATA` | 以 INFO 级别打印上下行 JSON 文本；音频相关事件仅打印字节长度，避免大量 base64 日志。 |
 
@@ -115,6 +115,8 @@ void app_demo(void)
 - 可通过上文 **Kconfig（`ESP COZE Chat`）** 章节中的配置项，在 menuconfig 中调节 WebSocket buffer 和超时时间。
 - `esp_coze_chat_config_t` 中的所有字符串字段都会在 `esp_coze_chat_init()` 中进行深拷贝，初始化完成后，调用方可自由修改或释放原始缓冲区。
 - 回调在 **WebSocket 客户端任务** 上下文中同步触发；不要在回调里长时间阻塞，可把数据拷入队列再在其它任务里处理。
+- **不要**在回调中调用 `*_stop` 或 `*_deinit`（例如在 `ERROR`/`DISCONNECTED` 时），此时它们会返回 `ESP_ERR_INVALID_STATE`；请通知其它任务去 stop/deinit。调用 `*_deinit` 前，须确保没有其它任务仍在使用同一句柄的接口。
+- 发送与 setter 类接口（例如 `esp_coze_chat_send_audio_cancel`、`esp_coze_chat_update_chat`、各 setter、`esp_coze_chat_get_config_conversation_id`）可以在回调中调用：实例锁只保护配置字段，发送期间不持锁，因此回调不会等待其它任务尚未完成的上行发送。
 - 若配置了 `audio_callback`，下行解码音频只通过 `(data, len)` 交给该回调。若未配置 `audio_callback` 但配置了 `event_callback`，则仍可通过 `ESP_COZE_CHAT_EVENT_AUDIO_DATA` 收到 `esp_coze_chat_audio_data_t *`（仅在回调返回前有效）。
 - 完整参考应用见 [`esp_llm_coze_agent_app`](https://github.com/espressif/esp-adf/tree/master/adf_examples/ai_agent/esp_llm_coze_agent_app)，经 `esp_llm_coze` 接入，支持直接对话、唤醒和打断。
 

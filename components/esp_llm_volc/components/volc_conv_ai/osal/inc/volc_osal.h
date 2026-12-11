@@ -17,6 +17,25 @@ void* volc_osal_realloc(void* ptr, size_t new_size);
 void volc_osal_free(void* ptr);
 #define HAL_SAFE_FREE(ptr) do { if (ptr) { volc_osal_free(ptr); ptr = NULL; } } while (0)
 
+static inline void volc_osal_secure_zero(void *buf, size_t len)
+{
+    volatile unsigned char *p = (volatile unsigned char *)buf;
+    while (p != NULL && len-- > 0) {
+        *p++ = 0;
+    }
+}
+
+static inline void volc_osal_secret_free(char **secret)
+{
+    if (secret != NULL && *secret != NULL) {
+        volatile char *p = *secret;
+        while (*p != '\0') {
+            *p++ = '\0';
+        }
+        HAL_SAFE_FREE(*secret);
+    }
+}
+
 typedef void* volc_osal_mutex_t;
 volc_osal_mutex_t volc_osal_mutex_create(void);
 void volc_osal_mutex_lock(volc_osal_mutex_t mutex);

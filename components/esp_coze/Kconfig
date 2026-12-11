@@ -63,7 +63,9 @@ menu "ESP COZE Chat"
         range 1000 300000
         default 30000
         help
-            Overrides esp_coze_chat_config_t.websocket_connect_timeout at init.
+            Default for websocket_connect_timeout in the chat, TTS and ASR configs;
+            used when that field is <= 0 (the *_DEFAULT_CONFIG() macros set 0).
+            A positive field value takes precedence.
 
     config ESP_COZE_WS_AUDIO_SEND_TIMEOUT_MS
         int "WebSocket send timeout for uplink audio (input_audio_buffer.append, ms)"

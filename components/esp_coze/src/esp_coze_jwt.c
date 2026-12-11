@@ -6,6 +6,7 @@
  * See LICENSE file for details.
  */
 
+#include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -14,6 +15,7 @@
 #include "esp_log.h"
 #include "esp_check.h"
 #include "esp_idf_version.h"
+#include "cJSON.h"
 
 /* IDF 6+ ships Mbed TLS 4 (no app-level entropy/ctr_drbg for PK). IDF 5.x uses Mbed TLS 3 API. */
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0)
@@ -30,13 +32,21 @@
 #include "mbedtls/pk.h"
 #include "mbedtls/error.h"
 #include "mbedtls/md.h"
+#include "mbedtls/platform_util.h"
 
 #include "esp_coze_jwt.h"
 
 static const char *TAG = "ESP_COZE_JWT";
 
-#define JWT_HEADER_FMT              "{\"alg\":\"RS256\",\"typ\":\"JWT\",\"kid\":\"%s\"}"
-#define JWT_HEADER_BUF_LEN          256
+/* Private key material (PEM/DER copies) must not linger in freed heap. */
+static void free_key_material(void *buf, size_t len)
+{
+    if (buf != NULL) {
+        mbedtls_platform_zeroize(buf, len);
+        free(buf);
+    }
+}
+
 #define JWT_SIGNATURE_BUF_LEN       1024
 #define JWT_DRBG_PERSONALIZE        "esp_coze_jwt_pers"
 #define JWT_RSA_MIN_BITLEN          2048
@@ -121,14 +131,39 @@ static char *base64url_encode_alloc(const unsigned char *in, size_t in_len)
 
 static char *build_jwt_header_b64(const char *kid)
 {
-    char header[JWT_HEADER_BUF_LEN];
-    int header_len = snprintf(header, sizeof(header), JWT_HEADER_FMT, kid);
-
-    if (header_len <= 0 || header_len >= (int)sizeof(header)) {
-        ESP_LOGE(TAG, "kid is too long");
+    cJSON *root = cJSON_CreateObject();
+    if (root == NULL) {
         return NULL;
     }
-    return base64url_encode_alloc((const unsigned char *)header, (size_t)header_len);
+    if (cJSON_AddStringToObject(root, "alg", "RS256") == NULL ||
+        cJSON_AddStringToObject(root, "typ", "JWT") == NULL ||
+        cJSON_AddStringToObject(root, "kid", kid) == NULL) {
+        cJSON_Delete(root);
+        return NULL;
+    }
+    char *header = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (header == NULL) {
+        return NULL;
+    }
+    char *b64 = base64url_encode_alloc((const unsigned char *)header, strlen(header));
+    free(header);
+    return b64;
+}
+
+static bool is_pem_key(const unsigned char *key, size_t key_len)
+{
+    static const char pem_prefix[] = "-----BEGIN";
+    const size_t prefix_len = sizeof(pem_prefix) - 1;
+    if (key == NULL || key_len < prefix_len) {
+        return false;
+    }
+    for (size_t i = 0; i + prefix_len <= key_len; i++) {
+        if (memcmp(key + i, pem_prefix, prefix_len) == 0) {
+            return true;
+        }
+    }
+    return false;
 }
 
 static char *join_with_dot(const char *left, const char *right)
@@ -345,22 +380,24 @@ static int decode_rsa_private_key_der(const unsigned char *key, size_t key_len,
     unsigned char *pkcs8_der = NULL;
     size_t pkcs8_der_len = 0;
 
-    key_len = trim_trailing_nul_len(key, key_len);
+    if (is_pem_key(key, key_len)) {
+        key_len = trim_trailing_nul_len(key, key_len);
 
-    if (strstr((const char *)key, PEM_RSA_PRIVATE_KEY_BEGIN) != NULL) {
-        return pem_to_der(key, PEM_RSA_PRIVATE_KEY_BEGIN, PEM_RSA_PRIVATE_KEY_END,
-                          rsa_der, rsa_der_len);
-    }
+        if (strstr((const char *)key, PEM_RSA_PRIVATE_KEY_BEGIN) != NULL) {
+            return pem_to_der(key, PEM_RSA_PRIVATE_KEY_BEGIN, PEM_RSA_PRIVATE_KEY_END,
+                              rsa_der, rsa_der_len);
+        }
 
-    if (strstr((const char *)key, PEM_PRIVATE_KEY_BEGIN) != NULL) {
-        ret = pem_to_der(key, PEM_PRIVATE_KEY_BEGIN, PEM_PRIVATE_KEY_END,
-                         &pkcs8_der, &pkcs8_der_len);
-        if (ret != 0) {
+        if (strstr((const char *)key, PEM_PRIVATE_KEY_BEGIN) != NULL) {
+            ret = pem_to_der(key, PEM_PRIVATE_KEY_BEGIN, PEM_PRIVATE_KEY_END,
+                             &pkcs8_der, &pkcs8_der_len);
+            if (ret != 0) {
+                return ret;
+            }
+            ret = pkcs8_extract_rsa_der(pkcs8_der, pkcs8_der_len, rsa_der, rsa_der_len);
+            free_key_material(pkcs8_der, pkcs8_der_len);
             return ret;
         }
-        ret = pkcs8_extract_rsa_der(pkcs8_der, pkcs8_der_len, rsa_der, rsa_der_len);
-        free(pkcs8_der);
-        return ret;
     }
 
     ret = pkcs8_extract_rsa_der(key, key_len, rsa_der, rsa_der_len);
@@ -554,6 +591,12 @@ static int sign_rs256_psa(const unsigned char *key, size_t key_len,
         ESP_LOGE(TAG, "PSA RSA import input: der_len=%u, bitlen=%u",
                  (unsigned)rsa_der_len, (unsigned)rsa_key.bitlen);
         log_psa_error("psa_import_key", status);
+        if (status != PSA_ERROR_NOT_SUPPORTED && status != PSA_ERROR_INVALID_ARGUMENT) {
+            /* Resource or runtime failures (for example out of memory) are not key
+             * compatibility problems; do not route them to the unblinded signer. */
+            ret = -1;
+            goto cleanup;
+        }
         ESP_LOGW(TAG, "Falling back to legacy RS256 signer for IDF 5.x key compatibility");
         ret = sign_rs256_legacy_mpi(rsa_der, rsa_der_len, hash, hash_len,
                                     signature, signature_size, signature_len);
@@ -577,7 +620,7 @@ cleanup:
         }
     }
     psa_reset_key_attributes(&attributes);
-    free(rsa_der);
+    free_key_material(rsa_der, rsa_der_len);
     return ret;
 }
 #endif  /* ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0) */
@@ -663,7 +706,8 @@ char *esp_coze_jwt_create(const char *kid, const char *payload,
     }
 
 #if ESP_IDF_VERSION < ESP_IDF_VERSION_VAL(6, 0, 0)
-    if (key[key_length - 1] != '\0') {
+    /* Mbed TLS 3 expects PEM keylen to include the trailing NUL; keep DER keylen exact. */
+    if (is_pem_key(key, key_length) && key[key_length - 1] != '\0') {
         pk_parse_key_length = key_length + 1;
     }
 #endif  /* ESP_IDF_VERSION < ESP_IDF_VERSION_VAL(6, 0, 0) */
@@ -750,7 +794,7 @@ cleanup:
     free(header_and_payload);
     free(signature_b64);
     free(signature_bytes);
-    free(key);
+    free_key_material(key, private_key_len + 1);
 #if ESP_IDF_VERSION < ESP_IDF_VERSION_VAL(6, 0, 0)
     mbedtls_pk_free(&pk);
     mbedtls_ctr_drbg_free(&ctr_drbg);

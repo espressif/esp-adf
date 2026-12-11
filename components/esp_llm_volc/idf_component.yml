@@ -1,4 +1,4 @@
-version: "0.5.0~1"
+version: "1.0.0-beta1"
 description: Volc adapter for esp_llm_service
 url: https://github.com/espressif/esp-adf/tree/master/components/esp_llm_volc
 issues: https://github.com/espressif/esp-adf/issues
@@ -16,6 +16,17 @@ targets:
   - esp32s3
   - esp32s31
   - esp32p4
+
+files:
+  exclude:
+    - "components/volc_conv_ai/osal/src/linux/**/*"
+    - "components/volc_conv_ai/osal/src/macos/**/*"
+    - "components/volc_conv_ai/sample/**/*"
+    - "components/volc_conv_ai/src/transports/high_quality/third_party/volc_rtc_engine_lite/libs/linux_x64/**/*"
+    - "components/volc_conv_ai/src/transports/high_quality/third_party/volc_rtc_engine_lite/libs/macos/**/*"
+    - "components/volc_conv_ai/third_party/webclient/docs/**/*"
+    - "components/volc_conv_ai/third_party/webclient/samples/**/*"
+    - "components/volc_conv_ai/volc_conv_ai_AI_Generated_Code_Reading_Guide.md"
 
 dependencies:
   espressif/esp_llm_service:

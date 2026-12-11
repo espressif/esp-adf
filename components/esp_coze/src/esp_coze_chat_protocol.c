@@ -54,13 +54,13 @@ static inline int audio_sample_rate(esp_coze_chat_audio_type_t t)
                : 16000;
 }
 
-static esp_err_t chat_send_text(coze_chat_t *chat, const char *json, int len,
+static esp_err_t chat_send_text(coze_chat_t *chat, uint32_t expected_seq,
+                                const char *json, int len,
                                 int retries, int delay_ms, int timeout_ms,
                                 const char *op)
 {
-    esp_websocket_client_handle_t ws = coze_transport_get_client(chat->transport);
-    esp_err_t err = coze_env_ws_send_text_retry(ws, json, len, retries, delay_ms,
-                                                timeout_ms, op);
+    esp_err_t err = coze_env_ws_send_text_retry(chat->transport, expected_seq, json, len,
+                                                retries, delay_ms, timeout_ms, op);
     if (err == ESP_OK) {
         esp_coze_dbg_ws_tx(op, json, len);
     }
@@ -230,59 +230,110 @@ static cJSON *build_chat_config(coze_chat_t *chat)
     return chat_config;
 }
 
-esp_err_t esp_coze_proto_send_update(coze_chat_t *chat)
+static esp_err_t take_update_lock(coze_chat_t *chat)
 {
-    ESP_RETURN_ON_FALSE(chat != NULL, ESP_ERR_INVALID_ARG, TAG, "invalid chat");
+    if (coze_transport_in_ws_task(chat->transport)) {
+        /* Avoid AB-BA deadlock if another task holds update_lock while waiting
+         * on the WebSocket client's internal mutex held by this callback. */
+        if (xSemaphoreTake(chat->update_lock, 0) != pdTRUE) {
+            return ESP_ERR_INVALID_STATE;
+        }
+    } else {
+        xSemaphoreTake(chat->update_lock, portMAX_DELAY);
+    }
+    return ESP_OK;
+}
 
+/* Caller holds chat->update_lock so snapshotting under chat->lock and sending
+ * over the WebSocket remain in the same order across explicit updates and
+ * reconnect auto-resends without holding chat->lock across network I/O. */
+static esp_err_t send_update_locked(coze_chat_t *chat)
+{
+    ESP_RETURN_ON_FALSE(coze_transport_is_connected(chat->transport),
+                        ESP_ERR_INVALID_STATE, TAG, "ws not connected");
+
+    char event_id[COZE_EVENT_ID_BUF_LEN];
+    ESP_RETURN_ON_ERROR(coze_env_gen_event_id(event_id, sizeof(event_id)), TAG, "gen_event_id failed");
+    /* Session this chat.update applies to; a later reconnect bumps the value. */
+    uint32_t session_seq = coze_transport_get_session_seq(chat->transport);
+
+    /* Snapshot the configuration into JSON under the chat lock, then release it
+     * before any network I/O (see esp_coze_proto_send_audio). */
     ESP_COZE_LOCK(chat);
-    esp_err_t ret = ESP_FAIL;
+    esp_err_t ret = ESP_OK;
     char *json_str = NULL;
+    cJSON *data = NULL;
+    cJSON *chat_config = NULL;
+    cJSON *input_audio = NULL;
+    cJSON *output_audio = NULL;
+    cJSON *subscriptions = NULL;
+    cJSON *turn = NULL;
 
-    ESP_GOTO_ON_ERROR(coze_env_gen_event_id(chat->event_id, sizeof(chat->event_id)),
-                      out, TAG, "gen_event_id failed");
+    data = cJSON_CreateObject();
+    ESP_GOTO_ON_FALSE(data != NULL, ESP_ERR_NO_MEM, built, TAG, "no mem for chat.update data");
 
-    cJSON *data = cJSON_CreateObject();
-    ESP_GOTO_ON_FALSE(data != NULL, ESP_ERR_NO_MEM, out, TAG, "no mem for chat.update data");
-
-    cJSON *chat_config = build_chat_config(chat);
-    cJSON *input_audio = build_input_audio(chat);
-    cJSON *output_audio = build_output_audio(chat);
-    cJSON *subscriptions = build_event_subscriptions(chat);
+    chat_config = build_chat_config(chat);
+    input_audio = build_input_audio(chat);
+    output_audio = build_output_audio(chat);
+    subscriptions = build_event_subscriptions(chat);
     if (chat_config == NULL || input_audio == NULL ||
         output_audio == NULL || subscriptions == NULL) {
         ESP_LOGE(TAG, "Build chat.update child object failed");
-        cJSON_Delete(subscriptions);
-        cJSON_Delete(output_audio);
-        cJSON_Delete(input_audio);
-        cJSON_Delete(chat_config);
-        cJSON_Delete(data);
         ret = ESP_ERR_NO_MEM;
-        goto out;
+        goto built;
     }
-    cJSON_AddItemToObject(data, "chat_config", chat_config);
-    cJSON_AddItemToObject(data, "input_audio", input_audio);
-    cJSON_AddItemToObject(data, "output_audio", output_audio);
+    if (!cJSON_AddItemToObject(data, "chat_config", chat_config)) {
+        ret = ESP_ERR_NO_MEM;
+        goto built;
+    }
+    chat_config = NULL;
+    if (!cJSON_AddItemToObject(data, "input_audio", input_audio)) {
+        ret = ESP_ERR_NO_MEM;
+        goto built;
+    }
+    input_audio = NULL;
+    if (!cJSON_AddItemToObject(data, "output_audio", output_audio)) {
+        ret = ESP_ERR_NO_MEM;
+        goto built;
+    }
+    output_audio = NULL;
 
     if (chat->config.mode == ESP_COZE_CHAT_SPEECH_INTERRUPT_MODE) {
-        cJSON *turn = cJSON_CreateObject();
-        if (turn == NULL) {
-            cJSON_Delete(subscriptions);
-            cJSON_Delete(data);
+        turn = cJSON_CreateObject();
+        if (turn == NULL ||
+            cJSON_AddStringToObject(turn, "type", "server_vad") == NULL ||
+            cJSON_AddNumberToObject(turn, "prefix_padding_ms", 600) == NULL ||
+            cJSON_AddNumberToObject(turn, "silence_duration_ms",
+                                    chat->config.vad_silence_mode == ESP_COZE_CHAT_VAD_SILENCE_NORMAL_MODE
+                                        ? 1000 : 500) == NULL ||
+            !cJSON_AddItemToObject(data, "turn_detection", turn)) {
             ESP_LOGE(TAG, "no mem for turn_detection");
             ret = ESP_ERR_NO_MEM;
-            goto out;
+            goto built;
         }
-        cJSON_AddStringToObject(turn, "type", "server_vad");
-        cJSON_AddNumberToObject(turn, "prefix_padding_ms", 600);
-        cJSON_AddNumberToObject(turn, "silence_duration_ms",
-                                chat->config.vad_silence_mode == ESP_COZE_CHAT_VAD_SILENCE_NORMAL_MODE
-                                    ? 1000 : 500);
-        cJSON_AddItemToObject(data, "turn_detection", turn);
+        turn = NULL;
     }
-    cJSON_AddItemToObject(data, "event_subscriptions", subscriptions);
+    if (!cJSON_AddItemToObject(data, "event_subscriptions", subscriptions)) {
+        ret = ESP_ERR_NO_MEM;
+        goto built;
+    }
+    subscriptions = NULL;
 
-    json_str = coze_env_make_typed(chat->event_id, "chat.update", data);
-    ESP_GOTO_ON_FALSE(json_str != NULL, ESP_ERR_NO_MEM, out, TAG, "make_typed failed");
+    json_str = coze_env_make_typed(event_id, "chat.update", data);
+    data = NULL;
+    ESP_GOTO_ON_FALSE(json_str != NULL, ESP_ERR_NO_MEM, built, TAG, "make_typed failed");
+
+built:
+    cJSON_Delete(turn);
+    cJSON_Delete(subscriptions);
+    cJSON_Delete(output_audio);
+    cJSON_Delete(input_audio);
+    cJSON_Delete(chat_config);
+    cJSON_Delete(data);
+    ESP_COZE_UNLOCK(chat);
+    if (ret != ESP_OK) {
+        return ret;
+    }
 
 #if CONFIG_ESP_COZE_DEBUG_TRACE_DATA
     ESP_LOGD(TAG, "Update chat: %s", json_str);
@@ -290,13 +341,97 @@ esp_err_t esp_coze_proto_send_update(coze_chat_t *chat)
     ESP_LOGI(TAG, "Send 'chat.update': %d bytes", (int)strlen(json_str));
 #endif  /* CONFIG_ESP_COZE_DEBUG_TRACE_DATA */
 
-    ret = chat_send_text(chat, json_str, (int)strlen(json_str),
+    ret = chat_send_text(chat, session_seq, json_str, (int)strlen(json_str),
                          WS_SEND_RETRY_DEFAULT, WS_SEND_RETRY_DELAY_MS,
                          WS_SEND_TIMEOUT_MS, "chat.update");
-
-out:
+    if (ret == ESP_OK) {
+        uint32_t cur = (uint32_t)atomic_load(&chat->update_seq);
+        while ((int32_t)(session_seq - cur) > 0 &&
+               !atomic_compare_exchange_weak(&chat->update_seq, &cur, session_seq)) {
+        }
+    }
     free(json_str);
-    ESP_COZE_UNLOCK(chat);
+    return ret;
+}
+
+esp_err_t esp_coze_proto_send_update(coze_chat_t *chat)
+{
+    ESP_RETURN_ON_FALSE(chat != NULL, ESP_ERR_INVALID_ARG, TAG, "invalid chat");
+    ESP_RETURN_ON_FALSE(coze_transport_is_connected(chat->transport),
+                        ESP_ERR_INVALID_STATE, TAG, "ws not connected");
+    ESP_RETURN_ON_ERROR(take_update_lock(chat), TAG, "update lock busy in ws task");
+    esp_err_t ret = send_update_locked(chat);
+    xSemaphoreGive(chat->update_lock);
+    return ret;
+}
+
+/* The server starts every WebSocket session (including an automatic reconnect)
+ * with default settings, so re-send chat.update once per new session before
+ * the next uplink message. Serialised via update_lock so concurrent senders
+ * do not race to send duplicate chat.update frames. */
+esp_err_t esp_coze_proto_ensure_session_config(coze_chat_t *chat)
+{
+    if (coze_transport_get_session_seq(chat->transport) == (uint32_t)atomic_load(&chat->update_seq)) {
+        return ESP_OK;
+    }
+
+    ESP_RETURN_ON_ERROR(take_update_lock(chat), TAG, "update lock busy in ws task");
+
+    esp_err_t ret = ESP_OK;
+    if (coze_transport_get_session_seq(chat->transport) != (uint32_t)atomic_load(&chat->update_seq)) {
+        ESP_LOGI(TAG, "WebSocket session changed (reconnect), re-sending 'chat.update'");
+        ret = send_update_locked(chat);
+    }
+
+    xSemaphoreGive(chat->update_lock);
+    return ret;
+}
+
+/* Serialize reconnect chat.update re-sends and uplink frame writes under
+ * update_lock, binding both to the same session_seq so an uplink frame cannot
+ * overtake chat.update across a reconnect. */
+static esp_err_t send_with_session_config(coze_chat_t *chat, const char *json, int len,
+                                          int retries, int delay_ms, int timeout_ms,
+                                          const char *op)
+{
+    ESP_RETURN_ON_ERROR(take_update_lock(chat), TAG, "update lock busy in ws task");
+    esp_err_t ret = ESP_ERR_INVALID_STATE;
+    for (int pass = 0; pass < 2; pass++) {
+        if (!coze_transport_is_connected(chat->transport)) {
+            ret = ESP_ERR_INVALID_STATE;
+            break;
+        }
+        uint32_t seq = coze_transport_get_session_seq(chat->transport);
+        if (seq == 0U) {
+            ret = ESP_ERR_INVALID_STATE;
+            break;
+        }
+        if (seq != (uint32_t)atomic_load(&chat->update_seq)) {
+            ESP_LOGI(TAG, "WebSocket session changed (reconnect), re-sending 'chat.update'");
+            ret = send_update_locked(chat);
+            if (ret != ESP_OK) {
+                if (coze_transport_is_connected(chat->transport) &&
+                    coze_transport_get_session_seq(chat->transport) != seq) {
+                    continue;
+                }
+                break;
+            }
+            seq = coze_transport_get_session_seq(chat->transport);
+            if (seq != (uint32_t)atomic_load(&chat->update_seq)) {
+                ret = ESP_ERR_INVALID_STATE;
+                continue;
+            }
+        }
+        ret = chat_send_text(chat, seq, json, len, retries, delay_ms, timeout_ms, op);
+        if (ret == ESP_OK) {
+            break;
+        }
+        if (!coze_transport_is_connected(chat->transport) ||
+            coze_transport_get_session_seq(chat->transport) == seq) {
+            break;
+        }
+    }
+    xSemaphoreGive(chat->update_lock);
     return ret;
 }
 
@@ -310,6 +445,9 @@ esp_err_t esp_coze_proto_send_audio(coze_chat_t *chat, const char *data, int len
     ESP_RETURN_ON_FALSE(coze_transport_is_connected(chat->transport),
                         ESP_ERR_INVALID_STATE, TAG, "ws not connected");
 
+    char event_id[COZE_EVENT_ID_BUF_LEN];
+    ESP_RETURN_ON_ERROR(coze_env_gen_event_id(event_id, sizeof(event_id)), TAG, "gen_event_id failed");
+
     /* Encode payload. */
     size_t b64_cap = ((size_t)len + 2) / 3 * 4 + 1;
     unsigned char *b64 = (unsigned char *)malloc(b64_cap);
@@ -322,18 +460,14 @@ esp_err_t esp_coze_proto_send_audio(coze_chat_t *chat, const char *data, int len
         return ESP_FAIL;
     }
 
-    ESP_COZE_LOCK(chat);
     esp_err_t ret = ESP_FAIL;
-    ESP_GOTO_ON_ERROR(coze_env_gen_event_id(chat->event_id, sizeof(chat->event_id)),
-                      out, TAG, "gen_event_id failed");
-
     /* Build envelope by hand: avoids one full cJSON parse/print cycle on every audio frame. */
     size_t envelope_cap = b64_len + 256;
     char *envelope = (char *)malloc(envelope_cap);
     ESP_GOTO_ON_FALSE(envelope != NULL, ESP_ERR_NO_MEM, out, TAG, "no mem for audio envelope");
     int n = snprintf(envelope, envelope_cap,
                      "{\"id\":\"%s\",\"event_type\":\"input_audio_buffer.append\",\"data\":{\"delta\":\"%.*s\"}}",
-                     chat->event_id, (int)b64_len, (const char *)b64);
+                     event_id, (int)b64_len, (const char *)b64);
     if (n <= 0 || (size_t)n >= envelope_cap) {
         free(envelope);
         ret = ESP_FAIL;
@@ -341,12 +475,11 @@ esp_err_t esp_coze_proto_send_audio(coze_chat_t *chat, const char *data, int len
         goto out;
     }
     /* Single-shot send with the long uplink-audio timeout (no retries). */
-    ret = chat_send_text(chat, envelope, n, 1, 0,
-                         ESP_COZE_AUDIO_SEND_TO_MS, "audio.append");
+    ret = send_with_session_config(chat, envelope, n, 1, 0,
+                                   ESP_COZE_AUDIO_SEND_TO_MS, "audio.append");
     free(envelope);
 
 out:
-    ESP_COZE_UNLOCK(chat);
     free(b64);
     return ret;
 }
@@ -355,15 +488,14 @@ static esp_err_t send_simple(coze_chat_t *chat, const char *event_type, bool wit
                              int retries, int delay_ms, const char *op)
 {
     ESP_RETURN_ON_FALSE(chat != NULL, ESP_ERR_INVALID_ARG, TAG, "invalid chat");
-    ESP_COZE_LOCK(chat);
-    esp_err_t ret = ESP_FAIL;
-    char *json_str = NULL;
+    ESP_RETURN_ON_FALSE(coze_transport_is_connected(chat->transport),
+                        ESP_ERR_INVALID_STATE, TAG, "ws not connected");
 
-    ESP_GOTO_ON_ERROR(coze_env_gen_event_id(chat->event_id, sizeof(chat->event_id)),
-                      out, TAG, "gen_event_id failed");
+    char event_id[COZE_EVENT_ID_BUF_LEN];
+    ESP_RETURN_ON_ERROR(coze_env_gen_event_id(event_id, sizeof(event_id)), TAG, "gen_event_id failed");
 
-    json_str = coze_env_make_simple(chat->event_id, event_type, with_data);
-    ESP_GOTO_ON_FALSE(json_str != NULL, ESP_ERR_NO_MEM, out, TAG, "make_simple failed");
+    char *json_str = coze_env_make_simple(event_id, event_type, with_data);
+    ESP_RETURN_ON_FALSE(json_str != NULL, ESP_ERR_NO_MEM, TAG, "make_simple failed");
 
 #if CONFIG_ESP_COZE_DEBUG_TRACE_DATA
     ESP_LOGD(TAG, "Send '%s': %s", event_type, json_str);
@@ -371,12 +503,9 @@ static esp_err_t send_simple(coze_chat_t *chat, const char *event_type, bool wit
     ESP_LOGI(TAG, "Send '%s': ok", event_type);
 #endif  /* CONFIG_ESP_COZE_DEBUG_TRACE_DATA */
 
-    ret = chat_send_text(chat, json_str, (int)strlen(json_str),
-                         retries, delay_ms, WS_SEND_TIMEOUT_MS, op);
-
-out:
+    esp_err_t ret = send_with_session_config(chat, json_str, (int)strlen(json_str),
+                                             retries, delay_ms, WS_SEND_TIMEOUT_MS, op);
     free(json_str);
-    ESP_COZE_UNLOCK(chat);
     return ret;
 }
 
@@ -401,10 +530,9 @@ esp_err_t esp_coze_proto_send_raw(coze_chat_t *chat, const char *data, int len)
 {
     ESP_RETURN_ON_FALSE(chat != NULL && data != NULL && len > 0, ESP_ERR_INVALID_ARG, TAG,
                         "invalid raw args");
-    ESP_COZE_LOCK(chat);
-    esp_err_t ret = chat_send_text(chat, data, len,
-                                   WS_SEND_RETRY_DEFAULT, WS_SEND_RETRY_DELAY_MS,
-                                   WS_SEND_TIMEOUT_MS, "customer.data");
-    ESP_COZE_UNLOCK(chat);
-    return ret;
+    ESP_RETURN_ON_FALSE(coze_transport_is_connected(chat->transport),
+                        ESP_ERR_INVALID_STATE, TAG, "ws not connected");
+    return send_with_session_config(chat, data, len,
+                                    WS_SEND_RETRY_DEFAULT, WS_SEND_RETRY_DELAY_MS,
+                                    WS_SEND_TIMEOUT_MS, "customer.data");
 }

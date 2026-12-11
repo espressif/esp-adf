@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: LicenseRef-Espressif-Modified-MIT
  */
 
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -12,13 +13,21 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
 #include "freertos/semphr.h"
+#include "freertos/task.h"
 
+#include "esp_idf_version.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 
 #include "esp_llm_adapter_utils.h"
 #include "esp_llm_volc.h"
 #include "volc_conv_ai.h"
+
+/* The adapter drives only the RTC transport (volc_start with VOLC_MODE_RTC);
+   without it every start would fail at run time with "RTC mode is not enabled". */
+#if !defined(CONFIG_VOLC_RTC_MODE) || !CONFIG_VOLC_RTC_MODE
+#error "esp_llm_volc requires CONFIG_VOLC_RTC_MODE=y (Enable Volc RTC transport)"
+#endif  /* !defined(CONFIG_VOLC_RTC_MODE) || !CONFIG_VOLC_RTC_MODE */
 
 static const char *TAG = "ESP_LLM_VOLC";
 
@@ -27,39 +36,59 @@ static const char *TAG = "ESP_LLM_VOLC";
 #define VOLC_JSON_BUF_SIZE          (1024)
 #define VOLC_INTERRUPT_INTERVAL_US  (400 * 1000)
 #define VOLC_INTERRUPT_MAX_COUNT    (5)
+/* Delay before re-running an interrupt tick that found the engine mutex busy. */
+#define VOLC_INTERRUPT_RETRY_US      (50 * 1000)
+/* Short bounded wait on cancel_response() to ride out uplink frame contention
+   without blocking behind start/stop or a backend borrow. */
+#define VOLC_CANCEL_LOCK_TIMEOUT_MS  (50)
 /* InterruptMode sent with text: 1 stops the current answer before speaking. */
 #define VOLC_TEXT_INTERRUPT_MODE    (1)
 
 typedef struct {
-    esp_llm_event_dispatch_cb_t event_cb;
-    void                     *event_ctx;
-    esp_llm_downlink_frame_cb_t downlink_frame;
-    void                     *downlink_frame_ctx;
-    esp_llm_volc_cfg_t        cfg;
-    char                     *instance_id;
-    char                     *product_key;
-    char                     *product_secret;
-    char                     *device_name;
-    char                     *bot_id;
-    char                     *config_json_raw;
-    volc_audio_codec_type_e   audio_codec;
-    volc_video_codec_type_e   video_codec;
-    volc_engine_t             engine;
-    volc_event_handler_t      event_handler;
-    EventGroupHandle_t        evt_group;
-    SemaphoreHandle_t         engine_mux;
-    esp_timer_handle_t        intr_timer;
-    uint8_t                   intr_count;
-    bool                      tts_stream_start;
-    bool                      connected;
-    bool                      started;
-    bool                      borrowed;
-    uint32_t                  downlink_rate;
-    uint8_t                   downlink_channel;
-    uint8_t                   downlink_bits;
-    uint16_t                  downlink_fps;
-    uint64_t                  pcm_bytes;
-    uint64_t                  video_frames;
+    esp_llm_event_dispatch_cb_t  event_cb;
+    void                        *event_ctx;
+    esp_llm_downlink_frame_cb_t  downlink_frame;
+    void                        *downlink_frame_ctx;
+    esp_llm_volc_cfg_t           cfg;
+    char                        *instance_id;
+    char                        *product_key;
+    char                        *product_secret;
+    char                        *device_name;
+    char                        *bot_id;
+    char                        *config_json_raw;
+    volc_audio_codec_type_e      audio_codec;
+    volc_video_codec_type_e      video_codec;
+    volc_engine_t                engine;
+    volc_event_handler_t         event_handler;
+    EventGroupHandle_t           evt_group;
+    SemaphoreHandle_t            engine_mux;
+    SemaphoreHandle_t            tts_mux;
+    esp_timer_handle_t           intr_timer;
+    esp_timer_handle_t           intr_barrier_timer;
+    StaticSemaphore_t            intr_drain_sem_buf;
+    SemaphoreHandle_t            intr_drain_sem;
+    uint8_t                      intr_count;
+    atomic_bool                  intr_active;       /* interrupt sequence is active */
+    atomic_bool                  intr_cancelled;    /* teardown requested; cb must exit immediately */
+    atomic_bool                  intr_retry;        /* tick skipped on a busy mutex */
+    atomic_int                   intr_cb_inflight;  /* number of interrupt_timer_cb invocations in flight */
+    /* Written from SDK callback threads and read by control paths. */
+    atomic_bool                  tts_stream_start;
+    bool                         tts_active;  /* guarded by tts_mux */
+    atomic_bool                  connected;
+    /* True only between volc_start and the start of teardown; engine callbacks
+       arriving outside that window (e.g. a join that completes after the start
+       timeout) are dropped instead of being reported to the application. */
+    atomic_bool                  session_active;
+    bool                         started;
+    _Atomic(TaskHandle_t)        borrow_owner;  /* non-NULL while a task holds the backend borrow */
+    uint32_t                     downlink_rate;
+    uint8_t                      downlink_channel;
+    uint8_t                      downlink_bits;
+    uint16_t                     downlink_fps;
+    uint64_t                     pcm_bytes;
+    uint64_t                     opus_pts_us;
+    uint64_t                     video_frames;
 } esp_llm_volc_ctx_t;
 
 static char *volc_strdup(const char *value)
@@ -75,13 +104,6 @@ static bool volc_engine_lock(esp_llm_volc_ctx_t *ctx)
     return xSemaphoreTakeRecursive(ctx->engine_mux, portMAX_DELAY) == pdTRUE;
 }
 
-static void volc_engine_unlock(esp_llm_volc_ctx_t *ctx)
-{
-    if (ctx != NULL && ctx->engine_mux != NULL) {
-        (void)xSemaphoreGiveRecursive(ctx->engine_mux);
-    }
-}
-
 static bool volc_engine_trylock(esp_llm_volc_ctx_t *ctx)
 {
     if (ctx == NULL || ctx->engine_mux == NULL) {
@@ -90,6 +112,36 @@ static bool volc_engine_trylock(esp_llm_volc_ctx_t *ctx)
     /* Zero timeout: frame-path callers must not stall while start or stop holds
        the mutex for a whole connect timeout. */
     return xSemaphoreTakeRecursive(ctx->engine_mux, 0) == pdTRUE;
+}
+
+static void volc_engine_unlock(esp_llm_volc_ctx_t *ctx)
+{
+    if (ctx == NULL || ctx->engine_mux == NULL) {
+        return;
+    }
+    /* An interrupt tick that found the mutex busy is re-armed here by the
+       holder while still holding engine_mux so teardown cannot delete intr_timer. */
+    if (atomic_exchange(&ctx->intr_retry, false) &&
+        atomic_load(&ctx->intr_active) && !atomic_load(&ctx->intr_cancelled) &&
+        ctx->intr_timer != NULL && ctx->engine != NULL && ctx->intr_count != 0) {
+        (void)esp_timer_start_once(ctx->intr_timer, VOLC_INTERRUPT_RETRY_US);
+    }
+    (void)xSemaphoreGiveRecursive(ctx->engine_mux);
+    /* Close the window where interrupt_timer_cb() failed trylock after
+       exchange() above and stored intr_retry = true just before Give().
+       If trylock fails here, another holder now owns the mutex and will
+       process intr_retry on its unlock. */
+    while (atomic_load(&ctx->intr_retry)) {
+        if (!volc_engine_trylock(ctx)) {
+            break;
+        }
+        if (atomic_exchange(&ctx->intr_retry, false) &&
+            atomic_load(&ctx->intr_active) && !atomic_load(&ctx->intr_cancelled) &&
+            ctx->intr_timer != NULL && ctx->engine != NULL && ctx->intr_count != 0) {
+            (void)esp_timer_start_once(ctx->intr_timer, VOLC_INTERRUPT_RETRY_US);
+        }
+        (void)xSemaphoreGiveRecursive(ctx->engine_mux);
+    }
 }
 
 static esp_err_t volc_enter_control(esp_llm_service_t *service, esp_llm_volc_ctx_t **out_ctx)
@@ -127,14 +179,26 @@ static void volc_exit_control(esp_llm_volc_ctx_t *ctx)
     volc_engine_unlock(ctx);
 }
 
+static void volc_free_secret(char *secret)
+{
+    if (secret != NULL) {
+        /* Wipe credentials (product secret, generated config) before freeing. */
+        volatile char *p = secret;
+        while (*p != '\0') {
+            *p++ = '\0';
+        }
+        free(secret);
+    }
+}
+
 static void volc_free_strings(esp_llm_volc_ctx_t *ctx)
 {
     free(ctx->instance_id);
-    free(ctx->product_key);
-    free(ctx->product_secret);
+    volc_free_secret(ctx->product_key);
+    volc_free_secret(ctx->product_secret);
     free(ctx->device_name);
     free(ctx->bot_id);
-    free(ctx->config_json_raw);
+    volc_free_secret(ctx->config_json_raw);
     ctx->instance_id = NULL;
     ctx->product_key = NULL;
     ctx->product_secret = NULL;
@@ -171,10 +235,8 @@ static esp_err_t volc_fourcc_to_audio_codec(esp_media_codec_fourcc_t fourcc,
         case ESP_FOURCC_ULAW:
             *out_codec = VOLC_AUDIO_CODEC_TYPE_G711U;
             return ESP_OK;
-        case ESP_FOURCC_PCM:
-            *out_codec = VOLC_AUDIO_CODEC_TYPE_PCM;
-            return ESP_OK;
         default:
+            /* Raw PCM is not supported by the Volc RTC transport. */
             return ESP_ERR_NOT_SUPPORTED;
     }
 }
@@ -212,9 +274,6 @@ static esp_err_t volc_validate_audio(const esp_media_audio_info_t *audio)
         return ESP_ERR_NOT_SUPPORTED;
     }
     if (audio->sample_rate != volc_expected_sample_rate(audio->codec)) {
-        return ESP_ERR_NOT_SUPPORTED;
-    }
-    if (audio->codec == ESP_FOURCC_PCM && audio->bits_per_sample != 16) {
         return ESP_ERR_NOT_SUPPORTED;
     }
     return ESP_OK;
@@ -346,13 +405,56 @@ static esp_err_t volc_emit(esp_llm_volc_ctx_t *ctx,
 
 static uint8_t volc_pcm_bits(const esp_media_audio_info_t *audio)
 {
+    if (audio->codec == ESP_FOURCC_ALAW || audio->codec == ESP_FOURCC_ULAW) {
+        /* G.711 is always 8 bits per coded sample on the wire. */
+        return 8U;
+    }
     if (audio->bits_per_sample >= 8U) {
         return (uint8_t)audio->bits_per_sample;
     }
-    if (audio->codec == ESP_FOURCC_ALAW || audio->codec == ESP_FOURCC_ULAW) {
-        return 8U;
-    }
     return 16U;
+}
+
+static uint32_t volc_opus_packet_duration_us(const uint8_t *data, size_t len)
+{
+    if (data == NULL || len == 0) {
+        return 0;
+    }
+    /* RFC 6716 Section 3.1/3.2: TOC byte encodes frame duration and frame count. */
+    uint8_t toc = data[0];
+    uint8_t cfg = (uint8_t)((toc >> 3) & 0x1FU);
+    uint32_t frame_us;
+    if (cfg < 12U) {
+        static const uint32_t silk_us[4] = {10000U, 20000U, 40000U, 60000U};
+        frame_us = silk_us[cfg & 0x03U];
+    } else if (cfg < 16U) {
+        frame_us = (cfg & 0x01U) ? 20000U : 10000U;
+    } else {
+        static const uint32_t celt_us[4] = {2500U, 5000U, 10000U, 20000U};
+        frame_us = celt_us[cfg & 0x03U];
+    }
+
+    uint8_t code = (uint8_t)(toc & 0x03U);
+    uint32_t frame_count;
+    if (code == 0U) {
+        frame_count = 1U;
+    } else if (code == 1U || code == 2U) {
+        frame_count = 2U;
+    } else {
+        if (len < 2U) {
+            return 0;
+        }
+        frame_count = (uint32_t)(data[1] & 0x3FU);
+        if (frame_count == 0U || frame_count > 48U) {
+            return 0;
+        }
+    }
+    uint32_t total_us = frame_us * frame_count;
+    /* RFC 6716 §3.2.5: total packet duration cannot exceed 120 ms. */
+    if (total_us > 120000U) {
+        return 0;
+    }
+    return total_us;
 }
 
 static void volc_apply_downlink_profile(esp_llm_volc_ctx_t *ctx)
@@ -373,7 +475,7 @@ static void volc_apply_downlink_profile(esp_llm_volc_ctx_t *ctx)
     }
 }
 
-static esp_err_t volc_feed_tts(esp_llm_volc_ctx_t *ctx, const void *data, size_t len, bool eos)
+static esp_err_t volc_feed_tts_locked(esp_llm_volc_ctx_t *ctx, const void *data, size_t len, bool eos)
 {
     if (ctx == NULL || ctx->downlink_frame == NULL) {
         return ESP_ERR_INVALID_STATE;
@@ -392,29 +494,121 @@ static esp_err_t volc_feed_tts(esp_llm_volc_ctx_t *ctx, const void *data, size_t
     if (eos) {
         frame.flags |= ESP_MEDIA_FRAME_FLAG_EOS;
     }
-    if (ctx->tts_stream_start) {
+    if (atomic_exchange(&ctx->tts_stream_start, false)) {
         frame.flags |= ESP_MEDIA_FRAME_FLAG_KEY;
-        ctx->tts_stream_start = false;
         ctx->pcm_bytes = 0;
+        ctx->opus_pts_us = 0;
     }
-    uint8_t channel = ctx->downlink_channel != 0 ? ctx->downlink_channel : 1U;
-    uint8_t bits = ctx->downlink_bits >= 8U ? ctx->downlink_bits : 16U;
-    uint32_t rate = ctx->downlink_rate != 0 ? ctx->downlink_rate : 16000U;
-    frame.pts = esp_llm_pts_from_pcm(rate, channel, bits, &ctx->pcm_bytes, frame.size);
+    if (ctx->audio_codec == VOLC_AUDIO_CODEC_TYPE_OPUS) {
+        frame.pts = (int64_t)(ctx->opus_pts_us / 1000ULL);
+        if (!eos) {
+            uint32_t dur_us = volc_opus_packet_duration_us((const uint8_t *)data, len);
+            if (dur_us == 0) {
+                /* Fallback to standard 20 ms Opus frame duration if TOC is malformed. */
+                dur_us = 20000U;
+            }
+            ctx->opus_pts_us += dur_us;
+        }
+    } else {
+        uint8_t channel = ctx->downlink_channel != 0 ? ctx->downlink_channel : 1U;
+        uint8_t bits = ctx->downlink_bits >= 8U ? ctx->downlink_bits : 8U;
+        uint32_t rate = ctx->downlink_rate != 0 ? ctx->downlink_rate : 8000U;
+        frame.pts = esp_llm_pts_from_pcm(rate, channel, bits, &ctx->pcm_bytes, frame.size);
+    }
     return ctx->downlink_frame(ctx->downlink_frame_ctx, &frame);
+}
+
+static esp_err_t volc_tts_audio(esp_llm_volc_ctx_t *ctx, const void *data, size_t len)
+{
+    if (ctx == NULL || ctx->tts_mux == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (xSemaphoreTake(ctx->tts_mux, portMAX_DELAY) != pdTRUE) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (!atomic_load(&ctx->session_active)) {
+        (void)xSemaphoreGive(ctx->tts_mux);
+        return ESP_OK;
+    }
+    ctx->tts_active = true;
+    esp_err_t ret = volc_feed_tts_locked(ctx, data, len, false);
+    (void)xSemaphoreGive(ctx->tts_mux);
+    return ret;
+}
+
+static void volc_tts_finish(esp_llm_volc_ctx_t *ctx)
+{
+    if (ctx == NULL || ctx->tts_mux == NULL) {
+        return;
+    }
+    if (xSemaphoreTake(ctx->tts_mux, portMAX_DELAY) != pdTRUE) {
+        return;
+    }
+    if (ctx->tts_active) {
+        (void)volc_feed_tts_locked(ctx, NULL, 0, true);
+        ctx->tts_active = false;
+    }
+    (void)xSemaphoreGive(ctx->tts_mux);
+}
+
+static void volc_tts_reset(esp_llm_volc_ctx_t *ctx)
+{
+    if (ctx == NULL || ctx->tts_mux == NULL) {
+        return;
+    }
+    if (xSemaphoreTake(ctx->tts_mux, portMAX_DELAY) != pdTRUE) {
+        return;
+    }
+    ctx->tts_active = false;
+    ctx->tts_stream_start = true;
+    ctx->pcm_bytes = 0;
+    ctx->opus_pts_us = 0;
+    (void)xSemaphoreGive(ctx->tts_mux);
+}
+
+static void intr_barrier_cb(void *arg)
+{
+    SemaphoreHandle_t sem = (SemaphoreHandle_t)arg;
+    if (sem != NULL) {
+        xSemaphoreGive(sem);
+    }
+}
+
+static void volc_stop_interrupt_sequence_locked(esp_llm_volc_ctx_t *ctx)
+{
+    if (ctx == NULL) {
+        return;
+    }
+    atomic_store(&ctx->intr_active, false);
+    atomic_store(&ctx->intr_retry, false);
+    ctx->intr_count = 0;
+    if (ctx->intr_timer != NULL) {
+        (void)esp_timer_stop(ctx->intr_timer);
+    }
 }
 
 static void interrupt_timer_cb(void *arg)
 {
     esp_llm_volc_ctx_t *ctx = (esp_llm_volc_ctx_t *)arg;
-    /* Take the mutex before touching any field so that destroy, which blocks on
-       the same mutex, cannot free the context under an in-flight callback. */
-    if (ctx == NULL || !volc_engine_trylock(ctx)) {
+    if (ctx == NULL) {
         return;
     }
-    if (ctx->engine == NULL || ctx->intr_timer == NULL) {
+    atomic_fetch_add(&ctx->intr_cb_inflight, 1);
+    if (atomic_load(&ctx->intr_cancelled) || !atomic_load(&ctx->intr_active)) {
+        goto out;
+    }
+    if (!volc_engine_trylock(ctx)) {
+        /* Do not touch the timer without the mutex; the holder re-arms it on unlock. */
+        if (!atomic_load(&ctx->intr_cancelled) && atomic_load(&ctx->intr_active)) {
+            atomic_store(&ctx->intr_retry, true);
+        }
+        goto out;
+    }
+    if (atomic_load(&ctx->intr_cancelled) || !atomic_load(&ctx->intr_active) ||
+        ctx->engine == NULL || ctx->intr_timer == NULL) {
+        ctx->intr_count = 0;
         volc_engine_unlock(ctx);
-        return;
+        goto out;
     }
 
     (void)volc_interrupt(ctx->engine);
@@ -422,11 +616,15 @@ static void interrupt_timer_cb(void *arg)
     if (ctx->intr_count < VOLC_INTERRUPT_MAX_COUNT) {
         if (esp_timer_start_once(ctx->intr_timer, VOLC_INTERRUPT_INTERVAL_US) != ESP_OK) {
             ctx->intr_count = 0;
+            atomic_store(&ctx->intr_active, false);
         }
     } else {
         ctx->intr_count = 0;
+        atomic_store(&ctx->intr_active, false);
     }
     volc_engine_unlock(ctx);
+out:
+    atomic_fetch_sub(&ctx->intr_cb_inflight, 1);
 }
 
 static void volc_start_interrupt_sequence(esp_llm_volc_ctx_t *ctx)
@@ -435,10 +633,13 @@ static void volc_start_interrupt_sequence(esp_llm_volc_ctx_t *ctx)
         return;
     }
     (void)esp_timer_stop(ctx->intr_timer);
+    atomic_store(&ctx->intr_retry, false);
+    atomic_store(&ctx->intr_active, true);
     (void)volc_interrupt(ctx->engine);
     ctx->intr_count = 1;
     if (esp_timer_start_once(ctx->intr_timer, VOLC_INTERRUPT_INTERVAL_US) != ESP_OK) {
         ctx->intr_count = 0;
+        atomic_store(&ctx->intr_active, false);
     }
 }
 
@@ -446,7 +647,7 @@ static void on_engine_event(volc_engine_t handle, volc_event_t *event, void *use
 {
     (void)handle;
     esp_llm_volc_ctx_t *ctx = (esp_llm_volc_ctx_t *)user_data;
-    if (ctx == NULL || event == NULL) {
+    if (ctx == NULL || event == NULL || !atomic_load(&ctx->session_active)) {
         return;
     }
 
@@ -463,10 +664,33 @@ static void on_engine_event(volc_engine_t handle, volc_event_t *event, void *use
             break;
         case VOLC_EV_DISCONNECTED:
             ctx->connected = false;
+            volc_tts_finish(ctx);
             if (ctx->evt_group != NULL) {
                 xEventGroupSetBits(ctx->evt_group, VOLC_EVT_DISCONNECTED);
             }
             (void)volc_emit(ctx, ESP_LLM_EVENT_DISCONNECTED, "DISCONNECTED",
+                            ESP_LLM_EVENT_PAYLOAD_TYPE_TEXT, NULL, 0);
+            break;
+        case VOLC_EV_USER_OFFLINE: {
+            /* The agent left the room; the conversation cannot continue until
+               the application restarts the session. Pass reason in payload because
+               esp_llm_event_dispatch() strips backend_event_name on common events. */
+            const char *reason = "AGENT_OFFLINE";
+            ctx->connected = false;
+            volc_tts_finish(ctx);
+            (void)volc_emit(ctx, ESP_LLM_EVENT_DISCONNECTED, NULL,
+                            ESP_LLM_EVENT_PAYLOAD_TYPE_TEXT, reason, strlen(reason));
+            break;
+        }
+        case VOLC_EV_QUOTA_EXCEEDED: {
+            const char *reason = "QUOTA_EXCEEDED";
+            (void)volc_emit(ctx, ESP_LLM_EVENT_ERROR, NULL,
+                            ESP_LLM_EVENT_PAYLOAD_TYPE_TEXT, reason, strlen(reason));
+            break;
+        }
+        case VOLC_EV_TOKEN_WILL_EXPIRE:
+            /* Raw notice: restart (stop then start) to fetch a fresh token. */
+            (void)volc_emit(ctx, ESP_LLM_EVENT_NONE, "TOKEN_WILL_EXPIRE",
                             ESP_LLM_EVENT_PAYLOAD_TYPE_TEXT, NULL, 0);
             break;
         default:
@@ -496,7 +720,7 @@ static void on_conversation_status(volc_engine_t handle, volc_conv_status_e stat
 {
     (void)handle;
     esp_llm_volc_ctx_t *ctx = (esp_llm_volc_ctx_t *)user_data;
-    if (ctx == NULL) {
+    if (ctx == NULL || !atomic_load(&ctx->session_active)) {
         return;
     }
 
@@ -505,7 +729,16 @@ static void on_conversation_status(volc_engine_t handle, volc_conv_status_e stat
         ctx->tts_stream_start = true;
     } else if (status == VOLC_CONV_STATUS_ANSWER_FINISH ||
                status == VOLC_CONV_STATUS_INTERRUPTED) {
-        (void)volc_feed_tts(ctx, NULL, 0, true);
+        if (status == VOLC_CONV_STATUS_INTERRUPTED) {
+            /* Stop any remaining interrupt retries once interruption is confirmed. */
+            atomic_store(&ctx->intr_active, false);
+            atomic_store(&ctx->intr_retry, false);
+            if (volc_engine_trylock(ctx)) {
+                volc_stop_interrupt_sequence_locked(ctx);
+                volc_engine_unlock(ctx);
+            }
+        }
+        volc_tts_finish(ctx);
         ctx->tts_stream_start = true;
         finished = true;
     }
@@ -530,7 +763,10 @@ static void on_audio_data(volc_engine_t handle, const void *data, size_t len,
         ESP_LOGW(TAG, "Audio downlink: invalid arguments, frame dropped");
         return;
     }
-    (void)volc_feed_tts(ctx, data, len, false);
+    if (!atomic_load(&ctx->session_active)) {
+        return;
+    }
+    (void)volc_tts_audio(ctx, data, len);
 }
 
 static void on_video_data(volc_engine_t handle, const void *data, size_t len,
@@ -539,7 +775,7 @@ static void on_video_data(volc_engine_t handle, const void *data, size_t len,
     (void)handle;
     (void)info;
     esp_llm_volc_ctx_t *ctx = (esp_llm_volc_ctx_t *)user_data;
-    if (ctx == NULL || data == NULL || len == 0 ||
+    if (ctx == NULL || data == NULL || len == 0 || !atomic_load(&ctx->session_active) ||
         !volc_stream_on(&ctx->cfg, ESP_LLM_MEDIA_STREAM_VIDEO_DN)) {
         return;
     }
@@ -566,12 +802,26 @@ static void on_message_data(volc_engine_t handle, const void *message, size_t si
                             volc_message_info_t *info, void *user_data)
 {
     (void)handle;
-    (void)info;
-    if (message == NULL || size == 0) {
+    esp_llm_volc_ctx_t *ctx = (esp_llm_volc_ctx_t *)user_data;
+    if (ctx == NULL || message == NULL || size == 0 || !atomic_load(&ctx->session_active)) {
         return;
     }
-    (void)volc_emit((esp_llm_volc_ctx_t *)user_data, ESP_LLM_EVENT_NONE, "MESSAGE",
-                    ESP_LLM_EVENT_PAYLOAD_TYPE_JSON, message, size);
+    /* Binary RTS messages (e.g. framed subtitles) are not plain JSON text. */
+    esp_llm_event_payload_type_t type = (info != NULL && info->is_binary) ? ESP_LLM_EVENT_PAYLOAD_TYPE_BINARY : ESP_LLM_EVENT_PAYLOAD_TYPE_JSON;
+    (void)volc_emit(ctx, ESP_LLM_EVENT_NONE, "MESSAGE", type, message, size);
+}
+
+/* The generated config splices the iot strings into a JSON template verbatim, so
+   reject anything that would need escaping instead of producing broken or
+   injected JSON. */
+static bool volc_json_plain_str(const char *value)
+{
+    for (const unsigned char *p = (const unsigned char *)value; *p != '\0'; p++) {
+        if (*p == '"' || *p == '\\' || *p < 0x20U) {
+            return false;
+        }
+    }
+    return true;
 }
 
 static esp_err_t build_engine_json(esp_llm_volc_ctx_t *ctx, char **out_json)
@@ -585,7 +835,7 @@ static esp_err_t build_engine_json(esp_llm_volc_ctx_t *ctx, char **out_json)
     const char *fmt = ESP_LLM_VOLC_CONFIG_JSON_TEMPLATE;
 #else
     const char *fmt = ESP_LLM_VOLC_CONFIG_JSON_TEMPLATE_DEFAULT;
-#endif
+#endif  /* ESP_LLM_VOLC_CONFIG_JSON_TEMPLATE */
     int n = snprintf(json, VOLC_JSON_BUF_SIZE, fmt,
                      ctx->instance_id != NULL ? ctx->instance_id : "",
                      ctx->product_key != NULL ? ctx->product_key : "",
@@ -599,24 +849,74 @@ static esp_err_t build_engine_json(esp_llm_volc_ctx_t *ctx, char **out_json)
                      volc_stream_on(&ctx->cfg, ESP_LLM_MEDIA_STREAM_VIDEO_DN) ? "true" : "false",
                      (int)ctx->video_codec);
     if (n < 0 || n >= VOLC_JSON_BUF_SIZE) {
-        free(json);
+        json[VOLC_JSON_BUF_SIZE - 1] = '\0';
+        volc_free_secret(json);
         return ESP_FAIL;
     }
     *out_json = json;
     return ESP_OK;
 }
 
-static void destroy_engine(esp_llm_volc_ctx_t *ctx)
+static esp_err_t destroy_engine(esp_llm_volc_ctx_t *ctx)
 {
     if (ctx == NULL) {
-        return;
+        return ESP_OK;
+    }
+    ctx->session_active = false;
+    atomic_store(&ctx->intr_cancelled, true);
+    atomic_store(&ctx->intr_active, false);
+    atomic_store(&ctx->intr_retry, false);
+    ctx->intr_count = 0;
+
+    bool timer_drained = false;
+    if (ctx->intr_timer != NULL) {
+#if (ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 1, 0)) || \
+    (ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 5, 6) && ESP_IDF_VERSION < ESP_IDF_VERSION_VAL(6, 0, 0))
+        esp_err_t stop_err = esp_timer_stop_blocking(ctx->intr_timer, portMAX_DELAY);
+        if (stop_err == ESP_OK) {
+            timer_drained = true;
+        } else {
+            ESP_LOGW(TAG, "Destroy: esp_timer_stop_blocking failed (%s), falling back to barrier",
+                     esp_err_to_name(stop_err));
+            (void)esp_timer_stop(ctx->intr_timer);
+        }
+#else
+        (void)esp_timer_stop(ctx->intr_timer);
+#endif  /* esp_timer_stop_blocking availability */
+    } else {
+        timer_drained = true;
+    }
+    /* On older IDF or if stop_blocking did not confirm drain, dispatch intr_barrier_timer
+       unconditionally: interrupt_timer_cb() re-arms intr_timer before volc_engine_unlock(),
+       so non-blocking esp_timer_stop() alone does not prove an active callback exited. */
+    if (!timer_drained && ctx->intr_barrier_timer != NULL && ctx->intr_drain_sem != NULL) {
+        (void)xSemaphoreTake(ctx->intr_drain_sem, 0);
+        esp_err_t barrier_err = esp_timer_start_once(ctx->intr_barrier_timer, 0);
+        if (barrier_err == ESP_ERR_INVALID_STATE) {
+            (void)esp_timer_stop(ctx->intr_barrier_timer);
+            barrier_err = esp_timer_start_once(ctx->intr_barrier_timer, 0);
+        }
+        if (barrier_err == ESP_OK) {
+            while (xSemaphoreTake(ctx->intr_drain_sem, pdMS_TO_TICKS(1000)) != pdTRUE) {
+                ESP_LOGW(TAG, "Destroy: waiting for interrupt timer barrier");
+            }
+            timer_drained = true;
+        } else {
+            ESP_LOGE(TAG, "Destroy: intr_barrier_timer start failed (%s)",
+                     esp_err_to_name(barrier_err));
+        }
+    }
+    while (atomic_load(&ctx->intr_cb_inflight) > 0) {
+        vTaskDelay(pdMS_TO_TICKS(1));
+    }
+    if (!timer_drained) {
+        ESP_LOGE(TAG, "Destroy: interrupt timer drain unconfirmed, retaining engine context");
+        return ESP_ERR_INVALID_STATE;
     }
     if (ctx->intr_timer != NULL) {
-        (void)esp_timer_stop(ctx->intr_timer);
         (void)esp_timer_delete(ctx->intr_timer);
         ctx->intr_timer = NULL;
     }
-    ctx->intr_count = 0;
     if (ctx->engine != NULL) {
         volc_destroy(ctx->engine);
         ctx->engine = NULL;
@@ -626,6 +926,7 @@ static void destroy_engine(esp_llm_volc_ctx_t *ctx)
         ctx->evt_group = NULL;
     }
     ctx->connected = false;
+    return ESP_OK;
 }
 
 static esp_err_t volc_adapter_create(const void *adapter_cfg, size_t adapter_cfg_size,
@@ -673,6 +974,13 @@ static esp_err_t volc_adapter_create(const void *adapter_cfg, size_t adapter_cfg
         free(ctx);
         return ESP_ERR_INVALID_ARG;
     }
+    if (ctx->cfg.engine.config_json_raw == NULL &&
+        (!volc_json_plain_str(ctx->cfg.iot.instance_id) || !volc_json_plain_str(ctx->cfg.iot.product_key) ||
+         !volc_json_plain_str(ctx->cfg.iot.product_secret) || !volc_json_plain_str(ctx->cfg.iot.device_name))) {
+        ESP_LOGE(TAG, "Create failed: iot strings must not contain quotes, backslashes or control characters");
+        free(ctx);
+        return ESP_ERR_INVALID_ARG;
+    }
 
     ctx->instance_id = volc_strdup(ctx->cfg.iot.instance_id);
     ctx->product_key = volc_strdup(ctx->cfg.iot.product_key);
@@ -696,7 +1004,31 @@ static esp_err_t volc_adapter_create(const void *adapter_cfg, size_t adapter_cfg
     }
 
     ctx->engine_mux = xSemaphoreCreateRecursiveMutex();
-    if (ctx->engine_mux == NULL) {
+    ctx->tts_mux = xSemaphoreCreateMutex();
+    if (ctx->engine_mux == NULL || ctx->tts_mux == NULL) {
+        if (ctx->engine_mux != NULL) {
+            vSemaphoreDelete(ctx->engine_mux);
+            ctx->engine_mux = NULL;
+        }
+        if (ctx->tts_mux != NULL) {
+            vSemaphoreDelete(ctx->tts_mux);
+            ctx->tts_mux = NULL;
+        }
+        volc_free_strings(ctx);
+        free(ctx);
+        return ESP_ERR_NO_MEM;
+    }
+
+    ctx->intr_drain_sem = xSemaphoreCreateBinaryStatic(&ctx->intr_drain_sem_buf);
+    esp_timer_create_args_t bar_tmr = {
+        .callback = intr_barrier_cb,
+        .arg = ctx->intr_drain_sem,
+        .name = "llm_volc_bar",
+    };
+    if (esp_timer_create(&bar_tmr, &ctx->intr_barrier_timer) != ESP_OK) {
+        vSemaphoreDelete(ctx->intr_drain_sem);
+        vSemaphoreDelete(ctx->tts_mux);
+        vSemaphoreDelete(ctx->engine_mux);
         volc_free_strings(ctx);
         free(ctx);
         return ESP_ERR_NO_MEM;
@@ -712,14 +1044,40 @@ static esp_err_t volc_adapter_destroy(void *adapter_ctx)
     if (ctx == NULL) {
         return ESP_ERR_INVALID_ARG;
     }
-    /* Waits for an outstanding backend borrow; a missing release deadlocks here. */
-    volc_engine_lock(ctx);
+    /* Waits for an outstanding backend borrow; a missing release deadlocks here
+       from another task, or fails with ESP_ERR_INVALID_STATE from the owner task. */
+    if (!volc_engine_lock(ctx)) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (atomic_load(&ctx->borrow_owner) != NULL) {
+        ESP_LOGE(TAG, "Destroy failed: backend handle is still borrowed");
+        volc_engine_unlock(ctx);
+        return ESP_ERR_INVALID_STATE;
+    }
     if (ctx->started && ctx->engine != NULL) {
+        ctx->session_active = false;
         (void)volc_stop(ctx->engine);
+        volc_tts_finish(ctx);
         ctx->started = false;
     }
-    destroy_engine(ctx);
+    esp_err_t drain_err = destroy_engine(ctx);
     volc_engine_unlock(ctx);
+    if (drain_err != ESP_OK) {
+        return drain_err;
+    }
+    if (ctx->intr_barrier_timer != NULL) {
+        (void)esp_timer_stop(ctx->intr_barrier_timer);
+        (void)esp_timer_delete(ctx->intr_barrier_timer);
+        ctx->intr_barrier_timer = NULL;
+    }
+    if (ctx->intr_drain_sem != NULL) {
+        vSemaphoreDelete(ctx->intr_drain_sem);
+        ctx->intr_drain_sem = NULL;
+    }
+    if (ctx->tts_mux != NULL) {
+        vSemaphoreDelete(ctx->tts_mux);
+        ctx->tts_mux = NULL;
+    }
     if (ctx->engine_mux != NULL) {
         vSemaphoreDelete(ctx->engine_mux);
         ctx->engine_mux = NULL;
@@ -733,6 +1091,12 @@ static esp_err_t volc_start_locked(esp_llm_volc_ctx_t *ctx)
 {
     if (ctx->started) {
         return ESP_OK;
+    }
+    /* Reject a missing bot id before any engine, device registration or RTC
+       instance is created for it. */
+    if (ctx->bot_id == NULL || ctx->bot_id[0] == '\0') {
+        ESP_LOGE(TAG, "Start failed: iot.bot_id is NULL or empty");
+        return ESP_ERR_INVALID_ARG;
     }
 
     ctx->evt_group = xEventGroupCreate();
@@ -762,12 +1126,17 @@ static esp_err_t volc_start_locked(esp_llm_volc_ctx_t *ctx)
     };
 
     int created = volc_create(&ctx->engine, json, &ctx->event_handler, ctx);
-    free(generated);
-    if (created != 0) {
+    volc_free_secret(generated);
+    if (created != 0 || ctx->engine == NULL) {
         destroy_engine(ctx);
         ESP_LOGE(TAG, "Create engine failed: volc_create returned %d", created);
         return ESP_FAIL;
     }
+
+    atomic_store(&ctx->intr_cancelled, false);
+    atomic_store(&ctx->intr_active, false);
+    atomic_store(&ctx->intr_retry, false);
+    ctx->intr_count = 0;
 
     esp_timer_create_args_t tmr = {
         .callback = interrupt_timer_cb,
@@ -779,10 +1148,13 @@ static esp_err_t volc_start_locked(esp_llm_volc_ctx_t *ctx)
         return ESP_FAIL;
     }
 
+    volc_tts_reset(ctx);
+
     volc_opt_t opt = {
         .mode = VOLC_MODE_RTC,
         .bot_id = ctx->bot_id,
     };
+    ctx->session_active = true;
     if (volc_start(ctx->engine, &opt) != 0) {
         destroy_engine(ctx);
         ESP_LOGE(TAG, "Start engine failed: volc_start returned non-zero");
@@ -798,6 +1170,8 @@ static esp_err_t volc_start_locked(esp_llm_volc_ctx_t *ctx)
         return ESP_FAIL;
     }
     if (!(bits & VOLC_EVT_CONNECTED)) {
+        /* Drop a join that completes after the timeout. */
+        ctx->session_active = false;
         (void)volc_stop(ctx->engine);
         destroy_engine(ctx);
         return ESP_ERR_TIMEOUT;
@@ -830,12 +1204,19 @@ static esp_err_t volc_adapter_stop(void *adapter_ctx)
     if (!volc_engine_lock(ctx)) {
         return ESP_ERR_INVALID_STATE;
     }
+    if (atomic_load(&ctx->borrow_owner) != NULL) {
+        ESP_LOGE(TAG, "Stop failed: backend handle is still borrowed");
+        volc_engine_unlock(ctx);
+        return ESP_ERR_INVALID_STATE;
+    }
     if (!ctx->started) {
         volc_engine_unlock(ctx);
         return ESP_OK;
     }
 
+    ctx->session_active = false;
     (void)volc_stop(ctx->engine);
+    volc_tts_finish(ctx);
     ctx->started = false;
     ctx->connected = false;
     /* Release the engine, event group and timer so a later start rebuilds them
@@ -909,8 +1290,12 @@ static esp_err_t volc_adapter_send_text(void *adapter_ctx, const char *text)
     }
     esp_err_t ret = ESP_ERR_INVALID_STATE;
     if (ctx->connected && ctx->engine != NULL) {
+        volc_stop_interrupt_sequence_locked(ctx);
         ret = volc_send_text_to_agent(ctx->engine, text, VOLC_AGENT_TYPE_LLM,
-                                      VOLC_TEXT_INTERRUPT_MODE) == 0 ? ESP_OK : ESP_FAIL;
+                                      VOLC_TEXT_INTERRUPT_MODE)
+                      == 0
+                  ? ESP_OK
+                  : ESP_FAIL;
     }
     volc_engine_unlock(ctx);
     return ret;
@@ -942,11 +1327,15 @@ static esp_err_t volc_adapter_cancel_response(void *adapter_ctx)
     if (ctx == NULL) {
         return ESP_ERR_INVALID_ARG;
     }
-    if (!volc_engine_lock(ctx)) {
+    /* May run from the AFE wake-up callback path: use a short bounded wait so
+       normal uplink send_frame() contention does not drop a barge-in, while
+       never blocking behind start/stop or a backend borrow. */
+    if (ctx->engine_mux == NULL ||
+        xSemaphoreTakeRecursive(ctx->engine_mux, pdMS_TO_TICKS(VOLC_CANCEL_LOCK_TIMEOUT_MS)) != pdTRUE) {
         return ESP_ERR_INVALID_STATE;
     }
     esp_err_t ret = ESP_ERR_INVALID_STATE;
-    if (ctx->engine != NULL) {
+    if (ctx->connected && ctx->engine != NULL) {
         volc_start_interrupt_sequence(ctx);
         ret = ESP_OK;
     }
@@ -1003,8 +1392,12 @@ esp_err_t esp_llm_volc_send_text_to_tts(esp_llm_service_t *service, const char *
         ESP_LOGE(TAG, "Send TTS failed: %s", esp_err_to_name(ret));
         return ret;
     }
+    volc_stop_interrupt_sequence_locked(ctx);
     ret = volc_send_text_to_agent(ctx->engine, text, VOLC_AGENT_TYPE_TTS,
-                                  VOLC_TEXT_INTERRUPT_MODE) == 0 ? ESP_OK : ESP_FAIL;
+                                  VOLC_TEXT_INTERRUPT_MODE)
+                  == 0
+              ? ESP_OK
+              : ESP_FAIL;
     volc_exit_control(ctx);
     return ret;
 }
@@ -1023,13 +1416,13 @@ esp_err_t esp_llm_volc_backend_acquire(esp_llm_service_t *service,
         ESP_LOGE(TAG, "Backend acquire failed: %s", esp_err_to_name(ret));
         return ret;
     }
-    if (ctx->borrowed) {
+    if (atomic_load(&ctx->borrow_owner) != NULL) {
         ESP_LOGE(TAG, "Backend acquire failed: a borrow is already outstanding");
         volc_exit_control(ctx);
         return ESP_ERR_INVALID_STATE;
     }
     /* Keep the engine mutex held until release. */
-    ctx->borrowed = true;
+    atomic_store(&ctx->borrow_owner, xTaskGetCurrentTaskHandle());
     out_backend->engine = ctx->engine;
     return ESP_OK;
 }
@@ -1042,11 +1435,18 @@ esp_err_t esp_llm_volc_backend_release(esp_llm_service_t *service)
         ESP_LOGE(TAG, "Backend release failed: %s", esp_err_to_name(ret));
         return ret;
     }
-    if (!ctx->borrowed) {
+    TaskHandle_t owner = atomic_load(&ctx->borrow_owner);
+    if (owner == NULL) {
         ESP_LOGE(TAG, "Backend release failed: no borrow is outstanding");
         return ESP_ERR_INVALID_STATE;
     }
-    ctx->borrowed = false;
+    /* The engine mutex is owned by the acquiring task; a release from any other
+       task could not give it back, so refuse it without touching the borrow. */
+    if (owner != xTaskGetCurrentTaskHandle()) {
+        ESP_LOGE(TAG, "Backend release failed: caller is not the task that acquired the backend");
+        return ESP_ERR_INVALID_STATE;
+    }
+    atomic_store(&ctx->borrow_owner, NULL);
     volc_exit_control(ctx);
     return ESP_OK;
 }

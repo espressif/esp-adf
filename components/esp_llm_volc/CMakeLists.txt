@@ -33,6 +33,8 @@ if(CONFIG_VOLC_RTC_MODE)
         REQUIRES mbedtls espressif__zlib lwip)
     target_link_libraries(${COMPONENT_LIB} INTERFACE volc_engine_rtc_lite)
     # Volc's .a embeds http_parser, which collides with IDF http_parser.
+    # This cannot be scoped to one library from here; it goes away only when the
+    # prebuilt library stops exporting those symbols.
     target_link_options(${COMPONENT_LIB} INTERFACE "LINKER:--allow-multiple-definition")
     if("${IDF_VERSION_MAJOR}" VERSION_GREATER_EQUAL "6")
         target_link_options(${COMPONENT_LIB} INTERFACE
@@ -60,6 +62,12 @@ endif()
 
 set_source_files_properties(${VOLC_SRCS} PROPERTIES
     COMPILE_OPTIONS "-w;-Os;-ffunction-sections;-fdata-sections")
+# Keep compiler warnings for the Volc session glue (engine, device registration,
+# RTC transport); only the vendored third-party sources are built with -w.
+set(VOLC_WARN_SRCS ${VOLC_SRCS})
+list(FILTER VOLC_WARN_SRCS INCLUDE REGEX "/(volc_conv_ai|volc_device_manager|volc_rtc)\\.c$")
+set_source_files_properties(${VOLC_WARN_SRCS} PROPERTIES
+    COMPILE_OPTIONS "-Os;-ffunction-sections;-fdata-sections")
 
 idf_component_get_property(esp_llm_service_dir esp_llm_service COMPONENT_DIR)
 target_include_directories(${COMPONENT_LIB} PRIVATE "${esp_llm_service_dir}/private_include")

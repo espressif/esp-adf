@@ -36,6 +36,7 @@ typedef struct esp_tongyi esp_tongyi_t;
 #define ESP_TONGYI_BIT_DISCONNECTED  (1 << 2)
 #define ESP_TONGYI_BIT_FAIL          (1 << 3)
 #define ESP_TONGYI_BIT_CTRL_DONE     (1 << 4)
+#define ESP_TONGYI_BIT_STOP          (1 << 5)  /*!< Explicit stop or destroy; only a user start clears it */
 
 #define ESP_TONGYI_ID_MAX          64
 #define ESP_TONGYI_CTRL_QUEUE_LEN  16
@@ -101,34 +102,50 @@ typedef struct {
 } esp_tongyi_owned_cfg_t;
 
 struct esp_tongyi_transport {
-    esp_websocket_client_handle_t  client;           /*!< WebSocket client handle */
-    SemaphoreHandle_t              send_lock;        /*!< Serializes text and binary sends */
-    int                            send_timeout_ms;  /*!< Send timeout in milliseconds */
-    esp_tongyi_rx_assembler_t      rx;               /*!< RX fragment assembler */
-    struct esp_tongyi             *owner;            /*!< Owning session instance */
+    esp_websocket_client_handle_t  client;               /*!< WebSocket client handle */
+    SemaphoreHandle_t              send_lock;            /*!< Serializes sends and transport teardown */
+    int                            send_timeout_ms;      /*!< Send timeout in milliseconds */
+    esp_tongyi_rx_assembler_t      rx;                   /*!< RX fragment assembler */
+    atomic_bool                    disconnect_reported;  /*!< Deduplicates DISCONNECTED and CLOSED */
+    struct esp_tongyi             *owner;                /*!< Owning session instance */
 };
 
 struct esp_tongyi {
-    esp_tongyi_owned_cfg_t    cfg;                      /*!< Deep-copied create configuration */
-    SemaphoreHandle_t         lock;                     /*!< Protects state and dialog IDs */
-    SemaphoreHandle_t         session_sem;              /*!< Serializes start and stop */
-    EventGroupHandle_t        event_group;              /*!< Connect, ready, fail, and quit bits */
-    QueueHandle_t             ctrl_queue;               /*!< Control-thread command queue */
-    esp_gmf_oal_thread_t      ctrl_thread;              /*!< Control thread with optional PSRAM stack */
-    esp_timer_handle_t        keep_alive_timer;         /*!< Heartbeat timer */
-    esp_timer_handle_t        reconnect_timer;          /*!< Reconnect delay timer */
-    esp_tongyi_transport_t    transport;                /*!< WebSocket transport */
-    char                     *dialog_id;                /*!< Current dialog ID */
-    char                     *saved_dialog_id;          /*!< Dialog ID kept for reconnect */
-    esp_tongyi_state_t        state;                    /*!< Session lifecycle state */
-    esp_tongyi_dialog_state_t dialog_state;             /*!< Last server dialog state */
-    int64_t                   last_request_to_speak_ms; /*!< RequestToSpeak throttle timestamp */
-    atomic_bool               ready;                    /*!< True while the session is READY */
-    atomic_bool               closing;                  /*!< True while destroy is in progress */
-    atomic_bool               user_stopped;             /*!< True after an explicit stop, until the next start */
-    atomic_bool               reconnect_pending;        /*!< True while a reconnect is scheduled */
-    atomic_int                in_callback;              /*!< Outstanding event-callback count */
+    esp_tongyi_owned_cfg_t     cfg;                       /*!< Deep-copied create configuration */
+    SemaphoreHandle_t          lock;                      /*!< Protects state and dialog IDs */
+    SemaphoreHandle_t          session_sem;               /*!< Serializes start and stop */
+    EventGroupHandle_t         event_group;               /*!< Connect, ready, fail, and quit bits */
+    QueueHandle_t              ctrl_queue;                /*!< Control-thread command queue */
+    esp_gmf_oal_thread_t       ctrl_thread;               /*!< Control thread with optional PSRAM stack */
+    esp_timer_handle_t         keep_alive_timer;          /*!< Heartbeat timer */
+    esp_timer_handle_t         reconnect_timer;           /*!< Reconnect delay timer */
+    esp_tongyi_transport_t     transport;                 /*!< WebSocket transport */
+    char                      *dialog_id;                 /*!< Current dialog ID */
+    char                      *saved_dialog_id;           /*!< Dialog ID kept for reconnect */
+    esp_tongyi_state_t         state;                     /*!< Session lifecycle state */
+    esp_tongyi_dialog_state_t  dialog_state;              /*!< Last server dialog state; protected by lock */
+    int64_t                    last_request_to_speak_ms;  /*!< RequestToSpeak throttle timestamp */
+    uint32_t                   session_gen;               /*!< Incremented when session enters READY; protected by lock */
+    uint32_t                   stop_gen;                  /*!< Incremented on explicit stop; protected by lock */
+    bool                       video_channel_enabled;     /*!< True after connect_video_channel until explicit stop; protected by lock */
+    atomic_bool                ready;                     /*!< True while the session is READY */
+    atomic_bool                closing;                   /*!< True while destroy is in progress */
+    atomic_bool                user_stopped;              /*!< True after an explicit stop, until the next start */
+    atomic_bool                reconnect_pending;         /*!< True while a reconnect is scheduled */
+    atomic_uint                reconnect_attempts;        /*!< Consecutive reconnects since the last Started */
+    atomic_int                 in_callback;               /*!< Outstanding event-callback count */
 };
+
+/**
+ * @brief  Overwrite a secret (for example the API key) before its buffer is freed
+ */
+static inline void esp_tongyi_secure_zero(void *buf, size_t len)
+{
+    volatile uint8_t *p = (volatile uint8_t *)buf;
+    while (p != NULL && len-- > 0) {
+        *p++ = 0;
+    }
+}
 
 void esp_tongyi_owned_cfg_deinit(esp_tongyi_owned_cfg_t *cfg);
 
@@ -139,6 +156,8 @@ void esp_tongyi_session_emit(esp_tongyi_t *inst,
 esp_err_t esp_tongyi_session_ctrl_start(esp_tongyi_t *inst);
 
 void esp_tongyi_session_ctrl_stop(esp_tongyi_t *inst);
+
+void esp_tongyi_session_ctrl_deinit(esp_tongyi_t *inst);
 
 esp_err_t esp_tongyi_session_start(esp_tongyi_t *inst);
 
@@ -170,7 +189,24 @@ void esp_tongyi_session_schedule_reconnect(esp_tongyi_t *inst);
 
 esp_err_t esp_tongyi_transport_open(esp_tongyi_t *inst);
 
-void esp_tongyi_transport_close_ws(esp_tongyi_t *inst);
+/**
+ * @brief  Force-stop the WebSocket client without a closing handshake
+ *
+ *         Used on abort and destroy paths so a hung remote cannot block
+ *         inside esp_websocket_client_close(). Must not be called from the
+ *         WebSocket event handler.
+ */
+void esp_tongyi_transport_abort_ws(esp_tongyi_t *inst);
+
+/**
+ * @brief  Stop the WebSocket client and join its task without a blocking close
+ *         handshake
+ *
+ *         Uses #esp_tongyi_transport_abort_ws() because esp_websocket_client_close()
+ *         sends the close frame with portMAX_DELAY and can hang on a stalled link.
+ *         Must not be called from the WebSocket event handler.
+ */
+void esp_tongyi_transport_stop_ws(esp_tongyi_t *inst);
 
 void esp_tongyi_transport_destroy(esp_tongyi_t *inst);
 

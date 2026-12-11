@@ -13,8 +13,9 @@
 #include <stdint.h>
 
 #include "esp_err.h"
-#include "esp_websocket_client.h"
 #include "cJSON.h"
+
+#include "coze_transport.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -64,26 +65,58 @@ char *coze_env_make_simple(const char *event_id, const char *event_type, bool wi
 char *coze_env_make_typed(const char *event_id, const char *event_type, cJSON *data);
 
 /**
- * @brief  Send json as one WebSocket text frame with retries on transient failure.
+ * @brief  Send json as one WebSocket text frame with retries on transient failure,
+ *         bound to one transport session generation.
  *
- * @param[in]  ws          Connected WebSocket client.
- * @param[in]  json        Payload pointer.
- * @param[in]  len         Byte length of json (must be > 0).
- * @param[in]  retries     Attempt count (values < 1 are clamped to 1).
- * @param[in]  delay_ms    Delay between attempts (milliseconds; negative clamped to 0).
- * @param[in]  timeout_ms  Per-attempt send timeout (milliseconds; non-positive defaults internally).
- * @param[in]  op_name     Short label for logs (may be NULL).
+ * @param[in]  transport     Coze transport handle.
+ * @param[in]  expected_seq  Session sequence number this frame belongs to.
+ * @param[in]  json          Payload pointer.
+ * @param[in]  len           Byte length of json (must be > 0).
+ * @param[in]  retries       Attempt count (values < 1 are clamped to 1).
+ * @param[in]  delay_ms      Delay between attempts (milliseconds; negative clamped to 0).
+ * @param[in]  timeout_ms    Per-attempt send timeout (milliseconds; non-positive defaults internally).
+ * @param[in]  op_name       Short label for logs (may be NULL).
  *
  * @return
- *       - ESP_OK               At least one send succeeded
- *       - ESP_ERR_INVALID_ARG  ws or json is NULL, or len <= 0
- *       - ESP_FAIL             All attempts returned -1 from esp_websocket_client_send_text
+ *       - ESP_OK                 One attempt wrote all len bytes on expected_seq
+ *       - ESP_ERR_INVALID_ARG    transport/client or json is NULL, len <= 0, or expected_seq == 0
+ *       - ESP_ERR_INVALID_STATE  Link disconnected or session_seq changed from expected_seq
+ *       - ESP_FAIL               Every attempt timed out, failed, or wrote fewer than len bytes
  */
-esp_err_t coze_env_ws_send_text_retry(esp_websocket_client_handle_t ws,
+esp_err_t coze_env_ws_send_text_retry(coze_transport_t *transport,
+                                      uint32_t expected_seq,
                                       const char *json, int len,
                                       int retries, int delay_ms,
                                       int timeout_ms,
                                       const char *op_name);
+
+/** Buffer size for #coze_env_default_user_id ("esp_" + 12 hex digits + NUL, rounded up). */
+#define COZE_DEFAULT_USER_ID_BUF_LEN  (24u)
+
+/**
+ * @brief  Build a per-device default user_id ("esp_<base MAC in hex>").
+ *
+ * @param[out]  out       Destination buffer (NUL-terminated).
+ * @param[in]   out_size  Capacity of out; at least #COZE_DEFAULT_USER_ID_BUF_LEN.
+ *
+ * @return
+ *       - ESP_OK               On success
+ *       - ESP_ERR_INVALID_ARG  out is NULL or out_size is too small
+ *       - Other                Reading the base MAC failed
+ */
+esp_err_t coze_env_default_user_id(char *out, size_t out_size);
+
+/**
+ * @brief  Build "<base_url>?bot_id=<bot_id>" with bot_id percent-encoded (RFC 3986).
+ *
+ * @param[in]  base_url  WebSocket base URL (must not be NULL).
+ * @param[in]  bot_id    Bot id (must not be NULL).
+ *
+ * @return
+ *       - Non-NULL  Heap string; caller must free()
+ *       - NULL      Invalid arguments or allocation failure
+ */
+char *coze_env_build_ws_uri(const char *base_url, const char *bot_id);
 
 /**
  * @brief  Decode standard base64 into a heap buffer.
