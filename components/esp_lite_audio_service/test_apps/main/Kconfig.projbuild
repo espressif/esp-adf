@@ -1,0 +1,15 @@
+menu "Lite Audio Tests"
+    config LITE_AUDIO_TEST_WAKEWORD
+        bool "Run WakeNet with a model partition"
+        depends on ESP_LITE_AUDIO_WAKEWORD
+        default n
+        help
+            Select a target-compatible WakeNet model and provide a model
+            partition before enabling this test.
+
+    config LITE_AUDIO_TEST_PROMPTS
+        bool "Test shared-worker file/HTTP/mem playback with the SPIFFS test partition"
+        default n
+        help
+            Use sdkconfig.ci.prompts and flash the generated test_prompts image.
+endmenu

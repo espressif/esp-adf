@@ -1,4 +1,4 @@
-version: "0.2.8~2"
+version: "1.0.0-beta1"
 description: ESP-ADF Examples
 url: https://github.com/espressif/esp-adf/tree/master/adf_examples
 documentation: "https://github.com/espressif/esp-adf/blob/master/adf_examples/README.md"
@@ -17,6 +17,8 @@ examples:
    - path: "./ai_agent/esp_llm_coze_agent_app"
    - path: "./ai_agent/esp_llm_volc_agent_app"
    - path: "./ai_agent/esp_llm_tongyi_agent_app"
+   - path: "./ai_agent/esp_llm_xiaozhi_agent_app"
+   - path: "./ai_agent/esp_llm_xiaozhi_lite_app"
    - path: "./checks/esp_audio_analyzer_app"
    - path: "./services_hub"
    - path: "./recorder/av_record_live_display"

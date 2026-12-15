@@ -1,0 +1,11 @@
+menu "ESP LLM Xiaozhi"
+
+    config ESP_LLM_XIAOZHI_DOWNLINK_FRAME_SIZE_MS
+        int "Opus frame duration sent in audio hello (ms)"
+        default 60
+        range 10 120
+        help
+            Sets frame_duration in the Xiaozhi audio hello message when opening
+            a voice channel. This does not split or reframe local Opus packets.
+
+endmenu

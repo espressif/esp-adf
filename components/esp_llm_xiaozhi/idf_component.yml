@@ -1,0 +1,35 @@
+version: "1.0.0-beta1"
+description: Xiaozhi adapter for esp_llm_service
+url: https://github.com/espressif/esp-adf/tree/master/components/esp_llm_xiaozhi
+issues: https://github.com/espressif/esp-adf/issues
+
+files:
+  exclude:
+    - "test_apps/**/*"
+
+targets:
+  - esp32
+  - esp32s3
+  - esp32s31
+  - esp32p4
+  - esp32c3
+  - esp32c5
+  - esp32c6
+  - esp32c61
+
+dependencies:
+  idf: ">=5.5"
+  espressif/esp_llm_service:
+    require: public
+    version: "~1.0.0-beta2"
+    override_path: "../esp_llm_service"
+  espressif/esp_xiaozhi:
+    require: public
+    version: "^0.2.0"
+  espressif/mcp-c-sdk:
+    require: public
+    version: "^2.2.0"
+
+examples:
+  - path: ../../adf_examples/ai_agent/esp_llm_xiaozhi_agent_app
+  - path: ../../adf_examples/ai_agent/esp_llm_xiaozhi_lite_app

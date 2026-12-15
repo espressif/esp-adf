@@ -35,6 +35,25 @@ esp_err_t esp_llm_adapter_ctx_get(esp_llm_service_t *service,
                                   void **out_ctx);
 
 /**
+ * @brief  Write one downlink frame to the linked player track without calling downlink_cb
+ *
+ *         Intended for deferred EOS retries after an earlier downlink_frame()
+ *         already delivered the EOS marker to downlink_cb but timed out writing
+ *         the player track queue.
+ *
+ * @param[in]  ctx    Downlink callback context passed to adapter create()
+ * @param[in]  frame  Downlink media frame (typically EOS)
+ *
+ * @return
+ *       - ESP_OK                 On success
+ *       - ESP_ERR_INVALID_ARG    If ctx or frame is invalid
+ *       - ESP_ERR_NOT_SUPPORTED  If frame type is unsupported
+ *       - ESP_ERR_NOT_FOUND      If no player downlink track is exported
+ *       - Others                 Error returned by esp_media_track_write_frame()
+ */
+esp_err_t esp_llm_media_write_track(void *ctx, const esp_media_frame_t *frame);
+
+/**
  * @brief  Derive a PCM presentation timestamp and advance the byte cursor
  *
  *         Call before each downlink audio frame. Reset *inout_bytes to 0 at the

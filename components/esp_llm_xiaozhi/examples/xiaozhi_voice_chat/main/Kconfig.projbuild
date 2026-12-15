@@ -1,0 +1,15 @@
+menu "Xiaozhi audio example"
+
+    config XIAOZHI_WIFI_SSID
+        string "Wi-Fi SSID"
+        default ""
+
+    config XIAOZHI_WIFI_PASSWORD
+        string "Wi-Fi password"
+        default ""
+
+    config XIAOZHI_WAKE_WORD
+        string "Wake word"
+        default "你好小智"
+
+endmenu

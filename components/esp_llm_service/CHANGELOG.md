@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.0.0-beta2
+
+### Features
+
+- Added `esp_llm_media_write_track()` in `esp_llm_adapter_utils.h` to write downlink frames directly to the linked player track without re-invoking `downlink_cb`
+
 ## v1.0.0-beta1
 
 ### Bug Fixes

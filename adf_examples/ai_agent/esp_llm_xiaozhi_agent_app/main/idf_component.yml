@@ -1,0 +1,39 @@
+dependencies:
+  idf:
+    version: '>=5.5'
+  espressif/esp_llm_xiaozhi:
+    version: "~1.0.0-beta1"
+    override_path: ../../../../components/esp_llm_xiaozhi
+  espressif/esp_audio_capture_service:
+    version: "~1.0.0-beta1"
+    override_path: ../../../../components/esp_audio_capture_service
+  espressif/esp_audio_player_service:
+    version: "~1.0.0-beta1"
+    override_path: ../../../../components/esp_audio_player_service
+  espressif/esp_config_manager:
+    version: "~1.0.0-beta1"
+    override_path: ../../../../components/esp_config_manager
+  espressif/esp_service:
+    version: "~1.0.0-beta1"
+    override_path: ../../../../components/esp_service
+  espressif/esp_wifi_service:
+    version: "~1.0.0-beta1"
+    override_path: ../../../../components/esp_wifi_service
+  espressif/esp_ota_service:
+    version: '*'
+    override_path: ../../../../components/esp_ota_service
+  espressif/esp_capture_service:
+    version: "~1.0.0-beta1"
+    override_path: ../../../../components/esp_capture_service
+  espressif/esp_boards: ^0.7.1
+  espressif/esp_board_manager: ^0.7.5
+  espressif/esp_xiaozhi: "^0.2.0"
+  espressif/mcp-c-sdk: "^2.2.0"
+  espressif/esp_hosted:
+    version: "^2.12"
+    rules:
+      - if: "target in [esp32p4]"
+  espressif/esp_wifi_remote:
+    version: "~1.6"
+    rules:
+      - if: "target in [esp32p4]"

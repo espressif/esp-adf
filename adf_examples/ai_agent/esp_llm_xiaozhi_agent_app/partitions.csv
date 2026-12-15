@@ -1,0 +1,9 @@
+# Name,   Type, SubType, Offset,  Size
+# Dual app slots so esp_ota_service can write the next image (16 MB flash).
+nvs,         data, nvs,     0xB000,  0x4000
+otadata,     data, ota,     0xF000,  0x2000
+phy_init,    data, phy,     0x11000, 0x1000
+ota_0,       app,  ota_0,   0x20000, 7M
+ota_1,       app,  ota_1,   ,        7M
+model,       data, spiffs,  ,        1M
+spiffs_data, data, spiffs,  ,        256K

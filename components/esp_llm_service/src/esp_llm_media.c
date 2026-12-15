@@ -16,6 +16,7 @@
 #include "esp_service_scheduler.h"
 #include "sdkconfig.h"
 
+#include "esp_llm_adapter_utils.h"
 #include "esp_llm_service_internal.h"
 
 static const char *TAG = "ESP_LLM_MEDIA";
@@ -396,11 +397,11 @@ esp_err_t esp_llm_media_stop_downlink(esp_llm_service_t *service)
     return esp_media_track_write_abort(service->downlink.mngr);
 }
 
-esp_err_t esp_llm_media_write(esp_llm_service_t *service, const esp_media_frame_t *frame)
+static esp_err_t media_write_internal(esp_llm_service_t *service,
+                                      const esp_media_frame_t *frame,
+                                      bool notify_cb)
 {
-    esp_llm_media_stream_t stream = frame->type == ESP_MEDIA_TRACK_TYPE_VIDEO ?
-                                    ESP_LLM_MEDIA_STREAM_VIDEO_DN :
-                                    ESP_LLM_MEDIA_STREAM_AUDIO_DN;
+    esp_llm_media_stream_t stream = frame->type == ESP_MEDIA_TRACK_TYPE_VIDEO ? ESP_LLM_MEDIA_STREAM_VIDEO_DN : ESP_LLM_MEDIA_STREAM_AUDIO_DN;
     esp_llm_media_path_t *path = &service->paths[stream];
     if (!path->enabled) {
         ESP_LOGE(TAG, "Write frame failed: %s is disabled", s_path_meta[stream].name);
@@ -432,7 +433,7 @@ esp_err_t esp_llm_media_write(esp_llm_service_t *service, const esp_media_frame_
 
     esp_err_t cb_ret = ESP_OK;
     bool delivered = false;
-    if (service->cfg.downlink_cb != NULL) {
+    if (notify_cb && service->cfg.downlink_cb != NULL) {
         cb_ret = service->cfg.downlink_cb(service->cfg.downlink_cb_ctx, &out);
         delivered = true;
         if (cb_ret != ESP_OK) {
@@ -450,8 +451,37 @@ esp_err_t esp_llm_media_write(esp_llm_service_t *service, const esp_media_frame_
     if (delivered) {
         return cb_ret;
     }
-    ESP_LOGE(TAG, "Write frame failed: no downlink callback or linked player");
+    if (notify_cb) {
+        ESP_LOGE(TAG, "Write frame failed: no downlink callback or linked player");
+    }
     return ESP_ERR_NOT_FOUND;
+}
+
+esp_err_t esp_llm_media_write(esp_llm_service_t *service, const esp_media_frame_t *frame)
+{
+    if (service == NULL || frame == NULL) {
+        ESP_LOGE(TAG, "Write frame failed: service or frame is NULL");
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (frame->type != ESP_MEDIA_TRACK_TYPE_AUDIO && frame->type != ESP_MEDIA_TRACK_TYPE_VIDEO) {
+        ESP_LOGE(TAG, "Write frame failed: unsupported track type %d", (int)frame->type);
+        return ESP_ERR_NOT_SUPPORTED;
+    }
+    return media_write_internal(service, frame, true);
+}
+
+esp_err_t esp_llm_media_write_track(void *ctx, const esp_media_frame_t *frame)
+{
+    esp_llm_service_t *service = (esp_llm_service_t *)ctx;
+    if (service == NULL || frame == NULL) {
+        ESP_LOGE(TAG, "Write frame failed: service or frame is NULL");
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (frame->type != ESP_MEDIA_TRACK_TYPE_AUDIO && frame->type != ESP_MEDIA_TRACK_TYPE_VIDEO) {
+        ESP_LOGE(TAG, "Write frame failed: unsupported track type %d", (int)frame->type);
+        return ESP_ERR_NOT_SUPPORTED;
+    }
+    return media_write_internal(service, frame, false);
 }
 
 static esp_err_t media_get_role(esp_service_t *base, esp_media_role_t *out_role)
