@@ -13,8 +13,8 @@ from pytest_embedded_idf.utils import idf_parametrize
 def test_esp_bt_audio_source_example(dut: IdfDut) -> None:
     dut.expect(r'BT audio source example is ready', timeout=120)
     dut.expect(r'Mic capture uses audio_adc', timeout=60)
-    dut.expect(r'Found /sdcard/media0.mp3', timeout=60)
-    dut.expect(r'Streaming file:///sdcard/media0.mp3 on UL_MEDIA', timeout=60)
+    dut.expect(r'Found /sdcard/test.mp3', timeout=60)
+    dut.expect(r'Streaming file:///sdcard/test.mp3 on UL_MEDIA', timeout=60)
     dut.expect(r'BT_AUDIO_SOURCE_EXAMPLE_RUNNING', timeout=60)
     dut.expect(r'BT_AUDIO_SOURCE_EXAMPLE_DISCOVERY_DONE', timeout=90)
 

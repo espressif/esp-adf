@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.0.0-beta2
+
+### Changes
+
+- Retry Wi-Fi connection in `rtmp_service` example, add `sdkconfig.ci`, and add ESP32-P4 and ESP32-S31 example support
+
 ## v1.0.0-beta1
 
 ### Bug Fixes

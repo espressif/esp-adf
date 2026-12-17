@@ -1,6 +1,4 @@
-# BLE OTA with esp_ota_service + official ESP BLE OTA APP protocol (ESP32-S3)
-
-CONFIG_IDF_TARGET="esp32s3"
+# BLE OTA with esp_ota_service + official ESP BLE OTA APP protocol
 
 # Partition table (4 MB, compatible with the APP defaults)
 CONFIG_PARTITION_TABLE_CUSTOM=y

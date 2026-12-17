@@ -7,7 +7,7 @@
 | 示例 | 角色与协议 | 硬件外设与音频源 | 终端提示符 | 文档 |
 | --- | --- | --- | --- | --- |
 | [`bt_audio_sink`](./bt_audio_sink/README_CN.md) | A2DP Sink、AVRCP、HFP HF、PBAP PCE、LE Audio `CT \| UMR \| BMR` | `esp_board_manager_init()` 初始化板载 DAC（播放 `DL_MEDIA`/`DL_VOICE`）与 ADC（采集 `UL_VOICE`） | `sink>` | [README_CN.md](./bt_audio_sink/README_CN.md) |
-| [`bt_audio_source`](./bt_audio_source/README_CN.md) | A2DP Source、AVRCP、HFP AG、LE Audio `UMS` 或 `BMS` | `esp_board_manager_init()` 初始化板载 SD 卡（`/sdcard/media0.mp3` 喂给 `UL_MEDIA`）、ADC（`UL_VOICE`）与 DAC（`DL_VOICE`） | `src>` | [README_CN.md](./bt_audio_source/README_CN.md) |
+| [`bt_audio_source`](./bt_audio_source/README_CN.md) | A2DP Source、AVRCP、HFP AG、LE Audio `UMS` 或 `BMS` | `esp_board_manager_init()` 初始化板载 SD 卡（`/sdcard/test.mp3` 喂给 `UL_MEDIA`）、ADC（`UL_VOICE`）与 DAC（`DL_VOICE`） | `src>` | [README_CN.md](./bt_audio_source/README_CN.md) |
 | [`bt_pan`](./bt_pan/README_CN.md) | Classic PAN（`PANU` / `NAP` / `GN`） | 不使用 `esp_board_manager`，基于 `esp_netif` | `pan>` | [README_CN.md](./bt_pan/README_CN.md) |
 
 ---
@@ -17,9 +17,9 @@
 `bt_audio_sink` 与 `bt_audio_source` 默认面向支持 `esp_board_manager` 的音频开发板（本文以两块 `esp32_s31_korvo_1` 为例）：
 
 1. **一次性板级初始化**：两个示例均在启动时调用一次 `esp_board_manager_init()`，再通过 `esp_board_manager_get_device_handle()` 获取 `audio_dac` 与 `audio_adc` 句柄；退出时统一调用 `esp_board_manager_deinit()`。
-2. **失败即停止**：没有软件测试音或 PCM 计数器回退。如果 `esp_board_manager_init()`、DAC、ADC 或 Source 侧的 `/sdcard/media0.mp3` 任一环节不可用，示例会直接报错并停止启动。
+2. **失败即停止**：没有软件测试音或 PCM 计数器回退。如果 `esp_board_manager_init()`、DAC、ADC 或 Source 侧的 `/sdcard/test.mp3` 任一环节不可用，示例会直接报错并停止启动。
 3. **媒体流与通话流分工**：
-   - **媒体场景（A2DP / LE Unicast / LE Broadcast）**：`bt_audio_source` 从 `/sdcard/media0.mp3` 解码 48 kHz 立体声 PCM 送入 `UL_MEDIA`；`bt_audio_sink` 从 `DL_MEDIA` 送入板载 DAC 喇叭播放。双单声道 CIS/BIS 场景下，`esp_bt_service` 内部自动将立体声拆分为 Left/Right LC3 流，或在接收端合流。
+   - **媒体场景（A2DP / LE Unicast / LE Broadcast）**：`bt_audio_source` 从 `/sdcard/test.mp3` 解码 48 kHz 立体声 PCM 送入 `UL_MEDIA`；`bt_audio_sink` 从 `DL_MEDIA` 送入板载 DAC 喇叭播放。双单声道 CIS/BIS 场景下，`esp_bt_service` 内部自动将立体声拆分为 Left/Right LC3 流，或在接收端合流。
    - **通话场景（HFP AG ↔ HF）**：无论作为 Source（AG）还是 Sink（HF），通话上行（`UL_VOICE`）固定来自各自板载 ADC 采集的 16 kHz 单声道麦克风音频，通话下行（`DL_VOICE`）固定送到各自板载 DAC 喇叭播放。
 
 ---
@@ -43,7 +43,7 @@
 ### 硬件准备
 
 - 两块 `esp32_s31_korvo_1` 开发板（各连接喇叭，分别接串口如 `/dev/ttyUSB0` 与 `/dev/ttyUSB1`）。
-- 一张 microSD 卡，根目录放置 `/sdcard/media0.mp3`，插入 Source 开发板。
+- 一张 microSD 卡，根目录放置 `/sdcard/test.mp3`，插入 Source 开发板。
 
 ### 环境变量与板级工具
 
@@ -87,8 +87,8 @@ idf.py -p /dev/ttyUSB1 flash monitor
   - 出现 `sink>` 提示符
 - **Source (`/dev/ttyUSB1`)**：
   - `Mic capture uses audio_adc (48000 Hz -> 16000 Hz mono)`
-  - `Found /sdcard/media0.mp3 (... bytes), starting media stream`
-  - `Streaming file:///sdcard/media0.mp3 on UL_MEDIA`
+  - `Found /sdcard/test.mp3 (... bytes), starting media stream`
+  - `Streaming file:///sdcard/test.mp3 on UL_MEDIA`
   - `BT_AUDIO_SOURCE_EXAMPLE_RUNNING`
   - `BT_AUDIO_SOURCE_EXAMPLE_DISCOVERY_DONE`
   - 出现 `src>` 提示符
@@ -120,7 +120,7 @@ src> tool call esp_bt_service_audio_connect --json "{\"addr\":\"<SINK_MAC>\",\"r
 src> bt media start
 ```
 
-- **预期现象**：Sink 喇叭播放 `/sdcard/media0.mp3` 音乐；Source 出现 `AUDIO_STREAM_STARTED stream=3 profile=1`，Sink 出现 `AUDIO_STREAM_STARTED stream=0 profile=1` 与 `PLAYER_PLAYED stream=0`。
+- **预期现象**：Sink 喇叭播放 `/sdcard/test.mp3` 音乐；Source 出现 `AUDIO_STREAM_STARTED stream=3 profile=1`，Sink 出现 `AUDIO_STREAM_STARTED stream=0 profile=1` 与 `PLAYER_PLAYED stream=0`。
 - **可选控制与断开**：
 
 ```text

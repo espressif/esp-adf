@@ -24,11 +24,22 @@
 #endif  /* CONFIG_IDF_TARGET */
 
 /* Path prefix handed to the inner MP4 muxer, the instance pointer is encoded after it */
-#define LIVE_PHOTO_INNER_URL_PREFIX      "lp:"
+#define LIVE_PHOTO_INNER_URL_PREFIX     "lp:"
 /* Upper bound of digits used by numeric fields of the XMP template */
-#define LIVE_PHOTO_XMP_NUM_MAX_DIGITS    (20)
+#define LIVE_PHOTO_XMP_NUM_MAX_DIGITS   (20)
 /* Upper bound of whitespace filler appended to the XMP to make `Item:Padding` exact */
-#define LIVE_PHOTO_XMP_FILLER_MAX        (LIVE_PHOTO_XMP_NUM_MAX_DIGITS)
+#define LIVE_PHOTO_XMP_FILLER_MAX       (LIVE_PHOTO_XMP_NUM_MAX_DIGITS)
+/* Stdio buffer and reserve chunk sizes to avoid many small FatFS writes */
+#define LIVE_PHOTO_DEFAULT_IO_BUF_SIZE  (16 * 1024)
+#define LIVE_PHOTO_RESERVE_CHUNK_SIZE   (16 * 1024)
+
+/**
+ * @brief  Default stdio file writer with explicit I/O buffer
+ */
+typedef struct {
+    FILE    *fp;      /*!< Underlying file stream */
+    uint8_t *io_buf;  /*!< Optional full-buffering stdio buffer */
+} live_photo_default_writer_t;
 
 /**
  * @brief  Runtime writer context for embedded MP4 output
@@ -905,35 +916,59 @@ static esp_muxer_err_t write_cover_with_xmp(live_photo_muxer_t *m)
 
 static void *default_open(char *path)
 {
-    FILE *fp = fopen(path, "wb");
-    return fp;
+    live_photo_default_writer_t *w = calloc(1, sizeof(live_photo_default_writer_t));
+    if (w == NULL) {
+        ESP_LOGE(TAG, "No memory for default file writer");
+        return NULL;
+    }
+    w->fp = fopen(path, "wb");
+    if (w->fp == NULL) {
+        ESP_LOGE(TAG, "Fail to open output file %s", path);
+        free(w);
+        return NULL;
+    }
+    w->io_buf = malloc(LIVE_PHOTO_DEFAULT_IO_BUF_SIZE);
+    if (w->io_buf != NULL) {
+        if (setvbuf(w->fp, (char *)w->io_buf, _IOFBF, LIVE_PHOTO_DEFAULT_IO_BUF_SIZE) != 0) {
+            free(w->io_buf);
+            w->io_buf = NULL;
+        }
+    }
+    return w;
 }
 
 static int default_write(void *writer, void *buffer, int len)
 {
-    FILE *fp = (FILE *)writer;
-    if (fp == NULL) {
+    live_photo_default_writer_t *w = (live_photo_default_writer_t *)writer;
+    if (w == NULL || w->fp == NULL || buffer == NULL || len < 0) {
         return -1;
     }
-    return fwrite(buffer, 1, len, fp);
+    if (len == 0) {
+        return 0;
+    }
+    return (int)fwrite(buffer, 1, (size_t)len, w->fp);
 }
 
 static int default_seek(void *writer, uint64_t pos)
 {
-    FILE *fp = (FILE *)writer;
-    if (fp == NULL) {
+    live_photo_default_writer_t *w = (live_photo_default_writer_t *)writer;
+    if (w == NULL || w->fp == NULL) {
         return -1;
     }
-    return fseek(fp, pos, SEEK_SET);
+    return fseek(w->fp, (long)pos, SEEK_SET);
 }
 
 static int default_close(void *writer)
 {
-    FILE *fp = (FILE *)writer;
-    if (fp == NULL) {
+    live_photo_default_writer_t *w = (live_photo_default_writer_t *)writer;
+    if (w == NULL) {
         return -1;
     }
-    return fclose(fp);
+    int flush_ret = w->fp ? fflush(w->fp) : -1;
+    int close_ret = w->fp ? fclose(w->fp) : -1;
+    free(w->io_buf);
+    free(w);
+    return (flush_ret != 0 || close_ret != 0) ? -1 : 0;
 }
 
 static void live_photo_get_default_writer(esp_muxer_file_writer_t *writer)
@@ -977,17 +1012,22 @@ static int live_photo_check_file(live_photo_muxer_t *m)
         ESP_LOGE(TAG, "Fail to seek file for live photo");
         return ESP_MUXER_ERR_WRITE_DATA;
     }
-    // Reserve space for JPEG image
+    // Reserve space for JPEG image in large chunks to minimize FatFS/SDMMC write overhead
+    uint8_t *chunk_buf = calloc(1, LIVE_PHOTO_RESERVE_CHUNK_SIZE);
+    const void *zero_src = chunk_buf ? (const void *)chunk_buf : (const void *)buffer;
+    uint32_t chunk_cap = chunk_buf ? LIVE_PHOTO_RESERVE_CHUNK_SIZE : (uint32_t)sizeof(buffer);
     uint32_t left = m->writer_ctx.mp4_offset;
     while (left) {
-        uint32_t n = left > sizeof(buffer) ? sizeof(buffer) : left;
-        if (m->writer_ctx.io.on_write(m->writer_ctx.ctx, buffer, n) != (int)n) {
+        uint32_t n = left > chunk_cap ? chunk_cap : left;
+        if (m->writer_ctx.io.on_write(m->writer_ctx.ctx, (void *)zero_src, (int)n) != (int)n) {
+            free(chunk_buf);
             m->write_err = true;
             ESP_LOGE(TAG, "Fail to write data to file for live photo");
             return ESP_MUXER_ERR_WRITE_DATA;
         }
         left -= n;
     }
+    free(chunk_buf);
     m->write_count++;
     return ESP_MUXER_ERR_OK;
 }

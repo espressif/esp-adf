@@ -1,5 +1,15 @@
 # Changelog
 
+## v1.0.0-beta2
+
+### Bug Fixes
+
+- Flush explicitly before `fclose()` in FS storage writes so buffered errors propagate under picolibc
+
+### Changes
+
+- Enable `config_manager_example` CI coverage on ESP32-S3, ESP32-P4, and ESP32-S31
+
 ## v1.0.0-beta1
 
 ### Features

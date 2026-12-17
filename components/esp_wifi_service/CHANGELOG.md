@@ -1,5 +1,15 @@
 # Changelog
 
+## v1.0.0-beta3
+
+### Bug Fixes
+
+- Serialize network provisioning stop through the system event loop, and log while waiting for the stop sync instead of an unbounded silent take
+
+### Changes
+
+- Move ESP32-P4 `esp_hosted` and `esp_wifi_remote` dependencies to `wifi_service_example` and `test_apps`, and add ESP32-P4 and ESP32-S31 support for `wifi_service_example`
+
 ## v1.0.0-beta2
 
 ### Changes

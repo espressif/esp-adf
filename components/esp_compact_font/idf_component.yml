@@ -1,4 +1,4 @@
-version: "1.0.0"
+version: "1.0.1"
 description: >-
   Compact font library with a unified API for multiple atlas codecs
 issues: https://github.com/espressif/esp-adf/issues

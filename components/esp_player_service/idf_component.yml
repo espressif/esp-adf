@@ -1,4 +1,4 @@
-version: "1.0.0-beta1"
+version: "1.0.0-beta2"
 description: >-
   Multi-stream playback SINK service on esp_media_service: mixer, stream,
   URL / feed / link, playlist, ID3, optional video output via subclass attach

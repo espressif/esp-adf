@@ -19,18 +19,23 @@
 #include "mp4_muxer.h"
 #include "unity.h"
 
-#define LIVE_PHOTO_FRAME_NUM      10
-#define LIVE_PHOTO_JPEG_LEN       46
-#define LIVE_PHOTO_COVER_IDX      3
-#define LIVE_PHOTO_RAM_SIZE       (64 * 1024)
-#define LIVE_PHOTO_COVER_RESERVE  (8 * 1024)
-#define LIVE_PHOTO_PATH           "/lp/live.lp"
+#define LIVE_PHOTO_FRAME_NUM        10
+#define LIVE_PHOTO_JPEG_LEN         46
+#define LIVE_PHOTO_COVER_IDX        3
+#define LIVE_PHOTO_RAM_SIZE         (64 * 1024)
+#define LIVE_PHOTO_COVER_RESERVE    (8 * 1024)
+#define LIVE_PHOTO_LARGE_RESERVE    (32 * 1024)
+#define LIVE_PHOTO_MAX_WRITE_CALLS  (16)
+#define LIVE_PHOTO_PATH             "/lp/live.lp"
 
 typedef struct {
-    uint8_t *data;
-    size_t   cap;
-    size_t   size;
-    size_t   pos;
+    uint8_t  *data;
+    size_t    cap;
+    size_t    size;
+    size_t    pos;
+    uint32_t  write_calls;
+    bool      fail_after_seek0;
+    bool      fail_write;
 } ram_file_t;
 
 static uint8_t s_ram_data[LIVE_PHOTO_RAM_SIZE];
@@ -76,7 +81,7 @@ static int ram_close(int fd)
 static ssize_t ram_write(int fd, const void *data, size_t size)
 {
     (void)fd;
-    if (s_ram.pos + size > s_ram.cap) {
+    if (s_ram.fail_write || s_ram.pos + size > s_ram.cap) {
         return -1;
     }
     memcpy(s_ram.data + s_ram.pos, data, size);
@@ -84,6 +89,7 @@ static ssize_t ram_write(int fd, const void *data, size_t size)
     if (s_ram.pos > s_ram.size) {
         s_ram.size = s_ram.pos;
     }
+    s_ram.write_calls++;
     return (ssize_t)size;
 }
 
@@ -118,6 +124,9 @@ static off_t ram_lseek(int fd, off_t offset, int whence)
         return -1;
     }
     s_ram.pos = (size_t)next;
+    if (s_ram.fail_after_seek0 && whence == SEEK_SET && offset == 0) {
+        s_ram.fail_write = true;
+    }
     return next;
 }
 
@@ -168,7 +177,7 @@ static int live_photo_url(char *file_path, int len, int slice_idx)
     return 0;
 }
 
-static esp_muxer_handle_t open_muxer(void)
+static esp_muxer_handle_t open_muxer_with_reserve(uint32_t reserve_cover_size)
 {
     esp_live_photo_muxer_config_t cfg = {0};
     esp_muxer_config_t *base = &cfg.mp4_config.base_config;
@@ -178,8 +187,13 @@ static esp_muxer_handle_t open_muxer(void)
     base->ram_cache_size = 4 * 1024;
     base->no_packet_overwrite = true;
     cfg.mp4_config.display_in_order = true;
-    cfg.reserve_cover_size = LIVE_PHOTO_COVER_RESERVE;
+    cfg.reserve_cover_size = reserve_cover_size;
     return esp_muxer_open(base, sizeof(cfg));
+}
+
+static esp_muxer_handle_t open_muxer(void)
+{
+    return open_muxer_with_reserve(LIVE_PHOTO_COVER_RESERVE);
 }
 
 static void build_fake_jpeg(uint8_t *dst, uint8_t id)
@@ -424,6 +438,118 @@ TEST_CASE("extracted cover and video frames match checksum and pts", "[esp_live_
     TEST_ASSERT_EQUAL(ESP_EXTRACTOR_ERR_OK, esp_extractor_close(extractor));
     TEST_ASSERT_EQUAL(ESP_EXTRACTOR_ERR_OK, esp_live_photo_extractor_unregister());
     TEST_ASSERT_EQUAL(ESP_EXTRACTOR_ERR_OK, esp_mp4_extractor_unregister());
+    unregister_muxers();
+    ram_unmount();
+}
+
+TEST_CASE("default writer batches reserved gap and MP4 writes", "[esp_live_photo]")
+{
+    esp_muxer_video_stream_info_t video = {
+        .codec = ESP_MUXER_VDEC_MJPEG,
+        .width = 16,
+        .height = 16,
+        .fps = 10,
+        .min_packet_duration = 100,
+    };
+    esp_extractor_config_t extract_cfg = {
+        .type = ESP_EXTRACTOR_TYPE_LIVE_PHOTO,
+        .extract_mask = ESP_EXTRACT_MASK_VIDEO,
+        .in_read_cb = ext_read,
+        .in_seek_cb = ext_seek,
+        .in_size_cb = ext_size,
+        .in_ctx = &s_ram,
+        .out_pool_size = 32 * 1024,
+    };
+    esp_muxer_handle_t muxer = NULL;
+    esp_extractor_handle_t extractor = NULL;
+    esp_extractor_frame_info_t frame = {0};
+    int stream = -1;
+
+    prepare_frames();
+    ram_mount();
+    register_muxers();
+    TEST_ASSERT_EQUAL(ESP_EXTRACTOR_ERR_OK, esp_mp4_extractor_register());
+    TEST_ASSERT_EQUAL(ESP_EXTRACTOR_ERR_OK, esp_live_photo_extractor_register());
+
+    muxer = open_muxer_with_reserve(LIVE_PHOTO_LARGE_RESERVE);
+    TEST_ASSERT_NOT_NULL(muxer);
+    TEST_ASSERT_EQUAL(ESP_MUXER_ERR_OK, esp_muxer_add_video_stream(muxer, &video, &stream));
+    for (int i = 0; i < LIVE_PHOTO_FRAME_NUM; i++) {
+        esp_muxer_video_packet_t packet = {
+            .data = s_frames[i],
+            .len = LIVE_PHOTO_JPEG_LEN,
+            .pts = s_pts[i],
+            .dts = s_pts[i],
+            .key_frame = true,
+        };
+        TEST_ASSERT_EQUAL(ESP_MUXER_ERR_OK, esp_muxer_add_video_packet(muxer, stream, &packet));
+    }
+    esp_live_photo_muxer_cover_info_t cover = {
+        .jpeg = s_frames[LIVE_PHOTO_COVER_IDX],
+        .jpeg_len = LIVE_PHOTO_JPEG_LEN,
+        .jpeg_pts = s_pts[LIVE_PHOTO_COVER_IDX],
+    };
+    TEST_ASSERT_EQUAL(ESP_MUXER_ERR_OK, esp_live_photo_muxer_set_cover_jpeg(muxer, &cover));
+    TEST_ASSERT_EQUAL(ESP_MUXER_ERR_OK, esp_muxer_close(muxer));
+    TEST_ASSERT_GREATER_THAN(LIVE_PHOTO_LARGE_RESERVE, s_ram.size);
+    TEST_ASSERT_LESS_OR_EQUAL_UINT32(LIVE_PHOTO_MAX_WRITE_CALLS, s_ram.write_calls);
+
+    s_ram.pos = 0;
+    TEST_ASSERT_EQUAL(ESP_EXTRACTOR_ERR_OK, esp_extractor_open(&extract_cfg, &extractor));
+    TEST_ASSERT_EQUAL(ESP_EXTRACTOR_ERR_OK, esp_extractor_parse_stream(extractor));
+    memset(&frame, 0, sizeof(frame));
+    TEST_ASSERT_EQUAL(ESP_EXTRACTOR_ERR_OK, esp_live_photo_extractor_read_cover_frame(extractor, &frame));
+    TEST_ASSERT_TRUE(frame.frame_size > LIVE_PHOTO_JPEG_LEN - 2);
+    TEST_ASSERT_EQUAL(ESP_EXTRACTOR_ERR_OK, esp_extractor_release_frame(extractor, &frame));
+
+    TEST_ASSERT_EQUAL(ESP_EXTRACTOR_ERR_OK, esp_extractor_close(extractor));
+    TEST_ASSERT_EQUAL(ESP_EXTRACTOR_ERR_OK, esp_live_photo_extractor_unregister());
+    TEST_ASSERT_EQUAL(ESP_EXTRACTOR_ERR_OK, esp_mp4_extractor_unregister());
+    unregister_muxers();
+    ram_unmount();
+}
+
+TEST_CASE("default writer reports flush failure on close", "[esp_live_photo]")
+{
+    esp_muxer_video_stream_info_t video = {
+        .codec = ESP_MUXER_VDEC_MJPEG,
+        .width = 16,
+        .height = 16,
+        .fps = 10,
+        .min_packet_duration = 100,
+    };
+    esp_muxer_handle_t muxer = NULL;
+    int stream = -1;
+
+    prepare_frames();
+    ram_mount();
+    register_muxers();
+
+    muxer = open_muxer();
+    TEST_ASSERT_NOT_NULL(muxer);
+    TEST_ASSERT_EQUAL(ESP_MUXER_ERR_OK, esp_muxer_add_video_stream(muxer, &video, &stream));
+    for (int i = 0; i < 2; i++) {
+        esp_muxer_video_packet_t packet = {
+            .data = s_frames[i],
+            .len = LIVE_PHOTO_JPEG_LEN,
+            .pts = s_pts[i],
+            .dts = s_pts[i],
+            .key_frame = true,
+        };
+        TEST_ASSERT_EQUAL(ESP_MUXER_ERR_OK, esp_muxer_add_video_packet(muxer, stream, &packet));
+    }
+    esp_live_photo_muxer_cover_info_t cover = {
+        .jpeg = s_frames[0],
+        .jpeg_len = LIVE_PHOTO_JPEG_LEN,
+        .jpeg_pts = s_pts[0],
+    };
+    TEST_ASSERT_EQUAL(ESP_MUXER_ERR_OK, esp_live_photo_muxer_set_cover_jpeg(muxer, &cover));
+
+    /* Fail writes right after cover rewrite seeks to 0 so the 16 KB stdio buffer
+       fails inside default_close() -> fflush() rather than fwrite(). */
+    s_ram.fail_after_seek0 = true;
+    TEST_ASSERT_EQUAL(ESP_MUXER_ERR_WRITE_DATA, esp_muxer_close(muxer));
+
     unregister_muxers();
     ram_unmount();
 }

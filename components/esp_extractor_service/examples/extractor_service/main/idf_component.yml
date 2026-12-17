@@ -29,6 +29,10 @@ dependencies:
     version: "~1.6"
     rules:
       - if: "target in [esp32p4]"
+  espressif/esp_hosted:
+    version: "^2.4.2"
+    rules:
+      - if: "target in [esp32p4]"
   esp_cli_service:
     require: public
     override_path: "../../../../esp_cli_service"

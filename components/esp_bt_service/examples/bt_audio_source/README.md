@@ -2,17 +2,17 @@
 
 - [Chinese Version](./README_CN.md)
 
-- Regular Example: ![alt text](../../../../docs/_static/level_regular.png "Regular Example") - runs `esp_bt_service` as an audio source and LE Audio initiator/broadcaster, sends `/sdcard/media0.mp3` for media, and uses the board microphone and speaker for calls
+- Regular Example: ![alt text](../../../../docs/_static/level_regular.png "Regular Example") - runs `esp_bt_service` as an audio source and LE Audio initiator/broadcaster, sends `/sdcard/test.mp3` for media, and uses the board microphone and speaker for calls
 
 ## Example Brief
 
 - This example creates one `esp_bt_service` configured as an audio sender/initiator. On ESP32-S31 with the default dual-mode Bluedroid configuration, Classic Audio Source (`A2DP_SRC`, `AVRC_CT`, `AVRC_TG`, `HFP_AG`) and LE Audio (`TMAP UMS` Unicast Initiator or `TMAP BMS` Auracast Broadcast Source, selectable in menuconfig) are initialized together; on ESP32 it runs Classic Audio Source, and with `sdkconfig.defaults.esp32s31.nimble` it runs LE Audio on NimBLE.
 - For the receiver/acceptor counterpart (`A2DP_SNK`, `HFP_HF`, `PBAP_PCE`, `TMAP CT + UMR + BMR`, `MICP`), see [`bt_audio_sink`](../bt_audio_sink/README.md); for Bluetooth PAN networking, see [`bt_pan`](../bt_pan/README.md).
-- The example calls `esp_board_manager_init()` once. `UL_MEDIA` continuously decodes and loops `/sdcard/media0.mp3` as 48 kHz stereo PCM; `UL_VOICE` uses 16 kHz mono data from the board microphone; `DL_VOICE` plays call return audio through the board DAC. On dual-CIS / dual-BIS LE Audio streams, `esp_bt_service` splits stereo media into left and right mono LC3 streams. Board initialization, DAC/ADC access, SD mounting, or a missing media file stops startup; no generated audio fallback is used.
+- The example calls `esp_board_manager_init()` once. `UL_MEDIA` continuously decodes and loops `/sdcard/test.mp3` as 48 kHz stereo PCM; `UL_VOICE` uses 16 kHz mono data from the board microphone; `DL_VOICE` plays call return audio through the board DAC. On dual-CIS / dual-BIS LE Audio streams, `esp_bt_service` splits stereo media into left and right mono LC3 streams. Board initialization, DAC/ADC access, SD mounting, or a missing media file stops startup; no generated audio fallback is used.
 
 ## Typical Scenarios
 
-- Stream `/sdcard/media0.mp3` to an A2DP Sink or LE Audio unicast acceptor.
+- Stream `/sdcard/test.mp3` to an A2DP Sink or LE Audio unicast acceptor.
 - Act as an HFP AG, sending local microphone audio and playing remote call audio.
 - Broadcast stereo media as two BIS streams for one or two broadcast sinks.
 
@@ -41,7 +41,7 @@ bt_audio_source/
 ### Hardware Required
 
 - An audio development board with board-manager DAC, ADC, and SD devices; `esp32_s31_korvo_1` is used below
-- A speaker, the onboard microphone, and a microSD card containing `/sdcard/media0.mp3`
+- A speaker, the onboard microphone, and a microSD card containing `/sdcard/test.mp3`
 - 4 MB of flash or more (16 MB for `sdkconfig.defaults.esp32s31`)
 - USB cable for the console
 
@@ -61,7 +61,7 @@ idf.py build
 idf.py -p PORT flash monitor
 ```
 
-Under `BT Audio Source Example`, `BT_SOURCE_EXAMPLE_LE_AUDIO` enables LE Audio alongside Classic Source and `BT_SOURCE_EXAMPLE_LE_ROLE` selects Unicast Initiator (`UMS`) or Broadcast Source (`BMS`). The media path is fixed to `/sdcard/media0.mp3`. Exit the monitor with `Ctrl-]`.
+Under `BT Audio Source Example`, `BT_SOURCE_EXAMPLE_LE_AUDIO` enables LE Audio alongside Classic Source and `BT_SOURCE_EXAMPLE_LE_ROLE` selects Unicast Initiator (`UMS`) or Broadcast Source (`BMS`). The media path is fixed to `/sdcard/test.mp3`. Exit the monitor with `Ctrl-]`.
 
 ## How to Use
 
@@ -87,12 +87,12 @@ bt sd status
 
 ### Log Output
 
-A successful startup reports `Found /sdcard/media0.mp3`, `Streaming file:///sdcard/media0.mp3 on UL_MEDIA`, `Mic capture uses audio_adc`, `BT_AUDIO_SOURCE_EXAMPLE_RUNNING`, and `BT_AUDIO_SOURCE_EXAMPLE_DISCOVERY_DONE`.
+A successful startup reports `Found /sdcard/test.mp3`, `Streaming file:///sdcard/test.mp3 on UL_MEDIA`, `Mic capture uses audio_adc`, `BT_AUDIO_SOURCE_EXAMPLE_RUNNING`, and `BT_AUDIO_SOURCE_EXAMPLE_DISCOVERY_DONE`.
 
 ## Troubleshooting
 
 - `BT_AUDIO_TMAP: TMAP CG requires a TBS (Call Control) Server`: `esp_bt_audio` v1.3.0 does not implement TBS Server, so the example configures `UMS` without `CG`.
-- `Required media file not found: /sdcard/media0.mp3`: insert the SD card and verify the exact file path before restarting.
+- `Required media file not found: /sdcard/test.mp3`: insert the SD card and verify the exact file path before restarting.
 - `Initialize board failed`, `Get board DAC failed`, or `Get board ADC failed`: select an audio board with `idf.py bmgr -b ...` and check its configured devices.
 - `svc stop bt` followed by `svc start bt` with `A2DP_SRC` fails with `a2dp_src_register_aac_sep failed` / `ESP_ERR_INVALID_STATE`: `esp_bt_audio` registers A2DP source endpoints immediately after `esp_a2d_source_init()` before BTC completes A2DP source profile init on restart.
 

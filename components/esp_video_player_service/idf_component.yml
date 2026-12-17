@@ -1,4 +1,4 @@
-version: "1.0.0-beta1"
+version: "1.0.0-beta2"
 description: >-
   Board-aware video player subclass: attaches LCD render and audio DAC to
   one esp_player_service handle, plus container track APIs

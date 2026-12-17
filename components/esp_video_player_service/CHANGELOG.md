@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.0.0-beta2
+
+### Changes
+
+- Add ESP32-S31 support for the `video_player_mix_cli_example` example
+
 ## v1.0.0-beta1
 
 ### Bug Fixes

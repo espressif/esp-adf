@@ -253,6 +253,16 @@ TEST_CASE("esp_coze JWT: full session payload", "[esp_coze][jwt]")
     free(jwt);
 }
 
+void esp_coze_test_warmup_jwt(void)
+{
+    char *jwt = esp_coze_jwt_create(DEVICE_PUBLIC_KEY, "{\"iss\":\"warmup\"}",
+                                    (const uint8_t *)device_private_pem,
+                                    strlen(device_private_pem));
+    if (jwt != NULL) {
+        free(jwt);
+    }
+}
+
 /* ------------------------------------------------------------------ */
 /* Chat facade                                                        */
 /* ------------------------------------------------------------------ */

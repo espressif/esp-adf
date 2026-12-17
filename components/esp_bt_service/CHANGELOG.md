@@ -1,5 +1,15 @@
 # Changelog
 
+## v1.0.0-beta2
+
+### Bug Fixes
+
+- Hold fake stream reads during A2DP preemption tests to avoid cross-core races
+
+### Changes
+
+- Add ESP32-S31 BT examples, update `bt_audio_source` default media path to `/sdcard/test.mp3`, and align example docs
+
 ## v1.0.0-beta1
 
 ### Features

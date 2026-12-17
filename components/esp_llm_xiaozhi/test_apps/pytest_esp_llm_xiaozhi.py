@@ -8,7 +8,7 @@ from pytest_embedded_idf.utils import idf_parametrize
 
 
 @pytest.mark.generic
-@idf_parametrize('target', ['esp32s3', 'esp32p4'], indirect=['target'])
+@idf_parametrize('target', ['esp32s3', 'esp32p4', 'esp32s31'], indirect=['target'])
 @pytest.mark.ADF_EXAMPLE_GENERIC
 def test_esp_llm_xiaozhi(dut: IdfDut) -> None:
     dut.expect(r'Running esp_llm_xiaozhi unit tests', timeout=60)

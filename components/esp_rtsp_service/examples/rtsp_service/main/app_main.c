@@ -30,6 +30,8 @@
 #include "settings.h"
 #include "simple_rtsp.h"
 
+#define RTSP_WIFI_CONNECT_ATTEMPTS  3
+
 typedef struct {
     char      case_name[16];
     char      url[512];
@@ -104,14 +106,19 @@ static esp_err_t wifi_connect(const char *ssid, const char *password)
         return ESP_ERR_INVALID_ARG;
     }
 
-    ESP_LOGI(TAG, "Connecting WiFi ssid:%s", ssid_buf);
-    esp_err_t ret = esp_wifi_service_request_connect(s_wifi_service, ssid_buf, pass_buf, 10, RTSP_WIFI_WAIT_SEC);
-    if (ret != ESP_OK) {
-        ESP_LOGW(TAG, "WiFi connect failed (%s); remote push/pull/server access may fail",
-                 esp_err_to_name(ret));
-    } else {
-        ESP_LOGI(TAG, "WiFi connected");
+    esp_err_t ret = ESP_FAIL;
+    for (int attempt = 1; attempt <= RTSP_WIFI_CONNECT_ATTEMPTS; attempt++) {
+        ESP_LOGI(TAG, "Connecting WiFi ssid:%s (attempt %d/%d)", ssid_buf, attempt, RTSP_WIFI_CONNECT_ATTEMPTS);
+        ret = esp_wifi_service_request_connect(s_wifi_service, ssid_buf, pass_buf, 10, RTSP_WIFI_WAIT_SEC);
+        if (ret == ESP_OK) {
+            ESP_LOGI(TAG, "WiFi connected");
+            return ESP_OK;
+        }
+        ESP_LOGW(TAG, "WiFi connect attempt %d/%d failed (%s)",
+                 attempt, RTSP_WIFI_CONNECT_ATTEMPTS, esp_err_to_name(ret));
     }
+    ESP_LOGW(TAG, "WiFi connect failed (%s); remote push/pull/server access may fail",
+             esp_err_to_name(ret));
     return ret;
 }
 

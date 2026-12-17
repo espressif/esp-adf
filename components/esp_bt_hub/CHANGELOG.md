@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.1.2
+
+### Changes
+
+- Add ESP32-S31 support for the `bt_hub` example and Bluedroid test app configuration
+
 ## v0.1.1
 
 ### Bugfix

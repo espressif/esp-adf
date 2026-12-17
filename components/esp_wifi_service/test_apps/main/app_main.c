@@ -8,13 +8,14 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
-#include "esp_log.h"
 #include "nvs_flash.h"
 #include "unity.h"
 
 #include "test_utils.h"
 
-static const char *TAG = "esp_wifi_service_ut";
+#define UNITY_START_DELAY_MS    100
+#define UNITY_PRE_END_FLUSH_MS  500
+#define UNITY_FLUSH_DELAY_MS    20
 
 static void nvs_init_for_wifi(void)
 {
@@ -29,11 +30,15 @@ static void nvs_init_for_wifi(void)
 static void unity_worker(void *arg)
 {
     (void)arg;
-    vTaskDelay(pdMS_TO_TICKS(100));
+    vTaskDelay(pdMS_TO_TICKS(UNITY_START_DELAY_MS));
     UNITY_BEGIN();
     unity_run_tests_by_tag("[wifi_service]", false);
+    /* Drain pending async driver/RPC logs before UNITY_END() prints the summary line. */
+    vTaskDelay(pdMS_TO_TICKS(UNITY_PRE_END_FLUSH_MS));
     UNITY_END();
-    ESP_LOGI(TAG, "<<< ESP_WIFI_SERVICE_UT_DONE >>>");
+    /* Let USB-Serial-JTAG drain UNITY_END() output before writing via VFS stdout. */
+    vTaskDelay(pdMS_TO_TICKS(UNITY_FLUSH_DELAY_MS));
+    printf("<<< ESP_WIFI_SERVICE_UT_DONE >>>\n");
     fflush(stdout);
     vTaskDelete(NULL);
 }

@@ -8,7 +8,7 @@ from pytest_embedded_idf.utils import idf_parametrize
 
 
 @pytest.mark.generic
-@idf_parametrize('target', ['esp32s3', 'esp32p4'], indirect=['target'])
+@idf_parametrize('target', ['esp32s3', 'esp32s31', 'esp32p4'], indirect=['target'])
 def test_rtsp_cli(dut: Dut) -> None:
     dut.expect(r'=== RTSP Example ===', timeout=15)
     dut.expect(r'\[ 4 \] Connect to WiFi', timeout=60)

@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.0.0-beta2
+
+### Changes
+
+- Add ESP32-P4 and ESP32-S31 support, custom partition table, and 4 MB flash config for `muxer_service` example
+
 ## v1.0.0-beta1
 
 ### Bugfix

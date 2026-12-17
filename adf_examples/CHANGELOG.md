@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.0.0-beta2
+
+### Changes
+
+- Add ESP32-P4 and ESP32-S31 support and board configurations across `ai_agent`, `checks`, `player`, `protocols`, `recorder`, `services_hub`, `system`, and `vision` examples
+- Add Wi-Fi connection retries in `esp_llm_baidu_agent_app`, `esp_llm_coze_agent_app`, `esp_llm_tongyi_agent_app`, and `esp_llm_volc_agent_app`
+- Use RAM Wi-Fi storage, enlarge the NVS partition, and add ESP32-P4 hosted Wi-Fi dependencies in `services_hub`
+- Enlarge `play_music_control` `factory` partition to `0x2C0000` and update example pytest configurations
+
 ## v1.0.0-beta1
 
 ### Features

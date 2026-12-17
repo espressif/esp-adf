@@ -32,6 +32,8 @@
 #include "extractor_mcp.h"
 #include "settings.h"
 
+#define EXTRACTOR_WIFI_CONNECT_ATTEMPTS  3
+
 static const char *TAG = "EXTRACTOR_EX";
 
 static esp_config_storage_t s_wifi_store;
@@ -90,17 +92,23 @@ static esp_err_t init_wifi(void)
     ESP_RETURN_ON_ERROR(esp_wifi_service_create(&wifi_cfg, &s_wifi_service), TAG, "wifi create");
     ESP_RETURN_ON_ERROR(esp_service_start(ESP_SERVICE_BASE(s_wifi_service)), TAG, "wifi start");
 
-    ESP_LOGI(TAG, "Connecting WiFi ssid:%s", EXTRACTOR_WIFI_SSID);
-    esp_err_t ret = esp_wifi_service_request_connect(s_wifi_service,
-                                                     (char *)EXTRACTOR_WIFI_SSID,
-                                                     (char *)EXTRACTOR_WIFI_PASSWORD,
-                                                     10,
-                                                     EXTRACTOR_WIFI_WAIT_SEC);
-    if (ret != ESP_OK) {
-        ESP_LOGW(TAG, "WiFi connect failed (%s); HTTP/HLS cases may fail", esp_err_to_name(ret));
-    } else {
-        ESP_LOGI(TAG, "WiFi connected");
+    esp_err_t ret = ESP_FAIL;
+    for (int attempt = 1; attempt <= EXTRACTOR_WIFI_CONNECT_ATTEMPTS; attempt++) {
+        ESP_LOGI(TAG, "Connecting WiFi ssid:%s (attempt %d/%d)",
+                 EXTRACTOR_WIFI_SSID, attempt, EXTRACTOR_WIFI_CONNECT_ATTEMPTS);
+        ret = esp_wifi_service_request_connect(s_wifi_service,
+                                               (char *)EXTRACTOR_WIFI_SSID,
+                                               (char *)EXTRACTOR_WIFI_PASSWORD,
+                                               10,
+                                               EXTRACTOR_WIFI_WAIT_SEC);
+        if (ret == ESP_OK) {
+            ESP_LOGI(TAG, "WiFi connected");
+            return ESP_OK;
+        }
+        ESP_LOGW(TAG, "WiFi connect attempt %d/%d failed (%s)",
+                 attempt, EXTRACTOR_WIFI_CONNECT_ATTEMPTS, esp_err_to_name(ret));
     }
+    ESP_LOGW(TAG, "WiFi connect failed (%s); HTTP/HLS cases may fail", esp_err_to_name(ret));
     return ret;
 }
 

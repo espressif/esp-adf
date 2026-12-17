@@ -1,4 +1,4 @@
-version: "1.0.0-beta1"
+version: "1.0.0-beta2"
 description: ESP RTMP service for RTMP server, puller and pusher
 url: https://github.com/espressif/esp-adf/tree/master/components/esp_rtmp_service
 documentation: "https://github.com/espressif/esp-adf/blob/master/components/esp_rtmp_service/README.md"

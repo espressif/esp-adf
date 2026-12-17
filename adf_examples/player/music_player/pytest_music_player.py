@@ -8,7 +8,7 @@ from pytest_embedded_idf.utils import idf_parametrize
 
 
 @pytest.mark.generic
-@idf_parametrize('target', ['esp32p4'], indirect=['target'])
+@idf_parametrize('target', ['esp32s31', 'esp32p4'], indirect=['target'])
 @pytest.mark.ADF_EXAMPLE_GENERIC
 def test_music_player(dut: IdfDut) -> None:
     dut.expect(r'\[ 1 \] Initialize board peripherals', timeout=120)

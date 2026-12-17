@@ -115,10 +115,12 @@ static esp_err_t esp_config_storage_fs_write(void *ctx, esp_config_slot_t slot, 
         return ESP_FAIL;
     }
     size_t w = fwrite(buf, 1, len, f);
+    /* Flush explicitly before fclose(): picolibc's fclose() discards fflush() errors and returns close()'s 0. */
+    int fl = fflush(f);
     int fe = ferror(f);
     /* Buffered tail data is flushed by fclose(): its failure (e.g. disk full) means a truncated tmp file */
     int ce = fclose(f);
-    if (fe != 0 || ce != 0 || w != len) {
+    if (fl != 0 || fe != 0 || ce != 0 || w != len) {
         (void)unlink(tmp);
         heap_caps_free(tmp);
         return ESP_FAIL;

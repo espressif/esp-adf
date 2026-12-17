@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.0.0-beta2
+
+### Bug Fixes
+
+- Hold the DOA input until `esp_gmf_cache` has consumed it. Return truncate while that payload is still referenced so the jobs before DOA do not overwrite it, and release it only when the cache asks for the next chunk
+- Add `afe.afe_type` so the compact AFE stays speech recognition unless the caller selects voice communication or full duplex. On a VC or FD AFE, an SR low-cost or high-performance AEC mode is promoted to the matching VoIP or FD mode. Raise the AFE feed and fetch task stacks to 8 KB for VC and FD AFE types and VoIP/FD AEC modes
+- Remove redundant AFE suspend before `esp_gmf_pipeline_stop()` and stabilize AI capture unit test task cleanup and read pacing
+
 ## v1.0.0-beta1
 
 ### Bug Fixes

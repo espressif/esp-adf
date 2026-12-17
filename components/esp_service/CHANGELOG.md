@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.0.0-beta3
+
+### Changes
+
+- Add ESP32-P4 and ESP32-S31 support for the `mock_services` example
+
 ## v1.0.0-beta2
 
 ### Changes

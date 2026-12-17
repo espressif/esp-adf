@@ -8,7 +8,7 @@ from pytest_embedded_idf.utils import idf_parametrize
 
 
 @pytest.mark.generic
-@idf_parametrize('target', ['esp32s3'], indirect=['target'])
+@idf_parametrize('target', ['esp32s3', 'esp32p4', 'esp32s31'], indirect=['target'])
 def test_esp_config_manager_simple_example(dut: IdfDut) -> None:
     dut.expect(r'Storage backend: NVS \(3 config groups\)', timeout=60)
     dut.expect(r'\[TEST\] g0\.packed_layout PASS', timeout=60)

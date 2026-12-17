@@ -5,320 +5,591 @@ EXAMPLES:
         - ESP32_S3_KORVO2_V3: v5.5-${LATEST_IDF_VERSION}
       esp32p4:
         - ESP32_P4_FUNCTION_EV: v5.5-${LATEST_IDF_VERSION}
+      esp32s31:
+        - ESP32_S31_KORVO_1: v6.1-${LATEST_IDF_VERSION}
   - app_dir: adf_examples/ai_agent/esp_llm_coze_agent_app
     board:
       esp32s3:
         - ESP32_S3_KORVO2_V3: v5.5-${LATEST_IDF_VERSION}
       esp32p4:
         - ESP32_P4_FUNCTION_EV: v5.5-${LATEST_IDF_VERSION}
+      esp32s31:
+        - ESP32_S31_KORVO_1: v6.1-${LATEST_IDF_VERSION}
   - app_dir: adf_examples/ai_agent/esp_llm_tongyi_agent_app
     board:
       esp32s3:
         - ESP32_S3_KORVO2_V3: v5.5-${LATEST_IDF_VERSION}
       esp32p4:
         - ESP32_P4_FUNCTION_EV: v5.5-${LATEST_IDF_VERSION}
+      esp32s31:
+        - ESP32_S31_KORVO_1: v6.1-${LATEST_IDF_VERSION}
   - app_dir: adf_examples/ai_agent/esp_llm_volc_agent_app
     board:
       esp32s3:
         - ESP32_S3_KORVO2_V3: v5.5-${LATEST_IDF_VERSION}
       esp32p4:
         - ESP32_P4_FUNCTION_EV: v5.5-${LATEST_IDF_VERSION}
+      esp32s31:
+        - ESP32_S31_KORVO_1: v6.1-${LATEST_IDF_VERSION}
   - app_dir: adf_examples/ai_agent/esp_llm_xiaozhi_agent_app
     board:
       esp32s3:
         - ESP32_S3_KORVO2_V3: v5.5-${LATEST_IDF_VERSION}
       esp32p4:
         - ESP32_P4_FUNCTION_EV: v5.5-${LATEST_IDF_VERSION}
+      esp32s31:
+        - ESP32_S31_KORVO_1: v6.1-${LATEST_IDF_VERSION}
   - app_dir: adf_examples/ai_agent/esp_llm_xiaozhi_lite_app
     board:
       esp32c3:
         - ESP32_C3_LYRA_V2: v5.5-${LATEST_IDF_VERSION}
+      esp32s3:
+        - ESP32_S3_KORVO2_V3: v5.5-${LATEST_IDF_VERSION}
+      esp32p4:
+        - ESP32_P4_FUNCTION_EV: v5.5-${LATEST_IDF_VERSION}
+      esp32s31:
+        - ESP32_S31_KORVO_1: v6.1-${LATEST_IDF_VERSION}
   - app_dir: adf_examples/checks/esp_audio_analyzer_app
     board:
       esp32s3:
         - ESP32_S3_KORVO2_V3: v5.5-${LATEST_IDF_VERSION}
+      esp32p4:
+        - ESP32_P4_FUNCTION_EV: v5.5-${LATEST_IDF_VERSION}
+      esp32s31:
+        - ESP32_S31_KORVO_1: v6.1-${LATEST_IDF_VERSION}
   - app_dir: adf_examples/services_hub
     board:
       esp32s3:
         - ESP32_S3_KORVO2_V3: v5.5-${LATEST_IDF_VERSION}
+      esp32p4:
+        - ESP32_P4_FUNCTION_EV: v5.5-${LATEST_IDF_VERSION}
+      esp32s31:
+        - ESP32_S31_KORVO_1: v6.1-${LATEST_IDF_VERSION}
   - app_dir: adf_examples/player/music_player
     board:
       esp32p4:
         - ESP32_P4_FUNCTION_EV: v5.5-${LATEST_IDF_VERSION}
+      esp32s31:
+        - ESP32_S31_KORVO_1: v6.1-${LATEST_IDF_VERSION}
   - app_dir: adf_examples/recorder/av_record_live_display
     board:
       esp32s3:
         - ESP32_S3_KORVO2_V3: v5.5-${LATEST_IDF_VERSION}
       esp32p4:
         - ESP32_P4_FUNCTION_EV: v5.5-${LATEST_IDF_VERSION}
+      esp32s31:
+        - ESP32_S31_KORVO_1: v6.1-${LATEST_IDF_VERSION}
   - app_dir: adf_examples/system/audio_power_save
     board:
       esp32s3:
         - ESP32_S3_KORVO2_V3: v5.5-${LATEST_IDF_VERSION}
+      esp32s31:
+        - ESP32_S31_KORVO_1: v6.1-${LATEST_IDF_VERSION}
   - app_dir: adf_examples/vision/led_vision
     board:
       esp32s3:
         - ESP32_S3_KORVO2_V3: v5.5.3-${LATEST_IDF_VERSION}
+      esp32s31:
+        - ESP32_S31_KORVO_1: v6.1-${LATEST_IDF_VERSION}
   - app_dir: adf_examples/protocols/rtsp_push
     board:
       esp32s3:
         - ESP32_S3_KORVO2_V3: v5.5-${LATEST_IDF_VERSION}
       esp32p4:
         - ESP32_P4_FUNCTION_EV: v5.5-${LATEST_IDF_VERSION}
+      esp32s31:
+        - ESP32_S31_KORVO_1: v6.1-${LATEST_IDF_VERSION}
   - app_dir: adf_examples/protocols/rtsp_cli
     board:
       esp32s3:
         - ESP32_S3_KORVO2_V3: v5.5-${LATEST_IDF_VERSION}
       esp32p4:
         - ESP32_P4_FUNCTION_EV: v5.5-${LATEST_IDF_VERSION}
+      esp32s31:
+        - ESP32_S31_KORVO_1: v6.1-${LATEST_IDF_VERSION}
   - app_dir: adf_examples/protocols/rtmp_cli
     board:
       esp32s3:
         - ESP32_S3_KORVO2_V3: v5.5-${LATEST_IDF_VERSION}
       esp32p4:
         - ESP32_P4_FUNCTION_EV: v5.5-${LATEST_IDF_VERSION}
+      esp32s31:
+        - ESP32_S31_KORVO_1: v6.1-${LATEST_IDF_VERSION}
   - app_dir: adf_examples/protocols/sip_cli
     board:
       esp32s3:
         - ESP32_S3_KORVO2_V3: v5.5-${LATEST_IDF_VERSION}
       esp32p4:
         - ESP32_P4_FUNCTION_EV: v5.5-${LATEST_IDF_VERSION}
+      esp32s31:
+        - ESP32_S31_KORVO_1: v6.1-${LATEST_IDF_VERSION}
   - app_dir: adf_examples/player/play_music_control
     board:
       esp32:
         - ESP_LYRAT_MINI_V1_1: v5.5-${LATEST_IDF_VERSION}
-      esp32p4:
-        - ESP32_P4_FUNCTION_EV: v5.5-${LATEST_IDF_VERSION}
       esp32s3:
         - ESP32_S3_KORVO2_V3: v5.5-${LATEST_IDF_VERSION}
+      esp32p4:
+        - ESP32_P4_FUNCTION_EV: v5.5-${LATEST_IDF_VERSION}
+      esp32s31:
+        - ESP32_S31_KORVO_1: v6.1-${LATEST_IDF_VERSION}
   - app_dir: components/adf_event_hub/examples
     board:
       esp32s3:
         - ESP32_S3_KORVO2_V3: v5.5-${LATEST_IDF_VERSION}
+      esp32p4:
+        - ESP32_P4_FUNCTION_EV: v5.5-${LATEST_IDF_VERSION}
+      esp32s31:
+        - ESP32_S31_KORVO_1: v6.1-${LATEST_IDF_VERSION}
   - app_dir: components/esp_button_service/examples/button_svc_example
     board:
       esp32s3:
         - ESP32_S3_KORVO2_V3: v5.5-${LATEST_IDF_VERSION}
+      esp32p4:
+        - ESP32_P4_FUNCTION_EV: v5.5-${LATEST_IDF_VERSION}
+      esp32s31:
+        - ESP32_S31_KORVO_1: v6.1-${LATEST_IDF_VERSION}
   - app_dir: components/esp_cli_service/examples
     board:
       esp32s3:
         - ESP32_S3_KORVO2_V3: v5.5-${LATEST_IDF_VERSION}
+      esp32p4:
+        - ESP32_P4_FUNCTION_EV: v5.5-${LATEST_IDF_VERSION}
+      esp32s31:
+        - ESP32_S31_KORVO_1: v6.1-${LATEST_IDF_VERSION}
+  - app_dir: components/esp_config_manager/examples/config_manager_example
+    board:
+      esp32s3:
+        - ESP32_S3_KORVO2_V3: v5.5-${LATEST_IDF_VERSION}
+      esp32p4:
+        - ESP32_P4_FUNCTION_EV: v5.5-${LATEST_IDF_VERSION}
+      esp32s31:
+        - ESP32_S31_KORVO_1: v6.1-${LATEST_IDF_VERSION}
   - app_dir: components/esp_ota_service/examples/ota_ble
     board:
       esp32s3:
         - ESP32_S3_KORVO2_V3: v5.5-${LATEST_IDF_VERSION}
+      esp32s31:
+        - ESP32_S31_KORVO_1: v6.1-${LATEST_IDF_VERSION}
   - app_dir: components/esp_ota_service/examples/ota_fs
     board:
       esp32s3:
         - ESP32_S3_KORVO2_V3: v5.5-${LATEST_IDF_VERSION}
+      esp32p4:
+        - ESP32_P4_FUNCTION_EV: v5.5-${LATEST_IDF_VERSION}
+      esp32s31:
+        - ESP32_S31_KORVO_1: v6.1-${LATEST_IDF_VERSION}
   - app_dir: components/esp_ota_service/examples/ota_http
     board:
       esp32s3:
         - ESP32_S3_KORVO2_V3: v5.5-${LATEST_IDF_VERSION}
+      esp32p4:
+        - ESP32_P4_FUNCTION_EV: v5.5-${LATEST_IDF_VERSION}
+      esp32s31:
+        - ESP32_S31_KORVO_1: v6.1-${LATEST_IDF_VERSION}
   - app_dir: components/esp_service/examples/mock_services
     board:
       esp32s3:
         - ESP32_S3_KORVO2_V3: v5.5-${LATEST_IDF_VERSION}
-  - app_dir: components/esp_playlist/examples/playlist_benchmark
-    board:
       esp32p4:
         - ESP32_P4_FUNCTION_EV: v5.5-${LATEST_IDF_VERSION}
+      esp32s31:
+        - ESP32_S31_KORVO_1: v6.1-${LATEST_IDF_VERSION}
+  - app_dir: components/esp_playlist/examples/playlist_benchmark
+    board:
       esp32s3:
         - ESP32_S3_KORVO2_V3: v5.5-${LATEST_IDF_VERSION}
+      esp32p4:
+        - ESP32_P4_FUNCTION_EV: v5.5-${LATEST_IDF_VERSION}
+      esp32s31:
+        - ESP32_S31_KORVO_1: v6.1-${LATEST_IDF_VERSION}
   - app_dir: components/esp_wifi_service/examples/wifi_service_example
     board:
       esp32:
         - ESP_LYRAT_MINI_V1_1: v5.5-${LATEST_IDF_VERSION}
       esp32s3:
         - ESP32_S3_KORVO2_V3: v5.5-${LATEST_IDF_VERSION}
+      esp32p4:
+        - ESP32_P4_FUNCTION_EV: v5.5-${LATEST_IDF_VERSION}
+      esp32s31:
+        - ESP32_S31_KORVO_1: v6.1-${LATEST_IDF_VERSION}
   - app_dir: components/esp_audio_capture_service/examples/audio_capture
     board:
       esp32s3:
         - ESP32_S3_KORVO2_V3: v5.5-${LATEST_IDF_VERSION}
+      esp32p4:
+        - ESP32_P4_FUNCTION_EV: v5.5-${LATEST_IDF_VERSION}
+      esp32s31:
+        - ESP32_S31_KORVO_1: v6.1-${LATEST_IDF_VERSION}
   - app_dir: components/esp_video_capture_service/examples/video_capture
     board:
       esp32s3:
         - ESP32_S3_KORVO2_V3: v5.5-${LATEST_IDF_VERSION}
+      esp32p4:
+        - ESP32_P4_FUNCTION_EV: v5.5-${LATEST_IDF_VERSION}
+      esp32s31:
+        - ESP32_S31_KORVO_1: v6.1-${LATEST_IDF_VERSION}
+  - app_dir: components/esp_live_photo/examples/live_photo_capture
+    board:
+      esp32s3:
+        - ESP32_S3_KORVO2_V3: v5.5-${LATEST_IDF_VERSION}
+      esp32p4:
+        - ESP32_P4_FUNCTION_EV: v5.5-${LATEST_IDF_VERSION}
+      esp32s31:
+        - ESP32_S31_KORVO_1: v6.1-${LATEST_IDF_VERSION}
   - app_dir: components/esp_audio_player_service/examples/audio_player_mix_cli_example
     board:
       esp32s3:
         - ESP32_S3_KORVO2_V3: v5.5-${LATEST_IDF_VERSION}
       esp32p4:
         - ESP32_P4_FUNCTION_EV: v5.5-${LATEST_IDF_VERSION}
+      esp32s31:
+        - ESP32_S31_KORVO_1: v6.1-${LATEST_IDF_VERSION}
   - app_dir: components/esp_audio_player_service/examples/audio_player_mcp_example
     board:
       esp32s3:
         - ESP32_S3_KORVO2_V3: v5.5-${LATEST_IDF_VERSION}
       esp32p4:
         - ESP32_P4_FUNCTION_EV: v5.5-${LATEST_IDF_VERSION}
+      esp32s31:
+        - ESP32_S31_KORVO_1: v6.1-${LATEST_IDF_VERSION}
   - app_dir: components/esp_video_player_service/examples/video_player_mix_cli_example
     board:
       esp32s3:
         - ESP32_S3_KORVO2_V3: v5.5-${LATEST_IDF_VERSION}
       esp32p4:
         - ESP32_P4_FUNCTION_EV: v5.5-${LATEST_IDF_VERSION}
+      esp32s31:
+        - ESP32_S31_KORVO_1: v6.1-${LATEST_IDF_VERSION}
   - app_dir: components/esp_rtmp_service/examples/rtmp_service
     board:
       esp32s3:
         - ESP32_S3_KORVO2_V3: v5.5-${LATEST_IDF_VERSION}
+      esp32p4:
+        - ESP32_P4_FUNCTION_EV: v5.5-${LATEST_IDF_VERSION}
+      esp32s31:
+        - ESP32_S31_KORVO_1: v6.1-${LATEST_IDF_VERSION}
   - app_dir: components/esp_rtsp_service/examples/rtsp_service
     board:
       esp32s3:
         - ESP32_S3_KORVO2_V3: v5.5-${LATEST_IDF_VERSION}
+      esp32p4:
+        - ESP32_P4_FUNCTION_EV: v5.5-${LATEST_IDF_VERSION}
+      esp32s31:
+        - ESP32_S31_KORVO_1: v6.1-${LATEST_IDF_VERSION}
   - app_dir: components/esp_extractor_service/examples/extractor_service
     board:
       esp32s3:
         - ESP32_S3_KORVO2_V3: v5.5-${LATEST_IDF_VERSION}
+      esp32p4:
+        - ESP32_P4_FUNCTION_EV: v5.5-${LATEST_IDF_VERSION}
+      esp32s31:
+        - ESP32_S31_KORVO_1: v6.1-${LATEST_IDF_VERSION}
   - app_dir: components/esp_muxer_service/examples/muxer_service
     board:
       esp32s3:
         - ESP32_S3_KORVO2_V3: v5.5-${LATEST_IDF_VERSION}
+      esp32p4:
+        - ESP32_P4_FUNCTION_EV: v5.5-${LATEST_IDF_VERSION}
+      esp32s31:
+        - ESP32_S31_KORVO_1: v6.1-${LATEST_IDF_VERSION}
   - app_dir: components/esp_sip_service/examples/sip_service
     board:
       esp32s3:
         - ESP32_S3_KORVO2_V3: v5.5-${LATEST_IDF_VERSION}
+      esp32p4:
+        - ESP32_P4_FUNCTION_EV: v5.5-${LATEST_IDF_VERSION}
+      esp32s31:
+        - ESP32_S31_KORVO_1: v6.1-${LATEST_IDF_VERSION}
   - app_dir: components/esp_compact_font/examples/font_benchmark
     board:
       esp32s3:
         - ESP32_S3_KORVO2_V3: v5.5-${LATEST_IDF_VERSION}
+      esp32p4:
+        - ESP32_P4_FUNCTION_EV: v5.5-${LATEST_IDF_VERSION}
+      esp32s31:
+        - ESP32_S31_KORVO_1: v6.1-${LATEST_IDF_VERSION}
   - app_dir: components/esp_bt_hub/examples/bt_hub
     board:
       esp32:
         - ESP_LYRAT_MINI_V1_1: v5.5-${LATEST_IDF_VERSION}
       esp32s3:
         - ESP32_S3_KORVO2_V3: v5.5-${LATEST_IDF_VERSION}
+      esp32s31:
+        - ESP32_S31_KORVO_1: v6.1-${LATEST_IDF_VERSION}
   - app_dir: components/esp_bt_pan/examples/bt_pan
     board:
       esp32:
         - ESP_LYRAT_MINI_V1_1: ">=6.2"
+      esp32s31:
+        - ESP32_S31_KORVO_1: ">=6.2"
+  - app_dir: components/esp_bt_service/examples/bt_audio_sink
+    board:
+      esp32s31:
+        - ESP32_S31_KORVO_1: v6.1-${LATEST_IDF_VERSION}
+  - app_dir: components/esp_bt_service/examples/bt_audio_source
+    board:
+      esp32s31:
+        - ESP32_S31_KORVO_1: v6.1-${LATEST_IDF_VERSION}
+  - app_dir: components/esp_bt_service/examples/bt_pan
+    board:
+      esp32s31:
+        - ESP32_S31_KORVO_1: ">=6.2"
   - app_dir: components/esp_llm_xiaozhi/examples/xiaozhi_voice_chat
     board:
       esp32s3:
         - ESP32_S3_KORVO2_V3: v5.5-${LATEST_IDF_VERSION}
       esp32p4:
         - ESP32_P4_FUNCTION_EV: v5.5-${LATEST_IDF_VERSION}
+      esp32s31:
+        - ESP32_S31_KORVO_1: v6.1-${LATEST_IDF_VERSION}
 
 TEST_APPS:
   - app_dir: components/esp_codec_dev/test_apps/codec_dev_test
     board:
       esp32s3:
-        - ESP32_S3_KORVO2_V3: v5.4-${LATEST_IDF_VERSION}
+        - ESP32_S3_KORVO2_V3: v5.5-${LATEST_IDF_VERSION}
   - app_dir: components/esp_coze/test_apps
     board:
       esp32s3:
         - ESP32_S3_KORVO2_V3: v5.5-${LATEST_IDF_VERSION}
+      esp32p4:
+        - ESP32_P4_FUNCTION_EV: v5.5-${LATEST_IDF_VERSION}
+      esp32s31:
+        - ESP32_S31_KORVO_1: v6.1-${LATEST_IDF_VERSION}
   - app_dir: components/adf_event_hub/test_apps
     board:
       esp32s3:
         - ESP32_S3_KORVO2_V3: v5.5-${LATEST_IDF_VERSION}
+      esp32p4:
+        - ESP32_P4_FUNCTION_EV: v5.5-${LATEST_IDF_VERSION}
+      esp32s31:
+        - ESP32_S31_KORVO_1: v6.1-${LATEST_IDF_VERSION}
+  - app_dir: components/esp_config_manager/test_apps/config_manager_test
+    board:
+      esp32s3:
+        - ESP32_S3_KORVO2_V3: v5.5-${LATEST_IDF_VERSION}
+      esp32p4:
+        - ESP32_P4_FUNCTION_EV: v5.5-${LATEST_IDF_VERSION}
+      esp32s31:
+        - ESP32_S31_KORVO_1: v6.1-${LATEST_IDF_VERSION}
   - app_dir: components/esp_ota_service/test_apps
     board:
       esp32s3:
         - ESP32_S3_KORVO2_V3: v5.5-${LATEST_IDF_VERSION}
+      esp32p4:
+        - ESP32_P4_FUNCTION_EV: v5.5-${LATEST_IDF_VERSION}
+      esp32s31:
+        - ESP32_S31_KORVO_1: v6.1-${LATEST_IDF_VERSION}
   - app_dir: components/esp_service/test_apps
     board:
       esp32s3:
         - ESP32_S3_KORVO2_V3: v5.5-${LATEST_IDF_VERSION}
+      esp32p4:
+        - ESP32_P4_FUNCTION_EV: v5.5-${LATEST_IDF_VERSION}
+      esp32s31:
+        - ESP32_S31_KORVO_1: v6.1-${LATEST_IDF_VERSION}
   - app_dir: components/esp_playlist/test_apps
     board:
       esp32s3:
         - ESP32_S3_KORVO2_V3: v5.5-${LATEST_IDF_VERSION}
       esp32p4:
         - ESP32_P4_FUNCTION_EV: v5.5-${LATEST_IDF_VERSION}
+      esp32s31:
+        - ESP32_S31_KORVO_1: v6.1-${LATEST_IDF_VERSION}
   - app_dir: components/esp_wifi_service/test_apps
     board:
       esp32:
         - ESP_LYRAT_MINI_V1_1: v5.5-${LATEST_IDF_VERSION}
       esp32s3:
         - ESP32_S3_KORVO2_V3: v5.5-${LATEST_IDF_VERSION}
+      esp32p4:
+        - ESP32_P4_FUNCTION_EV: v5.5-${LATEST_IDF_VERSION}
+      esp32s31:
+        - ESP32_S31_KORVO_1: v6.1-${LATEST_IDF_VERSION}
   - app_dir: components/esp_media_service/test_apps
     board:
       esp32s3:
         - ESP32_S3_KORVO2_V3: v5.5-${LATEST_IDF_VERSION}
+      esp32p4:
+        - ESP32_P4_FUNCTION_EV: v5.5-${LATEST_IDF_VERSION}
+      esp32s31:
+        - ESP32_S31_KORVO_1: v6.1-${LATEST_IDF_VERSION}
   - app_dir: components/esp_capture_service/test_apps
     board:
       esp32s3:
         - ESP32_S3_KORVO2_V3: v5.5-${LATEST_IDF_VERSION}
+      esp32p4:
+        - ESP32_P4_FUNCTION_EV: v5.5-${LATEST_IDF_VERSION}
+      esp32s31:
+        - ESP32_S31_KORVO_1: v6.1-${LATEST_IDF_VERSION}
   - app_dir: components/esp_player_service/test_apps
     board:
       esp32s3:
         - ESP32_S3_KORVO2_V3: v5.5-${LATEST_IDF_VERSION}
       esp32p4:
         - ESP32_P4_FUNCTION_EV: v5.5-${LATEST_IDF_VERSION}
+      esp32s31:
+        - ESP32_S31_KORVO_1: v6.1-${LATEST_IDF_VERSION}
   - app_dir: components/esp_audio_capture_service/test_apps
     board:
       esp32s3:
         - ESP32_S3_KORVO2_V3: v5.5-${LATEST_IDF_VERSION}
+      esp32p4:
+        - ESP32_P4_FUNCTION_EV: v5.5-${LATEST_IDF_VERSION}
+      esp32s31:
+        - ESP32_S31_KORVO_1: v6.1-${LATEST_IDF_VERSION}
   - app_dir: components/esp_video_capture_service/test_apps
     board:
       esp32s3:
         - ESP32_S3_KORVO2_V3: v5.5-${LATEST_IDF_VERSION}
+      esp32p4:
+        - ESP32_P4_FUNCTION_EV: v5.5-${LATEST_IDF_VERSION}
+      esp32s31:
+        - ESP32_S31_KORVO_1: v6.1-${LATEST_IDF_VERSION}
   - app_dir: components/esp_live_photo/test_apps
     board:
       esp32s3:
         - ESP32_S3_KORVO2_V3: v5.5-${LATEST_IDF_VERSION}
+      esp32p4:
+        - ESP32_P4_FUNCTION_EV: v5.5-${LATEST_IDF_VERSION}
+      esp32s31:
+        - ESP32_S31_KORVO_1: v6.1-${LATEST_IDF_VERSION}
   - app_dir: components/esp_audio_player_service/test_apps
     board:
       esp32s3:
         - ESP32_S3_KORVO2_V3: v5.5-${LATEST_IDF_VERSION}
       esp32p4:
         - ESP32_P4_FUNCTION_EV: v5.5-${LATEST_IDF_VERSION}
+      esp32s31:
+        - ESP32_S31_KORVO_1: v6.1-${LATEST_IDF_VERSION}
   - app_dir: components/esp_video_player_service/test_apps
     board:
       esp32s3:
         - ESP32_S3_KORVO2_V3: v5.5-${LATEST_IDF_VERSION}
       esp32p4:
         - ESP32_P4_FUNCTION_EV: v5.5-${LATEST_IDF_VERSION}
+      esp32s31:
+        - ESP32_S31_KORVO_1: v6.1-${LATEST_IDF_VERSION}
   - app_dir: components/esp_rtmp_service/test_apps
     board:
       esp32s3:
         - ESP32_S3_KORVO2_V3: v5.5-${LATEST_IDF_VERSION}
+      esp32p4:
+        - ESP32_P4_FUNCTION_EV: v5.5-${LATEST_IDF_VERSION}
+      esp32s31:
+        - ESP32_S31_KORVO_1: v6.1-${LATEST_IDF_VERSION}
   - app_dir: components/esp_rtsp_service/test_apps
     board:
       esp32s3:
         - ESP32_S3_KORVO2_V3: v5.5-${LATEST_IDF_VERSION}
+      esp32p4:
+        - ESP32_P4_FUNCTION_EV: v5.5-${LATEST_IDF_VERSION}
+      esp32s31:
+        - ESP32_S31_KORVO_1: v6.1-${LATEST_IDF_VERSION}
   - app_dir: components/esp_extractor_service/test_apps
     board:
       esp32s3:
         - ESP32_S3_KORVO2_V3: v5.5-${LATEST_IDF_VERSION}
+      esp32p4:
+        - ESP32_P4_FUNCTION_EV: v5.5-${LATEST_IDF_VERSION}
+      esp32s31:
+        - ESP32_S31_KORVO_1: v6.1-${LATEST_IDF_VERSION}
   - app_dir: components/esp_muxer_service/test_apps
     board:
       esp32s3:
         - ESP32_S3_KORVO2_V3: v5.5-${LATEST_IDF_VERSION}
+      esp32p4:
+        - ESP32_P4_FUNCTION_EV: v5.5-${LATEST_IDF_VERSION}
+      esp32s31:
+        - ESP32_S31_KORVO_1: v6.1-${LATEST_IDF_VERSION}
   - app_dir: components/esp_sip_service/test_apps
     board:
       esp32s3:
         - ESP32_S3_KORVO2_V3: v5.5-${LATEST_IDF_VERSION}
+      esp32p4:
+        - ESP32_P4_FUNCTION_EV: v5.5-${LATEST_IDF_VERSION}
+      esp32s31:
+        - ESP32_S31_KORVO_1: v6.1-${LATEST_IDF_VERSION}
   - app_dir: components/esp_compact_font/test_apps
     board:
       esp32s3:
         - ESP32_S3_KORVO2_V3: v5.5-${LATEST_IDF_VERSION}
       esp32p4:
         - ESP32_P4_FUNCTION_EV: v5.5-${LATEST_IDF_VERSION}
+      esp32s31:
+        - ESP32_S31_KORVO_1: v6.1-${LATEST_IDF_VERSION}
   - app_dir: components/esp_bt_hub/test_apps/esp_bt_hub_test_bluedroid
     board:
       esp32:
         - ESP_LYRAT_MINI_V1_1: v5.5-${LATEST_IDF_VERSION}
       esp32s3:
         - ESP32_S3_KORVO2_V3: v5.5-${LATEST_IDF_VERSION}
+      esp32s31:
+        - ESP32_S31_KORVO_1: v6.1-${LATEST_IDF_VERSION}
   - app_dir: components/esp_bt_hub/test_apps/esp_bt_hub_test_nimble
     board:
       esp32s3:
         - ESP32_S3_KORVO2_V3: v5.5-${LATEST_IDF_VERSION}
+      esp32s31:
+        - ESP32_S31_KORVO_1: v6.1-${LATEST_IDF_VERSION}
   - app_dir: components/esp_bt_pan/test_apps/esp_bt_pan_test
     board:
       esp32:
         - ESP_LYRAT_MINI_V1_1: ">=6.2"
+      esp32s31:
+        - ESP32_S31_KORVO_1: ">=6.2"
+  - app_dir: components/esp_bt_service/test_apps
+    board:
+      esp32s3:
+        - ESP32_S3_KORVO2_V3: v5.5-${LATEST_IDF_VERSION}
+      esp32s31:
+        - ESP32_S31_KORVO_1: v6.1-${LATEST_IDF_VERSION}
   - app_dir: components/esp_lite_audio_service/test_apps
     board:
       esp32s3:
         - ESP32_S3_KORVO2_V3: v5.5-${LATEST_IDF_VERSION}
       esp32p4:
         - ESP32_P4_FUNCTION_EV: v5.5-${LATEST_IDF_VERSION}
+      esp32s31:
+        - ESP32_S31_KORVO_1: v6.1-${LATEST_IDF_VERSION}
+  - app_dir: components/esp_llm_service/test_apps
+    board:
+      esp32s3:
+        - ESP32_S3_KORVO2_V3: v5.5-${LATEST_IDF_VERSION}
+      esp32p4:
+        - ESP32_P4_FUNCTION_EV: v5.5-${LATEST_IDF_VERSION}
+      esp32s31:
+        - ESP32_S31_KORVO_1: v6.1-${LATEST_IDF_VERSION}
+  - app_dir: components/esp_llm_baidu/test_apps
+    board:
+      esp32s3:
+        - ESP32_S3_KORVO2_V3: v5.5-${LATEST_IDF_VERSION}
+      esp32p4:
+        - ESP32_P4_FUNCTION_EV: v5.5-${LATEST_IDF_VERSION}
+      esp32s31:
+        - ESP32_S31_KORVO_1: v6.1-${LATEST_IDF_VERSION}
+  - app_dir: components/esp_llm_tongyi/test_apps
+    board:
+      esp32s3:
+        - ESP32_S3_KORVO2_V3: v5.5-${LATEST_IDF_VERSION}
+      esp32p4:
+        - ESP32_P4_FUNCTION_EV: v5.5-${LATEST_IDF_VERSION}
+      esp32s31:
+        - ESP32_S31_KORVO_1: v6.1-${LATEST_IDF_VERSION}
+  - app_dir: components/esp_llm_tongyi/components/esp_tongyi/test_apps
+    board:
+      esp32s3:
+        - ESP32_S3_KORVO2_V3: v5.5-${LATEST_IDF_VERSION}
+      esp32p4:
+        - ESP32_P4_FUNCTION_EV: v5.5-${LATEST_IDF_VERSION}
+      esp32s31:
+        - ESP32_S31_KORVO_1: v6.1-${LATEST_IDF_VERSION}
   - app_dir: components/esp_llm_xiaozhi/test_apps
     board:
       esp32s3:
         - ESP32_S3_KORVO2_V3: v5.5-${LATEST_IDF_VERSION}
       esp32p4:
         - ESP32_P4_FUNCTION_EV: v5.5-${LATEST_IDF_VERSION}
-
+      esp32s31:
+        - ESP32_S31_KORVO_1: v6.1-${LATEST_IDF_VERSION}

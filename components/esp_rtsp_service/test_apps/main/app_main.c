@@ -21,7 +21,12 @@ static const char *TAG = "APP_MAIN";
 #define ARRAY_SIZE(a)           (sizeof(a) / sizeof((a)[0]))
 #define MAX_LEAK_TRACE_RECORDS  600
 
+/* P4 esp_hosted + loopback retains ~69 KB across loopback setup/teardown. */
+#if CONFIG_IDF_TARGET_ESP32P4
+#define TEST_MEMORY_LEAK_THRESHOLD  81920
+#else
 #define TEST_MEMORY_LEAK_THRESHOLD  40960
+#endif  /* CONFIG_IDF_TARGET_ESP32P4 */
 
 extern void esp_rtsp_service_ut_force_link(void);
 

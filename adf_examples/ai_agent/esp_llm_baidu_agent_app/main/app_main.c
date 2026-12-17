@@ -22,10 +22,11 @@
 
 #include "app_agent.h"
 
-#define APP_WIFI_PROFILE_COUNT     1
-#define APP_WIFI_PROFILE_PRIORITY  5
-#define APP_AGENT_DESTROY_TRIES    5
-#define APP_AGENT_DESTROY_DELAY_MS 200
+#define APP_WIFI_PROFILE_COUNT      1
+#define APP_WIFI_PROFILE_PRIORITY   5
+#define APP_WIFI_CONNECT_ATTEMPTS   3
+#define APP_AGENT_DESTROY_TRIES     5
+#define APP_AGENT_DESTROY_DELAY_MS  200
 
 static const char *TAG = "APP_MAIN";
 
@@ -117,15 +118,19 @@ static esp_err_t app_network_start(app_network_t *network)
     char ssid[] = CONFIG_BAIDU_WIFI_SSID;
     char password[] = CONFIG_BAIDU_WIFI_PASSWORD;
     uint32_t wait_sec = CONFIG_BAIDU_WIFI_CONNECT_TIMEOUT_MS / 1000;
-    ret = esp_wifi_service_request_connect(network->wifi, ssid, password,
-                                           (uint8_t)APP_WIFI_PROFILE_PRIORITY, wait_sec);
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "Connect Wi-Fi failed: %s", esp_err_to_name(ret));
-        goto fail;
+    for (int attempt = 1; attempt <= APP_WIFI_CONNECT_ATTEMPTS; attempt++) {
+        ESP_LOGI(TAG, "Connecting to Wi-Fi SSID:%s (attempt %d/%d)", ssid, attempt, APP_WIFI_CONNECT_ATTEMPTS);
+        ret = esp_wifi_service_request_connect(network->wifi, ssid, password,
+                                               (uint8_t)APP_WIFI_PROFILE_PRIORITY, wait_sec);
+        if (ret == ESP_OK) {
+            ESP_LOGI(TAG, "Start 'network': Wi-Fi connected");
+            return ESP_OK;
+        }
+        ESP_LOGW(TAG, "Connect Wi-Fi attempt %d/%d failed: %s",
+                 attempt, APP_WIFI_CONNECT_ATTEMPTS, esp_err_to_name(ret));
     }
-
-    ESP_LOGI(TAG, "Start 'network': Wi-Fi connected");
-    return ESP_OK;
+    ESP_LOGE(TAG, "Connect Wi-Fi failed: %s", esp_err_to_name(ret));
+    goto fail;
 
 fail:
     {

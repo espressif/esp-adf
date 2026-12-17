@@ -21,6 +21,8 @@
 #include "esp_wifi_default.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
 
 #include "esp_wifi_service_profile_mgr.h"
 #include "esp_wifi_service_prov.h"
@@ -54,6 +56,10 @@ static const char *TAG = "WIFI_PROV_NET";
 #define NET_PROV_BIT_CRED_FAIL      BIT4
 #define NET_PROV_BIT_END            BIT5
 #define NET_PROV_SM_RESET_DELAY_US  1000
+#define NET_PROV_EVT_STOP_SYNC      1
+#define NET_PROV_STOP_SYNC_WAIT_MS  5000
+
+ESP_EVENT_DEFINE_BASE(WIFI_PROV_NET_INTERNAL_EVENT);
 
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 4, 0)
 #define NET_PROV_SUPPORTS_KEEP_BLE_ON  1
@@ -85,6 +91,7 @@ typedef struct {
     bool                                      sec2_owned;         /*!< True when salt/verifier were generated
                                                                        and must be freed */
     EventGroupHandle_t                        events;             /*!< State-machine event bits */
+    SemaphoreHandle_t                         stop_sync_sem;      /*!< Sync stop_provisioning via sys_evt */
     esp_timer_handle_t                        reset_timer;        /*!< Rearm provisioning after a failed attempt */
     atomic_int                                running;            /*!< 1 while provisioning is active */
     bool                                      mgr_live;           /*!< Manager, IP handler and SoftAP netif
@@ -324,6 +331,51 @@ static void net_release_softap_netif(wifi_prov_network_t *prov)
     prov->ap_netif_owned = false;
 }
 
+static void net_stop_sync_handler(void *arg, esp_event_base_t base, int32_t id, void *data)
+{
+    (void)arg;
+    (void)base;
+    (void)id;
+    SemaphoreHandle_t *done = (SemaphoreHandle_t *)data;
+    network_prov_mgr_stop_provisioning();
+    if (done && *done) {
+        xSemaphoreGive(*done);
+    }
+}
+
+/* Upstream network_prov_mgr_stop_provisioning() holds prov_ctx_lock across
+ * esp_event_handler_unregister(), which inverts lock order with
+ * network_prov_mgr_event_handler_internal() running on sys_evt. Run it on
+ * sys_evt so both paths never execute concurrently. */
+static void net_stop_provisioning_serialized(wifi_prov_network_t *prov)
+{
+    TaskHandle_t sys_evt = xTaskGetHandle("sys_evt");
+    if (sys_evt == NULL || sys_evt == xTaskGetCurrentTaskHandle() || prov->stop_sync_sem == NULL) {
+        network_prov_mgr_stop_provisioning();
+        return;
+    }
+
+    esp_event_handler_instance_t inst = NULL;
+    if (esp_event_handler_instance_register(WIFI_PROV_NET_INTERNAL_EVENT, NET_PROV_EVT_STOP_SYNC,
+                                            net_stop_sync_handler, NULL, &inst) != ESP_OK) {
+        network_prov_mgr_stop_provisioning();
+        return;
+    }
+
+    (void)xSemaphoreTake(prov->stop_sync_sem, 0);
+    if (esp_event_post(WIFI_PROV_NET_INTERNAL_EVENT, NET_PROV_EVT_STOP_SYNC,
+                       &prov->stop_sync_sem, sizeof(prov->stop_sync_sem),
+                       pdMS_TO_TICKS(NET_PROV_STOP_SYNC_WAIT_MS)) == ESP_OK) {
+        while (xSemaphoreTake(prov->stop_sync_sem, pdMS_TO_TICKS(NET_PROV_STOP_SYNC_WAIT_MS)) != pdTRUE) {
+            ESP_LOGW(TAG, "Still waiting for network provisioning stop on sys_evt");
+        }
+    } else {
+        ESP_LOGW(TAG, "Post stop sync event failed, stopping network provisioning directly");
+        network_prov_mgr_stop_provisioning();
+    }
+    esp_event_handler_instance_unregister(WIFI_PROV_NET_INTERNAL_EVENT, NET_PROV_EVT_STOP_SYNC, inst);
+}
+
 static void net_release_runtime(wifi_prov_network_t *prov)
 {
     if (prov->reset_timer) {
@@ -332,7 +384,7 @@ static void net_release_runtime(wifi_prov_network_t *prov)
             ESP_LOGW(TAG, "Stop reset timer failed: %s", esp_err_to_name(stop_ret));
         }
     }
-    network_prov_mgr_stop_provisioning();
+    net_stop_provisioning_serialized(prov);
     network_prov_mgr_wait();
     esp_event_handler_unregister(IP_EVENT, IP_EVENT_STA_GOT_IP, net_ip_handler);
     network_prov_mgr_deinit();
@@ -525,8 +577,15 @@ esp_err_t esp_wifi_service_prov_network_create(const esp_wifi_service_prov_netwo
     }
 
     prov->events = xEventGroupCreate();
-    if (!prov->events) {
-        ESP_LOGE(TAG, "Create failed: event group allocation failed");
+    prov->stop_sync_sem = xSemaphoreCreateBinary();
+    if (!prov->events || !prov->stop_sync_sem) {
+        ESP_LOGE(TAG, "Create failed: synchronization primitive allocation failed");
+        if (prov->stop_sync_sem) {
+            vSemaphoreDelete(prov->stop_sync_sem);
+        }
+        if (prov->events) {
+            vEventGroupDelete(prov->events);
+        }
         if (prov->sec2_owned) {
             free(prov->sec2_salt);
             free(prov->sec2_verifier);
@@ -543,6 +602,7 @@ esp_err_t esp_wifi_service_prov_network_create(const esp_wifi_service_prov_netwo
     esp_err_t timer_ret = esp_timer_create(&timer_args, &prov->reset_timer);
     if (timer_ret != ESP_OK) {
         ESP_LOGE(TAG, "Create failed: reset timer: %s", esp_err_to_name(timer_ret));
+        vSemaphoreDelete(prov->stop_sync_sem);
         vEventGroupDelete(prov->events);
         if (prov->sec2_owned) {
             free(prov->sec2_salt);
@@ -561,6 +621,7 @@ esp_err_t esp_wifi_service_prov_network_create(const esp_wifi_service_prov_netwo
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Base init failed: %s", esp_err_to_name(ret));
         esp_timer_delete(prov->reset_timer);
+        vSemaphoreDelete(prov->stop_sync_sem);
         vEventGroupDelete(prov->events);
         if (prov->sec2_owned) {
             free(prov->sec2_salt);
@@ -604,6 +665,9 @@ esp_err_t esp_wifi_service_prov_network_destroy(esp_wifi_service_prov_t prov_han
     }
 
     esp_wifi_service_prov_deinit(&prov->base);
+    if (prov->stop_sync_sem) {
+        vSemaphoreDelete(prov->stop_sync_sem);
+    }
     if (prov->events) {
         vEventGroupDelete(prov->events);
     }

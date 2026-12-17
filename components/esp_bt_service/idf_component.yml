@@ -1,4 +1,4 @@
-version: "1.0.0-beta1"
+version: "1.0.0-beta2"
 description: >-
   Bluetooth service on the ADF service framework: one service that owns the
   Bluetooth host and runs the Bluetooth modules of a product. The audio module

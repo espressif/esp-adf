@@ -15,5 +15,6 @@ from pytest_embedded_idf.utils import idf_parametrize
 @pytest.mark.ADF_EXAMPLE_GENERIC
 def test_esp_bt_service_ut(dut: IdfDut) -> None:
     dut.expect(r'Running esp_bt_service unit tests', timeout=60)
-    dut.expect(r'\d+ Tests 0 Failures 0 Ignored', timeout=600)
+    res = dut.expect(r'(\d+) Tests (\d+) Failures (\d+) Ignored', timeout=240)
+    assert int(res.group(2)) == 0 and int(res.group(3)) == 0, f'Unity test failed: {res.group(0).decode()}'
     dut.expect(r'ESP_BT_SERVICE_UT_DONE', timeout=30)

@@ -2,17 +2,17 @@
 
 - [English Version](./README.md)
 
-- 常规示例：![alt text](../../../../docs/_static/level_regular.png "Regular Example") —— 把 `esp_bt_service` 作为音频发送端与 LE Audio 发起端/广播端运行，媒体场景发送 `/sdcard/media0.mp3`，通话场景使用板载麦克风和喇叭
+- 常规示例：![alt text](../../../../docs/_static/level_regular.png "Regular Example") —— 把 `esp_bt_service` 作为音频发送端与 LE Audio 发起端/广播端运行，媒体场景发送 `/sdcard/test.mp3`，通话场景使用板载麦克风和喇叭
 
 ## 示例简介
 
 - 本示例演示作为蓝牙音频发送端/主设备（Source / Initiator / Broadcaster）运行 `esp_bt_service`。在 ESP32-S31 默认 Bluedroid 双模配置下，**Classic Audio Source**（`A2DP_SRC`、`AVRC_CT`、`AVRC_TG`、`HFP_AG`）与 **LE Audio**（在 menuconfig 中选择 `TMAP UMS` 单播发起端或 `TMAP BMS` Auracast 广播发送端）会同时初始化；ESP32 运行 Classic Source；使用 `sdkconfig.defaults.esp32s31.nimble` 可切换为纯 NimBLE LE Audio 发送端。
 - 接收端示例请见 [`bt_audio_sink`](../bt_audio_sink/README_CN.md)；蓝牙 PAN 组网示例请见 [`bt_pan`](../bt_pan/README_CN.md)。
-- 示例只调用一次 `esp_board_manager_init()`。`UL_MEDIA` 固定循环解码 `/sdcard/media0.mp3` 为 48 kHz 双声道 PCM；`UL_VOICE` 使用板载麦克风采集的 16 kHz 单声道数据；`DL_VOICE` 通过板载 DAC 播放通话回传音频。双 CIS / 双 BIS 场景由 `esp_bt_service` 将立体声拆成左右单声道 LC3 流。board、DAC、ADC、SD 卡或媒体文件不可用时启动失败，不使用测试音回退。
+- 示例只调用一次 `esp_board_manager_init()`。`UL_MEDIA` 固定循环解码 `/sdcard/test.mp3` 为 48 kHz 双声道 PCM；`UL_VOICE` 使用板载麦克风采集的 16 kHz 单声道数据；`DL_VOICE` 通过板载 DAC 播放通话回传音频。双 CIS / 双 BIS 场景由 `esp_bt_service` 将立体声拆成左右单声道 LC3 流。board、DAC、ADC、SD 卡或媒体文件不可用时启动失败，不使用测试音回退。
 
 ## 典型场景
 
-- 向 A2DP Sink 或 LE Audio 单播 Acceptor 推送 `/sdcard/media0.mp3`。
+- 向 A2DP Sink 或 LE Audio 单播 Acceptor 推送 `/sdcard/test.mp3`。
 - 作为 HFP AG，发送本地麦克风音频并播放远端通话音频。
 - 将立体声媒体通过两路 BIS 广播给一个或两个广播接收端。
 
@@ -41,7 +41,7 @@ bt_audio_source/
 ### 硬件需求
 
 - 一块带 board-manager DAC、ADC 和 SD 设备的音频开发板；下文使用 `esp32_s31_korvo_1`
-- 喇叭、板载麦克风，以及包含 `/sdcard/media0.mp3` 的 microSD 卡
+- 喇叭、板载麦克风，以及包含 `/sdcard/test.mp3` 的 microSD 卡
 - 4 MB 及以上 flash（`sdkconfig.defaults.esp32s31` 需 16 MB flash）
 - 用于控制台的 USB 线
 
@@ -61,7 +61,7 @@ idf.py build
 idf.py -p PORT flash monitor
 ```
 
-在 `BT Audio Source Example` 中，`BT_SOURCE_EXAMPLE_LE_AUDIO` 控制是否与 Classic Source 同时启用 LE Audio，`BT_SOURCE_EXAMPLE_LE_ROLE` 用于切换 Unicast Initiator（`UMS`）或 Broadcast Source（`BMS`）。媒体路径固定为 `/sdcard/media0.mp3`。用 `Ctrl-]` 退出 monitor。
+在 `BT Audio Source Example` 中，`BT_SOURCE_EXAMPLE_LE_AUDIO` 控制是否与 Classic Source 同时启用 LE Audio，`BT_SOURCE_EXAMPLE_LE_ROLE` 用于切换 Unicast Initiator（`UMS`）或 Broadcast Source（`BMS`）。媒体路径固定为 `/sdcard/test.mp3`。用 `Ctrl-]` 退出 monitor。
 
 ## 如何使用
 
@@ -87,12 +87,12 @@ bt sd status
 
 ### 日志输出
 
-成功启动会输出 `Found /sdcard/media0.mp3`、`Streaming file:///sdcard/media0.mp3 on UL_MEDIA`、`Mic capture uses audio_adc`、`BT_AUDIO_SOURCE_EXAMPLE_RUNNING` 和 `BT_AUDIO_SOURCE_EXAMPLE_DISCOVERY_DONE`。
+成功启动会输出 `Found /sdcard/test.mp3`、`Streaming file:///sdcard/test.mp3 on UL_MEDIA`、`Mic capture uses audio_adc`、`BT_AUDIO_SOURCE_EXAMPLE_RUNNING` 和 `BT_AUDIO_SOURCE_EXAMPLE_DISCOVERY_DONE`。
 
 ## 故障排除
 
 - `BT_AUDIO_TMAP: TMAP CG requires a TBS (Call Control) Server`：`esp_bt_audio` v1.3.0 暂未实现 TBS Server，因此本示例仅配置 `UMS` 而不叠加 `CG`。
-- `Required media file not found: /sdcard/media0.mp3`：请插入 SD 卡并确认文件路径完全一致，再重启示例。
+- `Required media file not found: /sdcard/test.mp3`：请插入 SD 卡并确认文件路径完全一致，再重启示例。
 - 启动报 `Initialize board failed`、`Get board DAC failed` 或 `Get board ADC failed`：请通过 `idf.py bmgr -b ...` 选择音频板，并检查其设备配置。
 - 启用 `A2DP_SRC` 时，通过 `svc stop bt` 停止后再次 `svc start bt` 会在 `esp_bt_audio` 内部报 `a2dp_src_register_aac_sep failed` / `ESP_ERR_INVALID_STATE`，因为 `esp_bt_audio` 在 `esp_a2d_source_init()` 后未等待 BTC profile init 完成即注册 SEP。
 
