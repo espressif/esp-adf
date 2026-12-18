@@ -23,6 +23,16 @@ extern "C" {
 #define ESP_AUDIO_CAPTURE_SERVICE_AI_FEATURE_DOA  (1 << 4)
 
 /**
+ * @brief  Compact AFE scenario values for `esp_capture_service_ai_audio_src_afe_cfg_t::afe_type`.
+ *
+ *         These match esp-sr `afe_type_t`. Zero keeps speech recognition.
+ */
+#define ESP_CAPTURE_SERVICE_AI_AFE_TYPE_SR     0  /*!< AFE_TYPE_SR, linear AEC, no nonlinear suppression */
+#define ESP_CAPTURE_SERVICE_AI_AFE_TYPE_VC     1  /*!< AFE_TYPE_VC, 16 kHz voice communication */
+#define ESP_CAPTURE_SERVICE_AI_AFE_TYPE_VC_8K  2  /*!< AFE_TYPE_VC_8K, 8 kHz voice communication */
+#define ESP_CAPTURE_SERVICE_AI_AFE_TYPE_FD     3  /*!< AFE_TYPE_FD, full duplex */
+
+/**
  * @brief  Receive a voice activity detection state change.
  *
  * @param[in]  state  Voice activity state.
@@ -102,6 +112,10 @@ typedef struct {
     void       *pool;             /*!< Optional GMF pool. NULL creates an internal pool and this
                                        source registers elements into it. A caller-provided pool is
                                        never modified; it must already contain the elements. */
+    int         afe_type;         /*!< Compact AFE scenario (ESP_CAPTURE_SERVICE_AI_AFE_TYPE_*).
+                                       0 or ESP_CAPTURE_SERVICE_AI_AFE_TYPE_SR keeps speech recognition.
+                                       Set VC, VC_8K, or FD for voice communication or full duplex.
+                                       Only valid when `afe_manager` is not provided. */
 } esp_capture_service_ai_audio_src_afe_cfg_t;
 
 /**

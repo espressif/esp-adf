@@ -29,6 +29,10 @@
 
 #define TAG  "LIVE_PHOTO_CAPTURE"
 
+#define LIVE_PHOTO_COVER_TIMEOUT_MS  (2000)
+#define LIVE_PHOTO_VIDEO_POLL_MS     (10)
+#define LIVE_PHOTO_COVER_POLL_MS     (50)
+
 typedef enum {
     LIVE_PHOTO_CAPTURE_STAGE_VIDEO = 0,
     LIVE_PHOTO_CAPTURE_STAGE_COVER = 1,
@@ -42,7 +46,7 @@ typedef struct {
     uint8_t                    *best_frame;
     int                         best_frame_size;  /* Valid bytes of saved best frame */
     int                         best_frame_cap;   /* Allocated size of best frame buffer */
-    uint32_t                    cur_pts;
+    uint32_t                    start_ms;
     uint32_t                    best_frame_pts;
     uint32_t                    best_frame_score;
     int                         metadata_fd;
@@ -139,8 +143,10 @@ static esp_capture_err_t stage_src_start(esp_capture_video_src_if_t *src)
     if (stage_src->stage == LIVE_PHOTO_CAPTURE_STAGE_COVER) {
         return ESP_CAPTURE_ERR_OK;
     }
+    stage_src->start_ms = (uint32_t)(esp_timer_get_time() / 1000);
     stage_src->best_frame_pts = 0;
     stage_src->best_frame_score = 0;
+    stage_src->best_frame_size = 0;
     return stage_src->video_src->start(stage_src->video_src);
 }
 
@@ -260,17 +266,16 @@ static uint32_t stage_src_calc_score(live_photo_capture_stage_src_t *stage_src)
 static esp_capture_err_t stage_src_store_best_frame(esp_capture_video_src_if_t *src, esp_capture_stream_frame_t *frame)
 {
     live_photo_capture_stage_src_t *stage_src = (live_photo_capture_stage_src_t *)src;
+    uint32_t elapsed_ms = (uint32_t)(esp_timer_get_time() / 1000) - stage_src->start_ms;
     uint32_t score = 0;
     if (stage_src->metadata_fd >= 0 || stage_src->camera_stats_supported) {
         score = stage_src_calc_score(stage_src);
-        if (stage_src->best_frame_score == 0) {
-            stage_src->best_frame_score = score;
-        }
     }
-    // Copy only a frame that becomes the cover. A larger frame that loses this check is ignored.
-    // Store half duration if every score is the same.
-    if (score <= stage_src->best_frame_score &&
-        (stage_src->best_frame_pts != 0 || stage_src->cur_pts < LIVE_PHOTO_DURATION_MS / 2)) {
+    // Always store the first frame as fallback; later only replace on higher score or once at half duration
+    bool has_best = (stage_src->best_frame != NULL && stage_src->best_frame_size > 0);
+    bool better_score = !has_best || (score > stage_src->best_frame_score);
+    bool mid_fallback = has_best && (score == stage_src->best_frame_score) && (stage_src->best_frame_pts < LIVE_PHOTO_DURATION_MS / 2) && (elapsed_ms >= LIVE_PHOTO_DURATION_MS / 2);
+    if (!better_score && !mid_fallback) {
         return ESP_CAPTURE_ERR_OK;
     }
     // Release the previous buffer before allocating so the peak is one frame, not two
@@ -292,7 +297,7 @@ static esp_capture_err_t stage_src_store_best_frame(esp_capture_video_src_if_t *
     }
     memcpy(stage_src->best_frame, frame->data, frame->size);
     stage_src->best_frame_size = frame->size;
-    stage_src->best_frame_pts = stage_src->cur_pts;
+    stage_src->best_frame_pts = elapsed_ms;
     stage_src->best_frame_score = score;
     return ESP_CAPTURE_ERR_OK;
 }
@@ -512,9 +517,9 @@ int live_photo_capture_start(void)
     (void)esp_capture_start(live_capture.capture);
 
     esp_capture_stream_frame_t frame = {0};
+    bool recording_started = false;
     uint32_t cur_time = (uint32_t)(esp_timer_get_time() / 1000);
     uint32_t end_time = cur_time + LIVE_PHOTO_DURATION_MS;
-    uint32_t start_time = cur_time;
     int video_frame_count = 0;
     int audio_frame_count = 0;
     int video_frame_size = 0;
@@ -522,9 +527,8 @@ int live_photo_capture_start(void)
     int video_last_pts = 0;
     int audio_last_pts = 0;
 
-    while (cur_time < end_time) {
+    while ((int32_t)(end_time - cur_time) > 0) {
         frame.stream_type = ESP_CAPTURE_STREAM_TYPE_VIDEO;
-        live_capture.stage_src.cur_pts = cur_time - start_time;
         while (esp_capture_sink_acquire_frame(sink_video, &frame, true) == ESP_CAPTURE_ERR_OK) {
             video_frame_size += frame.size;
             video_last_pts = frame.pts;
@@ -536,6 +540,10 @@ int live_photo_capture_start(void)
             };
             (void)esp_muxer_add_video_packet(live_capture.muxer, video_index, &video_packet);
             (void)esp_capture_sink_release_frame(sink_video, &frame);
+            if (!recording_started) {
+                recording_started = true;
+                end_time = (uint32_t)(esp_timer_get_time() / 1000) + LIVE_PHOTO_DURATION_MS;
+            }
         }
 
         frame.stream_type = ESP_CAPTURE_STREAM_TYPE_AUDIO;
@@ -550,8 +558,12 @@ int live_photo_capture_start(void)
             };
             (void)esp_muxer_add_audio_packet(live_capture.muxer, audio_index, &audio_packet);
             (void)esp_capture_sink_release_frame(sink_video, &frame);
+            if (!recording_started) {
+                recording_started = true;
+                end_time = (uint32_t)(esp_timer_get_time() / 1000) + LIVE_PHOTO_DURATION_MS;
+            }
         }
-        vTaskDelay(pdMS_TO_TICKS(10));
+        vTaskDelay(pdMS_TO_TICKS(LIVE_PHOTO_VIDEO_POLL_MS));
         cur_time = (uint32_t)(esp_timer_get_time() / 1000);
     }
     ESP_LOGI(TAG, "Video: frame_count:%d size:%d last_pts:%d", video_frame_count, video_frame_size, video_last_pts);
@@ -576,10 +588,10 @@ int live_photo_capture_start(void)
     (void)esp_capture_start(live_capture.capture);
 
     cur_time = (uint32_t)(esp_timer_get_time() / 1000);
-    end_time = cur_time + 500;  // Timeout avoid encode failed
+    end_time = cur_time + LIVE_PHOTO_COVER_TIMEOUT_MS;
     int cover_size = 0;
     frame.stream_type = ESP_CAPTURE_STREAM_TYPE_VIDEO;
-    while (cur_time < end_time) {
+    while ((int32_t)(end_time - cur_time) > 0) {
         if (esp_capture_sink_acquire_frame(sink_cover, &frame, true) == ESP_CAPTURE_ERR_OK) {
             esp_live_photo_muxer_cover_info_t cover_info = {
                 .jpeg = frame.data,
@@ -595,7 +607,7 @@ int live_photo_capture_start(void)
             }
             break;
         }
-        vTaskDelay(pdMS_TO_TICKS(50));
+        vTaskDelay(pdMS_TO_TICKS(LIVE_PHOTO_COVER_POLL_MS));
         cur_time = (uint32_t)(esp_timer_get_time() / 1000);
     }
     (void)esp_capture_stop(live_capture.capture);

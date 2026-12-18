@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.0.0-beta2
+
+### Changes
+
+- Add ESP32-S31 support for the `xiaozhi_voice_chat` example
+
 ## v1.0.0-beta1
 
 ### Features

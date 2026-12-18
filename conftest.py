@@ -20,7 +20,7 @@ PYTEST_ROOT_DIR = str(pathlib.Path(__file__).parent)
 logging.info(f'Pytest root dir: {PYTEST_ROOT_DIR}')
 
 
-SUPPORTED_TARGETS = ['esp32', 'esp32s2', 'esp32c3', 'esp32s3', 'esp32c2', 'esp32c6', 'esp32h2', 'esp32p4']
+SUPPORTED_TARGETS = ['esp32', 'esp32s2', 'esp32c3', 'esp32s3', 'esp32c2', 'esp32c6', 'esp32h2', 'esp32p4', 'esp32s31']
 PREVIEW_TARGETS: List[str] = []  # this PREVIEW_TARGETS excludes 'linux' target
 DEFAULT_SDKCONFIG = 'default'
 
@@ -35,11 +35,12 @@ TARGET_MARKERS = {
     'esp32c6': 'support esp32c6 target',
     'esp32h2': 'support esp32h2 target',
     'esp32p4': 'support esp32p4 target',
+    'esp32s31': 'support esp32s31 target',
     'linux': 'support linux target',
 }
 
 SPECIAL_MARKERS = {
-    'supported_targets': "support all officially announced supported targets ('esp32', 'esp32s2', 'esp32c3', 'esp32s3', 'esp32c2', 'esp32c6', 'esp32h2', 'esp32p4')",
+    'supported_targets': "support all officially announced supported targets ('esp32', 'esp32s2', 'esp32c3', 'esp32s3', 'esp32c2', 'esp32c6', 'esp32h2', 'esp32p4', 'esp32s31')",
     'preview_targets': "support all preview targets ('none')",
     'all_targets': 'support all targets, including supported ones and preview ones',
     'temp_skip_ci': 'temp skip tests for specified targets only in ci',
@@ -193,8 +194,12 @@ def build_dir(
     assert config
     check_dirs = []
     if idf_version:
-        check_dirs.append(os.path.join(idf_version, f'build_{target}_{config}'))
-        check_dirs.append(os.path.join(idf_version, f'build_{target}'))
+        normalized_idf_version = idf_version.replace('/', '_')
+        check_dirs.append(os.path.join(normalized_idf_version, f'build_{target}_{config}'))
+        check_dirs.append(os.path.join(normalized_idf_version, f'build_{target}'))
+        if normalized_idf_version != idf_version:
+            check_dirs.append(os.path.join(idf_version, f'build_{target}_{config}'))
+            check_dirs.append(os.path.join(idf_version, f'build_{target}'))
     check_dirs.append(f'build_{target}_{config}')
     check_dirs.append(f'build_{target}_{config}s')
     check_dirs.append('build')
@@ -257,11 +262,15 @@ _FLASH_RETRY_SIGNATURES = (
     'Inflate error',
     'Not enough data',
     'Too much data',
+    'Failed to write to target flash',
+    'The format of the received message is invalid',
     'Failed to leave compressed flash mode',
     'Serial data stream stopped',
     'Packet content transfer stopped',
     'Invalid head of packet',
     'Timed out waiting for packet',
+    'No more data to read from the serial port',
+    'No serial data received',
     'StopIteration',
 )
 _ANSI_ESCAPE = re.compile(r'\x1b\[[0-9;]*[A-Za-z]')

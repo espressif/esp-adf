@@ -8,9 +8,12 @@ from pytest_embedded_idf.utils import idf_parametrize
 
 
 @pytest.mark.generic
-@idf_parametrize('target', ['esp32s3'], indirect=['target'])
+@idf_parametrize('target', ['esp32s3', 'esp32p4', 'esp32s31'], indirect=['target'])
 @pytest.mark.ADF_EXAMPLE_GENERIC
 def test_esp_live_photo_ut(dut: IdfDut) -> None:
     dut.expect(r'Running esp_live_photo unit tests', timeout=60)
-    dut.expect(r'[1-9]\d* Tests 0 Failures 0 Ignored', timeout=600)
+    res = dut.expect(r'(\d+) Tests (\d+) Failures (\d+) Ignored', timeout=240)
+    assert int(res.group(1)) > 0 and int(res.group(2)) == 0 and int(res.group(3)) == 0, (
+        f'Unity test failed: {res.group(0).decode()}'
+    )
     dut.expect(r'ESP_LIVE_PHOTO_UT_DONE', timeout=30)

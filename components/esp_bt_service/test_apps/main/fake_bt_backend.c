@@ -251,7 +251,7 @@ static esp_err_t fake_stream_acquire_read(esp_bt_audio_stream_handle_t handle, e
     if (stream == NULL) {
         return ESP_ERR_INVALID_STATE;
     }
-    for (uint32_t waited = 0; stream->count == 0; waited++) {
+    for (uint32_t waited = 0; stream->count == 0 || atomic_load(&stream->hold_reads); waited++) {
         if (waited >= wait_ms) {
             stream->read_timeouts++;
             return ESP_ERR_TIMEOUT;
@@ -933,6 +933,15 @@ void fake_bt_stream_fail_read_release(esp_bt_audio_stream_handle_t handle, int f
 
     if (stream != NULL) {
         stream->read_release_fails = fails;
+    }
+}
+
+void fake_bt_stream_hold_reads(esp_bt_audio_stream_handle_t handle, bool hold)
+{
+    fake_stream_t *stream = stream_of(handle);
+
+    if (stream != NULL) {
+        atomic_store(&stream->hold_reads, hold);
     }
 }
 

@@ -144,7 +144,7 @@ Wi-Fi connected: <ip>
 OTA_SRC_HTTP: HTTP opened: http://<host_ip>:18070/firmware.bin  Content-Length: 1425696
 OTA_VER_UTIL: Current firmware: 1.0.0  Incoming firmware: 1.0.1
 OTA_CHK_APP: upgrade_available=true
-OTA_TGT_APP: Writing to partition: ota_1  offset 0x00210000
+OTA_TGT_APP: Writing to partition: ota_1  offset 0x00220000
 OTA_SERVICE: [0] progress: ... / 1425696 bytes
 ESP_GMF_HTTP: No more data, ret: 0
 esp_image: segment 0..5 (verified twice)
@@ -152,7 +152,7 @@ OTA_TGT_APP: Boot partition set to: ota_1
 ```
 
 After the automatic reboot the banner shows `App version: 1.0.1`, loaded from
-`offset 0x210000` (ota_1). Subsequent checks print
+`offset 0x220000` (ota_1). Subsequent checks print
 `Current firmware: 1.0.1  Incoming firmware: 1.0.1` and skip the upgrade.
 
 ### Useful flags

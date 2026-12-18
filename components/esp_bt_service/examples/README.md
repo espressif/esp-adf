@@ -7,7 +7,7 @@
 | Example | Roles and Profiles | Board Peripherals and Media | Terminal Prompt | Docs |
 | --- | --- | --- | --- | --- |
 | [`bt_audio_sink`](./bt_audio_sink/README.md) | A2DP Sink, AVRCP, HFP HF, PBAP PCE, LE Audio `CT \| UMR \| BMR` | `esp_board_manager_init()` initializes board DAC (`DL_MEDIA`/`DL_VOICE`) and ADC (`UL_VOICE`) | `sink>` | [README.md](./bt_audio_sink/README.md) |
-| [`bt_audio_source`](./bt_audio_source/README.md) | A2DP Source, AVRCP, HFP AG, LE Audio `UMS` or `BMS` | `esp_board_manager_init()` initializes board SD card (`/sdcard/media0.mp3` for `UL_MEDIA`), ADC (`UL_VOICE`), and DAC (`DL_VOICE`) | `src>` | [README.md](./bt_audio_source/README.md) |
+| [`bt_audio_source`](./bt_audio_source/README.md) | A2DP Source, AVRCP, HFP AG, LE Audio `UMS` or `BMS` | `esp_board_manager_init()` initializes board SD card (`/sdcard/test.mp3` for `UL_MEDIA`), ADC (`UL_VOICE`), and DAC (`DL_VOICE`) | `src>` | [README.md](./bt_audio_source/README.md) |
 | [`bt_pan`](./bt_pan/README.md) | Classic PAN (`PANU` / `NAP` / `GN`) | No `esp_board_manager`; integrates `esp_netif` | `pan>` | [README.md](./bt_pan/README.md) |
 
 ---
@@ -17,9 +17,9 @@
 `bt_audio_sink` and `bt_audio_source` target audio boards managed by `esp_board_manager` (`esp32_s31_korvo_1` is used below):
 
 1. **Single board initialization**: Both audio examples call `esp_board_manager_init()` once on startup, obtain `audio_dac` and `audio_adc` handles via `esp_board_manager_get_device_handle()`, and call `esp_board_manager_deinit()` on teardown.
-2. **Fail fast**: There is no generated test tone or PCM counter fallback. If `esp_board_manager_init()`, DAC, ADC, or `/sdcard/media0.mp3` on the source board is missing or fails, startup aborts with an error.
+2. **Fail fast**: There is no generated test tone or PCM counter fallback. If `esp_board_manager_init()`, DAC, ADC, or `/sdcard/test.mp3` on the source board is missing or fails, startup aborts with an error.
 3. **Media vs. call paths**:
-   - **Media (A2DP / LE Unicast / LE Broadcast)**: `bt_audio_source` decodes `/sdcard/media0.mp3` into 48 kHz stereo PCM on `UL_MEDIA`; `bt_audio_sink` plays `DL_MEDIA` through the board speaker DAC. For dual-mono CIS/BIS, `esp_bt_service` splits stereo media into Left/Right LC3 streams or merges them on the sink.
+   - **Media (A2DP / LE Unicast / LE Broadcast)**: `bt_audio_source` decodes `/sdcard/test.mp3` into 48 kHz stereo PCM on `UL_MEDIA`; `bt_audio_sink` plays `DL_MEDIA` through the board speaker DAC. For dual-mono CIS/BIS, `esp_bt_service` splits stereo media into Left/Right LC3 streams or merges them on the sink.
    - **Voice calls (HFP AG <-> HF)**: Both Source (AG) and Sink (HF) capture 16 kHz mono microphone audio from the board ADC for `UL_VOICE` and play received `DL_VOICE` audio through the board DAC.
 
 ---
@@ -43,7 +43,7 @@ The audio examples expose three command groups in the local serial console:
 ### Hardware
 
 - Two `esp32_s31_korvo_1` boards, each connected to a speaker and serial ports (e.g. `/dev/ttyUSB0` and `/dev/ttyUSB1`).
-- A microSD card containing `/sdcard/media0.mp3` inserted into the source board.
+- A microSD card containing `/sdcard/test.mp3` inserted into the source board.
 
 ### Environment Setup
 
@@ -87,8 +87,8 @@ After booting both boards, wait for discovery to finish and verify these logs an
   - `sink>` prompt ready
 - **Source (`/dev/ttyUSB1`)**:
   - `Mic capture uses audio_adc (48000 Hz -> 16000 Hz mono)`
-  - `Found /sdcard/media0.mp3 (... bytes), starting media stream`
-  - `Streaming file:///sdcard/media0.mp3 on UL_MEDIA`
+  - `Found /sdcard/test.mp3 (... bytes), starting media stream`
+  - `Streaming file:///sdcard/test.mp3 on UL_MEDIA`
   - `BT_AUDIO_SOURCE_EXAMPLE_RUNNING`
   - `BT_AUDIO_SOURCE_EXAMPLE_DISCOVERY_DONE`
   - `src>` prompt ready
@@ -120,7 +120,7 @@ src> tool call esp_bt_service_audio_connect --json "{\"addr\":\"<SINK_MAC>\",\"r
 src> bt media start
 ```
 
-- **Expected**: Sink plays `/sdcard/media0.mp3`; Source logs `AUDIO_STREAM_STARTED stream=3 profile=1` and Sink logs `AUDIO_STREAM_STARTED stream=0 profile=1` plus `PLAYER_PLAYED stream=0`.
+- **Expected**: Sink plays `/sdcard/test.mp3`; Source logs `AUDIO_STREAM_STARTED stream=3 profile=1` and Sink logs `AUDIO_STREAM_STARTED stream=0 profile=1` plus `PLAYER_PLAYED stream=0`.
 - **Stop and disconnect**:
 
 ```text

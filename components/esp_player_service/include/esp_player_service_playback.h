@@ -168,7 +168,12 @@ esp_err_t esp_player_service_set_track(esp_player_service_t *service, esp_media_
  * @brief  Write an encoded or PCM media frame to a stream in feed mode
  *
  *         Routed by `frame->type`. The payload is copied. Invalid while a linked
- *         provider owns the stream.
+ *         provider owns the stream. An empty EOS frame (`data == NULL`, `size == 0`,
+ *         `flags` containing `ESP_MEDIA_FRAME_FLAG_EOS`) is accepted to signal
+ *         end-of-stream and is a no-op on an inactive stream or a closed track.
+ *         Serialize writes to each track. After EOS, the other track can still
+ *         receive frames. Once all tracks have sent EOS, the next data frame
+ *         waits up to 1 s for rendering to drain before starting a new session.
  *
  * @param[in]  service  Player service handle
  * @param[in]  stream   Target stream id
@@ -178,14 +183,14 @@ esp_err_t esp_player_service_set_track(esp_player_service_t *service, esp_media_
  *       - ESP_OK                 On success
  *       - ESP_ERR_INVALID_ARG    If any argument is invalid, or mix/preempt policy
  *                                conflicts with a feed source
- *       - ESP_ERR_INVALID_STATE  If a linked provider owns the feed path, or the
- *                                stream is being stopped
+ *       - ESP_ERR_INVALID_STATE  Linked provider, stream stopping, concurrent write
+ *                                to this track, or data after EOS while a peer is open
  *       - ESP_ERR_NOT_FOUND      No track of this frame's type was declared with
  *                                `esp_player_service_set_track()`
  *       - ESP_ERR_NOT_SUPPORTED  Frame type is not available on this output, or
  *                                the declared codec cannot be fed
  *       - ESP_ERR_NO_MEM         Out of memory starting the feed session
- *       - ESP_ERR_TIMEOUT        The player did not accept the frame in time
+ *       - ESP_ERR_TIMEOUT        Previous session did not drain or enqueue timed out
  *                                (the frame is dropped; the caller may retry)
  *       - Others                 If the underlying player fails
  */

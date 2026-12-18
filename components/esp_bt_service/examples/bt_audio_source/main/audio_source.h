@@ -68,18 +68,18 @@ esp_service_t *audio_source_base(audio_source_t *source);
  * @brief  Stream a media file over AUDIO_SOURCE_STREAM_MEDIA, or stop playback
  *
  *         Decodes the file into 48 kHz stereo 16-bit PCM using
- * esp_player_service and loops continuously until stopped. Passing NULL or an
- * empty path stops file playback; no fallback source is generated.
+ *         esp_player_service and loops continuously until stopped. Passing NULL or an
+ *         empty path stops file playback; no fallback source is generated.
  *
  * @param[in]  source  Source from audio_source_create()
- * @param[in]  path    File path (e.g. "/sdcard/media0.mp3") or URI, or NULL to
- * stop
+ * @param[in]  path    File path (e.g. "/sdcard/test.mp3") or URI, or NULL to
+ *                     stop
  *
  * @return
- *       - ESP_OK                 On success
- *       - ESP_ERR_INVALID_ARG    source is NULL or path is too long
- *       - ESP_ERR_NOT_FOUND      Local file does not exist
- *       - Others                 Player setup or playback failure
+ *       - ESP_OK               On success
+ *       - ESP_ERR_INVALID_ARG  source is NULL or path is too long
+ *       - ESP_ERR_NOT_FOUND    Local file does not exist
+ *       - Others               Player setup or playback failure
  */
 esp_err_t audio_source_set_media_file(audio_source_t *source, const char *path);
 

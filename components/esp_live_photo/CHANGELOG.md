@@ -1,5 +1,17 @@
 # Changelog
 
+## v1.0.0-beta2
+
+### Bug Fixes
+
+- Use 16 KB stdio buffering and reserve-write chunks in the live photo muxer
+- Flush the 16 KB stdio buffer before `fclose` in the default writer so picolibc close write failures are not ignored
+- Cache the first video frame unconditionally as cover fallback and anchor capture duration after file open
+
+### Changes
+
+- Add ESP32-S31 support and ESP32-S3/S31 configurations for `live_photo_capture` example
+
 ## v1.0.0-beta1
 
 ### Changes

@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.0.0-beta2
+
+### Changes
+
+- Add ESP32-S31 support for `playlist_benchmark` example and align partition offset to `0x9000` (NVS at `0xa000`)
+
 ## v1.0.0-beta1
 
 ### Bugfixes

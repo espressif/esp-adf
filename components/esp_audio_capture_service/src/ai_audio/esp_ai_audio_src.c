@@ -696,14 +696,40 @@ static int setup_default_afe_runtime_in_ram(void *arg)
     (void)load_models_in_ram(s);
 
     const char *input_format = input_format_or_default(s->mic_layout);
-    s->afe_cfg = afe_config_init(input_format, (srmodel_list_t *)s->models, AFE_TYPE_SR, AFE_MODE_LOW_COST);
+    /* 0 keeps speech recognition. VC and full duplex are explicit. */
+    afe_type_t afe_type = AFE_TYPE_SR;
+    switch (s->runtime_cfg.afe.afe_type) {
+        case AFE_TYPE_VC:
+        case AFE_TYPE_VC_8K:
+        case AFE_TYPE_FD:
+            afe_type = (afe_type_t)s->runtime_cfg.afe.afe_type;
+            break;
+        default:
+            break;
+    }
+    s->afe_cfg = afe_config_init(input_format, (srmodel_list_t *)s->models, afe_type, AFE_MODE_LOW_COST);
     if (!s->afe_cfg) {
         ESP_LOGE(TAG, "Failed to create AFE config");
         return ESP_GMF_ERR_FAIL;
     }
 
     s->afe_cfg->aec_init = f_has(s->features, ESP_AI_AUDIO_FEATURE_AEC);
-    s->afe_cfg->aec_mode = s->runtime_cfg.aec.mode;
+    /* SR AEC modes leave NLP off. Promote them to the matching VC/FD mode. */
+    aec_mode_t aec_mode = s->runtime_cfg.aec.mode;
+    if (afe_type == AFE_TYPE_VC || afe_type == AFE_TYPE_VC_8K) {
+        if (aec_mode == AEC_MODE_SR_LOW_COST) {
+            aec_mode = AEC_MODE_VOIP_LOW_COST;
+        } else if (aec_mode == AEC_MODE_SR_HIGH_PERF) {
+            aec_mode = AEC_MODE_VOIP_HIGH_PERF;
+        }
+    } else if (afe_type == AFE_TYPE_FD) {
+        if (aec_mode == AEC_MODE_SR_LOW_COST) {
+            aec_mode = AEC_MODE_FD_LOW_COST;
+        } else if (aec_mode == AEC_MODE_SR_HIGH_PERF) {
+            aec_mode = AEC_MODE_FD_HIGH_PERF;
+        }
+    }
+    s->afe_cfg->aec_mode = aec_mode;
     s->afe_cfg->aec_filter_length = s->runtime_cfg.aec.filter_length;
     s->afe_cfg->se_init = false;
     s->afe_cfg->ns_init = f_has(s->features, ESP_AI_AUDIO_FEATURE_NS);
@@ -719,6 +745,17 @@ static int setup_default_afe_runtime_in_ram(void *arg)
     esp_gmf_afe_manager_cfg_t manager_cfg = DEFAULT_GMF_AFE_MANAGER_CFG(s->afe_cfg, NULL, NULL, NULL, NULL);
     apply_scheduler_to_afe_task(s, ESP_AUDIO_CAPTURE_TASK_AFE_FEED, &manager_cfg.feed_task_setting);
     apply_scheduler_to_afe_task(s, ESP_AUDIO_CAPTURE_TASK_AFE_FETCH, &manager_cfg.fetch_task_setting);
+    /* VoIP/FD residual-echo and noise suppression run on the AFE tasks and overflow the 3 KB default. */
+    if (afe_type == AFE_TYPE_VC || afe_type == AFE_TYPE_VC_8K || afe_type == AFE_TYPE_FD ||
+        aec_mode == AEC_MODE_VOIP_LOW_COST || aec_mode == AEC_MODE_VOIP_HIGH_PERF ||
+        aec_mode == AEC_MODE_FD_LOW_COST || aec_mode == AEC_MODE_FD_HIGH_PERF) {
+        if (manager_cfg.feed_task_setting.stack_size < 8 * 1024) {
+            manager_cfg.feed_task_setting.stack_size = 8 * 1024;
+        }
+        if (manager_cfg.fetch_task_setting.stack_size < 8 * 1024) {
+            manager_cfg.fetch_task_setting.stack_size = 8 * 1024;
+        }
+    }
     if (esp_gmf_afe_manager_create(&manager_cfg, (esp_gmf_afe_manager_handle_t *)&s->afe_manager) != ESP_GMF_ERR_OK) {
         ESP_LOGE(TAG, "Failed to create AFE manager");
         afe_config_free(s->afe_cfg);
@@ -1502,11 +1539,6 @@ static esp_capture_err_t a_stop(esp_capture_audio_src_if_t *b)
     ai_audio_src_t *s = (ai_audio_src_t *)b;
     if (!s) {
         return ESP_CAPTURE_ERR_INVALID_ARG;
-    }
-    /* Suspend AFE before pipeline stop so feed/fetch are not mid-read when
-       the AFE element clears its read callback. */
-    if (s->afe_manager != NULL) {
-        (void)esp_gmf_afe_manager_suspend((esp_gmf_afe_manager_handle_t)s->afe_manager, true);
     }
     if (s->pipeline) {
         esp_gmf_pipeline_stop(s->pipeline);

@@ -50,6 +50,7 @@
 #define TEST_VAD_EVENT_MAX             32
 #define TEST_VAD_START_BIAS_SAMPLE     18000
 #define TEST_VAD_DURATION_BIAS_SAMPLE  4000
+#define TEST_READ_PACE_MS              20
 #define TEST_PI                        3.14159265358979323846f
 
 extern const uint8_t _binary_vad_aac_start[] asm("_binary_vad_aac_start");
@@ -67,6 +68,7 @@ typedef struct {
     size_t         size;
     size_t         offset;
     uint32_t       calls;
+    uint32_t       read_delay_ms;
 } pcm_stream_reader_t;
 
 typedef struct {
@@ -131,6 +133,9 @@ static int pcm_stream_read(uint8_t *buffer, uint32_t size, void *ctx)
         memset(buffer + copy, 0, size - copy);
     }
     reader->calls++;
+    if (reader->read_delay_ms > 0) {
+        vTaskDelay(pdMS_TO_TICKS(reader->read_delay_ms));
+    }
     return (int)size;
 }
 
@@ -849,6 +854,7 @@ TEST_CASE("ai_audio_src compact AFE runs AEC and VAD together", "[ai_audio][aec]
     pcm_stream_reader_t reader = {
         .data = (const uint8_t *)input,
         .size = TEST_AEC_BYTES,
+        .read_delay_ms = TEST_READ_PACE_MS,
     };
     vad_event_recorder_t recorder = {0};
     esp_ai_audio_src_cfg_t cfg = make_default_cfg();
@@ -856,7 +862,10 @@ TEST_CASE("ai_audio_src compact AFE runs AEC and VAD together", "[ai_audio][aec]
     cfg.mic_layout = "MR";
     esp_capture_audio_src_if_t *src = esp_ai_audio_new_src(&cfg);
     TEST_ASSERT_NOT_NULL(src);
-    TEST_ASSERT_EQUAL(ESP_CAPTURE_ERR_OK, esp_ai_audio_set_feature(src, features, NULL));
+    esp_capture_service_ai_audio_src_feature_cfg_t feature_cfg = {
+        .afe.afe_type = ESP_CAPTURE_SERVICE_AI_AFE_TYPE_VC,
+    };
+    TEST_ASSERT_EQUAL(ESP_CAPTURE_ERR_OK, esp_ai_audio_set_feature(src, features, &feature_cfg));
     TEST_ASSERT_EQUAL(ESP_CAPTURE_ERR_OK, esp_ai_audio_set_read_cb(src, pcm_stream_read, &reader));
     TEST_ASSERT_EQUAL(ESP_CAPTURE_ERR_OK, esp_ai_audio_set_vad_cb(src, vad_record_cb, &recorder));
     TEST_ASSERT_EQUAL(ESP_CAPTURE_ERR_OK, src->open(src));
@@ -1001,6 +1010,7 @@ TEST_CASE("ai_audio_src compact AFE runs DOA AEC and VAD together", "[ai_audio][
     pcm_stream_reader_t reader = {
         .data = (const uint8_t *)input,
         .size = TEST_DOA_AEC_BYTES,
+        .read_delay_ms = TEST_READ_PACE_MS,
     };
     vad_event_recorder_t vad_recorder = {0};
     doa_event_recorder_t doa_recorder = {0};
@@ -1009,7 +1019,10 @@ TEST_CASE("ai_audio_src compact AFE runs DOA AEC and VAD together", "[ai_audio][
     cfg.mic_layout = "MMR";
     esp_capture_audio_src_if_t *src = esp_ai_audio_new_src(&cfg);
     TEST_ASSERT_NOT_NULL(src);
-    TEST_ASSERT_EQUAL(ESP_CAPTURE_ERR_OK, esp_ai_audio_set_feature(src, features, NULL));
+    esp_capture_service_ai_audio_src_feature_cfg_t feature_cfg = {
+        .afe.afe_type = ESP_CAPTURE_SERVICE_AI_AFE_TYPE_VC,
+    };
+    TEST_ASSERT_EQUAL(ESP_CAPTURE_ERR_OK, esp_ai_audio_set_feature(src, features, &feature_cfg));
     TEST_ASSERT_EQUAL(ESP_CAPTURE_ERR_OK, esp_ai_audio_set_read_cb(src, pcm_stream_read, &reader));
     TEST_ASSERT_EQUAL(ESP_CAPTURE_ERR_OK, esp_ai_audio_set_doa_cb(src, doa_record_cb, &doa_recorder));
     TEST_ASSERT_EQUAL(ESP_CAPTURE_ERR_OK, esp_ai_audio_set_vad_cb(src, vad_record_cb, &vad_recorder));

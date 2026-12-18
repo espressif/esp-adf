@@ -1,67 +1,14 @@
 include:
-  - '.gitlab/ci/common.yml'
-  - '.gitlab/ci/rules.yml'
-  - '.gitlab/ci/docs.yml'
-  - '.gitlab/ci/trigger.yml'
-  - '.gitlab/ci/pre-check.yml'
+  - project: '$CI_TOOLS_PROJECT'
+    ref: 'main'
+    file:
+      - '/ci/gitlab_templates/standard-pipeline.yml'
 
-stages:
-  - pre_check
-  - trigger_build
-  - build_docs
-  - test_deploy
-  - deploy
-  - post_deploy
-
-before_script:
-  - source $PROJECT_ROOT/tools/ci/utils.sh
-  - before_script
-
-push_to_github:
-  stage: deploy
-  extends:
-    - .rules:build:push-to-github
-  needs:
-    - job: trigger-dynamic-pipelines
-  when: on_success
-  image: $CI_DOCKER_REGISTRY/esp32-ci-env
-  variables:
-    GIT_STRATEGY: clone
-  before_script:
-    - echo "skip default before_script"
-  script:
-    - source $PROJECT_ROOT/tools/ci/utils.sh
-    - add_github_ssh_keys
-    - git fetch --unshallow
-    - git remote remove github &>/dev/null || true
-    - git remote add github git@github.com:espressif/esp-adf.git
-    - tools/ci/push_to_github.sh
-
-sync_regression_branch:
-  stage: deploy
-  needs: []
-  resource_group: sync_regression_branch
-  tags:
-    - host_test
-  rules:
-    - if: '$UPSTREAM_COMPONENT'
-      when: never
-    - if: '$CI_COMMIT_BRANCH == "master" && $CI_PIPELINE_SOURCE == "push"'
-  image: "$ADF_CI_ESP_ENV_DEFAULT"
-  variables:
-    GIT_STRATEGY: clone
-  before_script:
-    - echo "skip default before_script"
-  script:
-    - source $PROJECT_ROOT/tools/ci/utils.sh
-    - add_gitlab_local_dns
-    - |
-      REMOTE_URL="https://oauth2:${GITLAB_TOKEN}@${CI_SERVER_HOST}:${CI_SERVER_PORT}/${CI_PROJECT_PATH}.git"
-      MASTER_TIP=$(git ls-remote "${REMOTE_URL}" refs/heads/master) || { echo "git ls-remote failed"; exit 1; }
-      MASTER_TIP=$(echo "${MASTER_TIP}" | awk '{print $1}')
-      if [ -z "${MASTER_TIP}" ]; then echo "could not determine master tip"; exit 1; fi
-      if [ "${MASTER_TIP}" != "${CI_COMMIT_SHA}" ]; then
-        echo "master has already advanced to ${MASTER_TIP} (current job is ${CI_COMMIT_SHA}), skipping."
-        exit 0
-      fi
-      git push --force -o ci.skip "${REMOTE_URL}" "${CI_COMMIT_SHA}:refs/heads/ci/regression"
+variables:
+  # Must match include.ref. ci-tools templates are consumed from the default branch.
+  CI_TOOLS_REF: "main"
+  APP_DISCOVERY_MODE: "apps_yaml"
+  BUILD_RUNNER_TAG: "multimedia_build"
+  ENABLE_SYNC_REGRESSION: "1"
+  TARGET_GITHUB_REPO: "git@github.com:espressif/esp-adf.git"
+  DOCS_PROD_URL_BASE: "https://docs.espressif.com/projects/esp-adf"

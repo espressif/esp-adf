@@ -6,16 +6,27 @@
  * See LICENSE file for details.
  */
 
+#include <stdlib.h>
+
 #include "nvs_flash.h"
 #include "esp_log.h"
 #include "esp_event.h"
+#include "esp_idf_version.h"
 #include "esp_netif.h"
+
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0)
+#include "psa/crypto.h"
+#endif  /* ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0) */
 
 #include "unity.h"
 #include "unity_test_runner.h"
 #include "unity_test_utils_memory.h"
 
 #define TEST_MEMORY_LEAK_THRESHOLD  (1024)
+
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0)
+extern void esp_coze_test_warmup_jwt(void);
+#endif  /* ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0) */
 
 static char *TAG = "test_app_main";
 
@@ -52,6 +63,14 @@ void app_main()
 
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0)
+    /* Warm up PSA Crypto + RSA signing lazy allocations before Unity leak tracking starts. */
+    if (psa_crypto_init() != PSA_SUCCESS) {
+        ESP_LOGE(TAG, "psa_crypto_init failed");
+        abort();
+    }
+    esp_coze_test_warmup_jwt();
+#endif  /* ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0) */
 
     ESP_LOGI(TAG, "Unity: esp_coze (offline tests for chat / tts / asr / jwt; no network required)");
 

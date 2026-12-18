@@ -20,6 +20,7 @@ from pytest_embedded_idf.utils import idf_parametrize
         'esp32s3',
         'esp32p4',
         'esp32h4',
+        'esp32s31',
     ],
     indirect=['target']
 )

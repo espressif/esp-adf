@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -71,6 +72,7 @@ typedef struct {
     int                        overflows;                              /*!< Packets dropped because the queue was full */
     int                        read_timeouts;                          /*!< acquire_read() calls that found nothing */
     int                        read_release_fails;                     /*!< release_read() calls that fail from now on */
+    _Atomic bool               hold_reads;                             /*!< Keep queued packets unread until released */
     uint8_t                   *written;                                /*!< Packets the service wrote; storage is taken on the first write */
     uint16_t                   written_size[FAKE_STREAM_WRITTEN_MAX];  /*!< Bytes of each written packet; at most FAKE_STREAM_WRITTEN_MAX_LEN */
     int                        written_head;                           /*!< Slot the test takes next */
@@ -260,6 +262,14 @@ void fake_bt_stream_refuse(esp_bt_audio_stream_handle_t handle, int writes);
  * @param[in]  fails   release_read() calls that fail
  */
 void fake_bt_stream_fail_read_release(esp_bt_audio_stream_handle_t handle, int fails);
+
+/**
+ * @brief  Hold or resume packet reads on a fake stream without dropping queued packets
+ *
+ * @param[in]  handle  Stream from fake_bt_stream_open()
+ * @param[in]  hold    true to report timeout on acquire_read(), false to resume reading
+ */
+void fake_bt_stream_hold_reads(esp_bt_audio_stream_handle_t handle, bool hold);
 
 /**
  * @brief  References the service holds on a fake stream

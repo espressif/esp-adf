@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -27,6 +28,6 @@ def pytest_configure(config):
     target = _first_str(getattr(config.option, 'target', None))
     board = _BOARD_FOR_TARGET.get(target)
     gen_dir = _PROJECT_DIR / 'components' / 'gen_bmgr_codes'
-    if board is None or gen_dir.exists():
+    if board is None or gen_dir.exists() or shutil.which('idf.py') is None:
         return
     subprocess.check_call(['idf.py', 'bmgr', '-b', board], cwd=_PROJECT_DIR)

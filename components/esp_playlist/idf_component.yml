@@ -1,4 +1,4 @@
-version: "1.0.0-beta1"
+version: "1.0.0-beta2"
 description: Media catalog and playlist management component for Espressif multimedia applications
 url: https://github.com/espressif/esp-adf/tree/master/components/esp_playlist
 repository: https://github.com/espressif/esp-adf.git

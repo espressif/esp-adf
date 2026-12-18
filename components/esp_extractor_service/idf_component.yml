@@ -1,4 +1,4 @@
-version: "1.0.0-beta1"
+version: "1.0.0-beta2"
 description: ESP extractor service for extracting audio and video from a file or network
 url: https://github.com/espressif/esp-adf/tree/master/components/esp_extractor_service
 documentation: "https://github.com/espressif/esp-adf/blob/master/components/esp_extractor_service/README.md"

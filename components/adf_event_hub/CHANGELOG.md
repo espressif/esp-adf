@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.0.0-beta2
+
+### Changes
+
+- Add ESP32-P4 and ESP32-S31 support for the `adf_event_hub` example and ESP32-P4 test app defaults
+
 ## v1.0.0-beta1
 
 ### Features

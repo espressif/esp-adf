@@ -176,14 +176,25 @@ static esp_gmf_job_err_t doa_wrapper_process(esp_gmf_audio_element_handle_t self
     esp_gmf_cache_ready_for_load(priv->cache, &need_load);
     if (need_load) {
         esp_gmf_err_io_t load_ret = esp_gmf_port_acquire_in(in_port, &priv->in_load, priv->bytes_per_iter, in_port->wait_ticks);
-        ESP_GMF_PORT_ACQUIRE_IN_CHECK(TAG, load_ret, ret, {goto done;});
+        if (load_ret < ESP_GMF_IO_OK) {
+            /* No payload is held, so the jobs before DOA still have to produce one. */
+            ret = (load_ret == ESP_GMF_IO_ABORT) ? ESP_GMF_JOB_ERR_OK : ESP_GMF_JOB_ERR_CONTINUE;
+            goto done;
+        }
         esp_gmf_cache_load(priv->cache, priv->in_load);
-        esp_gmf_port_release_in(in_port, priv->in_load, ESP_GMF_MAX_DELAY);
-        priv->in_load = NULL;
     }
     esp_gmf_cache_acquire(priv->cache, priv->bytes_per_iter, &cache_load);
     if (cache_load->valid_size != priv->bytes_per_iter) {
-        ret = cache_load->is_done ? ESP_GMF_JOB_ERR_DONE : ESP_GMF_JOB_ERR_CONTINUE;
+        bool consumed = false;
+        esp_gmf_cache_ready_for_load(priv->cache, &consumed);
+        if (!consumed) {
+            ret = ESP_GMF_JOB_ERR_TRUNCATE;
+        } else if (cache_load->is_done) {
+            ret = ESP_GMF_JOB_ERR_DONE;
+        } else {
+            /* Input bytes are already in the cache. Previous jobs may supply the next chunk. */
+            ret = ESP_GMF_JOB_ERR_CONTINUE;
+        }
         goto done;
     }
 
@@ -207,13 +218,16 @@ static esp_gmf_job_err_t doa_wrapper_process(esp_gmf_audio_element_handle_t self
         }
     }
 
-    ret = cache_load->is_done ? ESP_GMF_JOB_ERR_DONE : ESP_GMF_JOB_ERR_OK;
+    /* Keep the port payload while cache_load() still points into it. */
+    esp_gmf_cache_ready_for_load(priv->cache, &need_load);
+    ret = need_load ? (cache_load->is_done ? ESP_GMF_JOB_ERR_DONE : ESP_GMF_JOB_ERR_OK)
+                    : ESP_GMF_JOB_ERR_TRUNCATE;
 
 done:
     if (out_load) {
         esp_gmf_port_release_out(out_port, out_load, ESP_GMF_MAX_DELAY);
     }
-    if (priv->in_load) {
+    if (priv->in_load && ret != ESP_GMF_JOB_ERR_TRUNCATE) {
         esp_gmf_port_release_in(in_port, priv->in_load, ESP_GMF_MAX_DELAY);
         priv->in_load = NULL;
     }

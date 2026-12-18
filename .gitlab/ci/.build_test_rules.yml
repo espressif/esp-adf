@@ -59,24 +59,16 @@
 .if_esp32c3: &if_esp32c3 {if: 'IDF_TARGET == "esp32c3"'}
 .if_esp32c6: &if_esp32c6 {if: 'IDF_TARGET == "esp32c6"'}
 .if_esp32p4: &if_esp32p4 {if: 'IDF_TARGET == "esp32p4"'}
+.if_esp32s31: &if_esp32s31 {if: 'IDF_TARGET == "esp32s31"'}
 
 # Per-IDF-version if-condition anchors.
-.if_idf_v6_0:     &if_idf_v6_0     {if: 'IDF_VERSION_MAJOR == 6 and IDF_VERSION_MINOR == 0'}
 .if_not_idf_v5_5: &if_not_idf_v5_5 {if: 'not (IDF_VERSION_MAJOR == 5 and IDF_VERSION_MINOR == 5)'}
 
 # ---------------------------------------------------------------------------
 # Per-app rules
 # ---------------------------------------------------------------------------
-adf_examples/player/play_music_control:
-  disable_test:
-    - *if_idf_v6_0
-  disable_test:
-    - *if_esp32p4
-
+# Requires SC101IOT (720p) camera and 12V WS2811 strip; generic CI S3/S31 boards carry OV3660/SC030IOT without strip.
 adf_examples/vision/led_vision:
   disable_test:
-    - *if_all
-
-components/esp_compact_font/examples/font_benchmark:
-  disable_test:
-    - *if_all
+    - *if_esp32s3
+    - *if_esp32s31

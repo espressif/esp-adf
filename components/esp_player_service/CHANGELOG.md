@@ -1,5 +1,15 @@
 # Changelog
 
+## v1.0.0-beta2
+
+### Bug Fixes
+
+- Fixed feed and linked paths dropping empty EOS frames (`data == NULL`, `size == 0`, `ESP_MEDIA_FRAME_FLAG_EOS`) and prevented empty EOS from starting inactive streams
+- Prevented feed and linked streams from submitting frames to a track after EOS while its peer is still open. Back-to-back sessions now wait for the previous render to drain
+- Clear stale `feed_eos_mask` when an A/V feed session is invalidated so the next write does not stall in drain
+- Re-check `EXCLUSIVE` `DROP` preemption after drain wait so a preempted victim is not restarted
+- Fixed a possible deadlock during unlink, stop and deinit by waking the player before aborting the provider
+
 ## v1.0.0-beta1
 
 ### Bug Fixes

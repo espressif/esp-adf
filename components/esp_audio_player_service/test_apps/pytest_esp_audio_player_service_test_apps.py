@@ -8,6 +8,6 @@ from pytest_embedded_idf.utils import idf_parametrize
 
 
 @pytest.mark.generic
-@idf_parametrize('target', ['esp32s3', 'esp32p4'], indirect=['target'])
+@idf_parametrize('target', ['esp32s3', 'esp32s31', 'esp32p4'], indirect=['target'])
 def test_esp_audio_player_service_ut(dut: IdfDut) -> None:
-    dut.run_all_single_board_cases(timeout=600)
+    dut.run_all_single_board_cases(timeout=180)

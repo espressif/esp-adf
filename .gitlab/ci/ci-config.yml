@@ -1,49 +1,25 @@
 variables:
   # Version configuration
   IDF_VERSIONS:
-    - v5.2:
-        BUILD_IMAGE: "$CI_DOCKER_REGISTRY/esp-env-v5.2:2"
-        TEST_IMAGE: "$CI_DOCKER_REGISTRY/target-test-env-v5.3:1"
-    - v5.3:
-        BUILD_IMAGE: "$CI_DOCKER_REGISTRY/esp-env-v5.3:1"
-        TEST_IMAGE: "$CI_DOCKER_REGISTRY/target-test-env-v5.3:1"
-    - v5.4.3:
-        BUILD_IMAGE: "$CI_DOCKER_REGISTRY/esp-env-v5.4:1"
-        TEST_IMAGE: "$CI_DOCKER_REGISTRY/target-test-env-v5.3:1"
     - v5.5.3:
         BUILD_IMAGE: "$CI_DOCKER_REGISTRY/esp-env-v5.5:3"
         TEST_IMAGE: "$CI_DOCKER_REGISTRY/target-test-env-v5.5:2"
         # alsa-capable image for audio loopback; v5.3 image (py3.9) works for v5.5.x
         AUDIO_LOOPBACK_TEST_IMAGE: "$CI_DOCKER_REGISTRY/target_test_env_v5.3:2"
         AUDIO_LOOPBACK_PYTHONPATH: "/usr/local/lib/python3.9/dist-packages"
-    - v6.0.1:
-        BUILD_IMAGE: "$CI_DOCKER_REGISTRY/esp-env-v6.0:3"
-        TEST_IMAGE: "$CI_DOCKER_REGISTRY/target-test-env-v6.0:2"
+    - release/v6.1:
+        BUILD_IMAGE: "$NEW_CI_IDF_DOCKER_REGISTRY/ci/images/idf-v6.1:1"
+        TEST_IMAGE: "$NEW_CI_IDF_DOCKER_REGISTRY/ci/images/idf-v6.1-target-test:1"
+        # alsa-capable image for audio loopback; v6.0 image (py3.10) works for v6.1
         AUDIO_LOOPBACK_TEST_IMAGE: "$CI_DOCKER_REGISTRY/target_test_env_v6.0:1"
         AUDIO_LOOPBACK_PYTHONPATH: "/usr/local/lib/python3.10/dist-packages"
 
   # Latest version (required): ``${LATEST_IDF_VERSION}``
   # Scanners and generated_triggers in tools/ci/apps.yaml all depend on this field
-  LATEST_IDF_VERSION: v6.0.1
+  LATEST_IDF_VERSION: release/v6.1
 
-  ADF_PATH: "$CI_PROJECT_DIR"
-  PROJECT_ROOT: "$CI_PROJECT_DIR"
-  IDF_PATH: "/root/.espressif/esp-idf"
-  MAKEFLAGS: "-j5 --no-keep-going"
-  GET_SOURCES_ATTEMPTS: "10"
-  ARTIFACT_DOWNLOAD_ATTEMPTS: "10"
-  GIT_STRATEGY: "clone"
-  GIT_SUBMODULE_STRATEGY: "none"
-  PROJECT_TEST_PACKAGE_PATH: "$CI_PROJECT_DIR/tools/adf_test_package"
-  IDF_SKIP_CHECK_SUBMODULES: "1"
-  GIT_DEPTH: "1"
   IDF_EXTRA_ACTIONS_PATH: "./managed_components/espressif__esp_board_manager"
   MAX_APPS_PER_BUILD_JOB: "10"
-
-
-PRIORITY_LIST:
-  - commit_tag
-  - changes
 
 
 SUPPORT_BOARDS:
@@ -71,6 +47,11 @@ SUPPORT_BOARDS:
       chip: "esp32s3"
       board_name: "esp32_s3_korvo_2_3"
       idf_version: ">=4.4,<=${LATEST_IDF_VERSION}"
+      parallel:
+        build_examples: 4
+        build_ut: 2
+        test_examples: 2
+        test_ut: 2
   - ESP32_C3_LYRA_V2:
       chip: "esp32c3"
       board_name: "esp32_c3_lyra"
@@ -83,50 +64,17 @@ SUPPORT_BOARDS:
       chip: "esp32p4"
       board_name: "esp32_p4_function_ev_board"
       idf_version: ">=5.4,<=${LATEST_IDF_VERSION}"
-
-
-# Trigger rule configuration
-# Decide which IDF versions to trigger by file changes, commit messages, or branch names
-trigger_rules:
-  # Rules are evaluated by priority; the first matching rule is used
-
-  # Rule 1: Core component changes - trigger all versions
-  - name: "Core components changed"
-    changes:
-      - "^components/"
-    trigger_versions: all
-
-  # Rule 2: Example code changes - trigger all versions
-  - name: "Examples changed"
-    changes:
-      - "^examples/"
-      - "^adf_examples/"
-    trigger_versions: all
-
-  # Rule 3: Documentation changes - trigger latest version only
-  - name: "Documentation changed"
-    changes:
-      - "^docs/"
-      - "\\.md$"
-      - "\\.rst$"
-    trigger_versions: latest
-
-  # Rule 4: Tool script changes - trigger all versions
-  - name: "Tools changed"
-    changes:
-      - "^tools/"
-      - ".gitlab/"
-      - ".github/"
-    trigger_versions: all
-
-  # Rule 5: Commit message tag - [test-all]
-  - name: "Commit message: [test-all]"
-    commit_tag:
-      - "\\[test-all\\]"
-    trigger_versions: all
-
-  # Rule 6: Commit message tag - [test-latest]
-  - name: "Commit message: [test-latest]"
-    commit_tag:
-      - "\\[test-latest\\]"
-    trigger_versions: latest
+      parallel:
+        build_examples: 4
+        build_ut: 2
+        test_examples: 2
+        test_ut: 2
+  - ESP32_S31_KORVO_1:
+      chip: "esp32s31"
+      board_name: "esp32_s31_korvo_1"
+      idf_version: ">=6.1,<=${LATEST_IDF_VERSION}"
+      parallel:
+        build_examples: 4
+        build_ut: 2
+        test_examples: 2
+        test_ut: 2

@@ -25,3 +25,11 @@ dependencies:
   espressif/esp_lvgl_adapter: "*"
   lvgl/lvgl: "^9.0"
   78/xiaozhi-fonts: "~1.6.0"
+  espressif/esp_hosted:
+    version: "^2.4.2"
+    rules:
+      - if: "target in [esp32p4]"
+  espressif/esp_wifi_remote:
+    version: "^1.0.0"
+    rules:
+      - if: "target in [esp32p4]"

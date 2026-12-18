@@ -94,6 +94,7 @@ static esp_err_t set_url_locked(esp_player_service_t *service, player_stream_slo
         return ret;
     }
     ps_slot_cancel_auto_advance(slot);
+    slot->feed_eos_mask = 0;
     slot->mix.user_paused = false;
     slot->mix.preempt_paused = false;
     slot->mix.preempt_dropped = false;
@@ -263,6 +264,7 @@ esp_err_t esp_player_service_stop(esp_player_service_t *service,
     slot->mix.preempt_paused = false;
     slot->mix.preempt_dropped = false;
     slot->feed_session = false;
+    slot->feed_eos_mask = 0;
     slot->feed_decl_reset = true;
     ps_slot_unlock(slot);
     return ESP_OK;

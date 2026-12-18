@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.0.0-beta2
+
+### Changes
+
+- Add ESP32-P4 and ESP32-S31 support for the `sip_service` example
+
 ## v1.0.0-beta1
 
 ### Bug Fixes

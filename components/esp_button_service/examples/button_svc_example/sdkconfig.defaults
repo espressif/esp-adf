@@ -1,6 +1,3 @@
-# Target
-CONFIG_IDF_TARGET="esp32s3"
-
 # This example only needs esp_service core + event hub (no MCP / HTTP transports).
 CONFIG_ESP_MCP_ENABLE=n
 

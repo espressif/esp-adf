@@ -7,11 +7,15 @@
 
 #include <stdio.h>
 
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+
 #include "unity.h"
 #include "unity_test_utils_memory.h"
 
 #define TEST_MEMORY_LEAK_THRESHOLD           512
 #define TEST_AI_AUDIO_MEMORY_LEAK_THRESHOLD  6144
+#define TEST_TASK_RECLAIM_DELAY_MS           20
 
 static int s_memory_leak_threshold = TEST_MEMORY_LEAK_THRESHOLD;
 
@@ -25,6 +29,8 @@ void setUp(void)
 
 void tearDown(void)
 {
+    /* Tasks that call vTaskDelete(NULL) stay charged until the idle task runs. */
+    vTaskDelay(pdMS_TO_TICKS(TEST_TASK_RECLAIM_DELAY_MS));
     unity_utils_evaluate_leaks_direct(s_memory_leak_threshold);
 }
 

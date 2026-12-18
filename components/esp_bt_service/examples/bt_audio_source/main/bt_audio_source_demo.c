@@ -48,10 +48,10 @@
 
 #include "bt_audio_source_demo.h"
 
-#define DISCOVERY_MARGIN_MS 5000
-#define PLAYER_STREAM_VOICE 0
-#define SD_MOUNT_POINT "/sdcard"
-#define SD_MEDIA_FILE "/sdcard/media0.mp3"
+#define DISCOVERY_MARGIN_MS  5000
+#define PLAYER_STREAM_VOICE  0
+#define SD_MOUNT_POINT       "/sdcard"
+#define SD_MEDIA_FILE        "/sdcard/test.mp3"
 
 /**
  * @brief  Audio source demo context

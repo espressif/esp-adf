@@ -114,11 +114,12 @@ typedef struct player_stream_slot {
     bool                          feed_session;                                       /*!< fill:// or block:// currently running */
     bool                          feed_session_block;                                 /*!< True when the feed URL uses block:// */
     uint8_t                       feed_session_mask;                                  /*!< av_mask last applied to the running feed session */
+    uint8_t                       feed_eos_mask;                                      /*!< Tracks closed by EOS in the current feed session */
     bool                          feed_decl_reset;                                    /*!< Next set_track starts a new track set */
     SemaphoreHandle_t             ctrl_lock;                                          /*!< Recursive; serializes transport control on the slot */
     portMUX_TYPE                  player_lock;                                        /*!< Guards player pointer and query_inflight */
     uint32_t                      query_inflight;                                     /*!< Active lock-free query calls on player */
-    _Atomic uint32_t              submit_inflight;                                    /*!< Active esp_player_submit_frame calls */
+    _Atomic uint32_t              submit_inflight;                                    /*!< Track mask of pending feed writes */
     esp_player_sync_mode_t        sync_mode;                                          /*!< A/V clock for this slot's player */
     esp_player_buffer_config_t    buffer_cfg;                                         /*!< Optional buffer override for this player */
     bool                          buffer_cfg_set;                                     /*!< True when buffer_cfg is valid */

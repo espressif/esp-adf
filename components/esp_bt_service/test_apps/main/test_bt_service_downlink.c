@@ -902,6 +902,9 @@ TEST_CASE("dual - A2DP stereo preempts paired LE mono streams and drops queued R
 
     const int extra = 4;
 
+    /* Hold right-channel reads only while queueing packets and triggering A2DP preemption so the
+     * downlink task cannot drain the queue across cores before evicting the LE streams. */
+    fake_bt_stream_hold_reads(right, true);
     for (int n = 0; n < FAKE_STREAM_QUEUE_LEN - extra; n++) {
         push_frames(right, &tone, 0, 1);
     }
@@ -910,6 +913,8 @@ TEST_CASE("dual - A2DP stereo preempts paired LE mono streams and drops queued R
     wait_refs_within(right, 0, 250);
     TEST_ASSERT_EQUAL(1, fake_bt_stream_refs(a2dp));
 
+    /* Re-enable reads before checking that neither queued nor newly pushed packets are read. */
+    fake_bt_stream_hold_reads(right, false);
     int queued = ((fake_stream_t *)right)->count;
     TEST_ASSERT_GREATER_THAN(0, queued);
     vTaskDelay(pdMS_TO_TICKS(100));

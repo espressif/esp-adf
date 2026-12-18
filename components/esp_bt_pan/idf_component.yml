@@ -1,4 +1,4 @@
-version: "1.0.0-beta1"
+version: "1.0.0-beta2"
 description: Espressif Bluetooth Personal Area Networking module
 url: https://github.com/espressif/esp-adf/tree/master/components/esp_bt_pan
 documentation: https://github.com/espressif/esp-adf/blob/master/components/esp_bt_pan/README.md

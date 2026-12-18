@@ -41,6 +41,23 @@ typedef struct {
 
 static const char *TAG = "PLAYER_SERVICE";
 
+static inline bool frame_is_eos(const esp_media_frame_t *frame)
+{
+    return (frame->flags & ESP_MEDIA_FRAME_FLAG_EOS) != 0;
+}
+
+static inline bool frame_has_valid_payload(const esp_media_frame_t *frame)
+{
+    return (frame->size > 0) ? (frame->data != NULL) : frame_is_eos(frame);
+}
+
+static inline bool ps_state_is_active(esp_player_state_t st)
+{
+    return st == ESP_PLAYER_STATE_PLAYING ||
+           st == ESP_PLAYER_STATE_PREPARING ||
+           st == ESP_PLAYER_STATE_PAUSED;
+}
+
 static esp_err_t get_thread_cfg(esp_player_service_t *service,
                                 uint16_t service_inst_idx,
                                 const char *thread_name,
@@ -490,13 +507,105 @@ static esp_player_err_t player_event_bridge(esp_player_event_msg_t *msg, void *c
     return ESP_PLAYER_ERR_OK;
 }
 
+static esp_err_t wait_feed_drain_locked(player_stream_slot_t *slot, uint8_t track_mask)
+{
+    if ((slot->feed_eos_mask & track_mask) == 0 || !ps_state_is_active(ps_slot_get_play_state(slot))) {
+        return ESP_OK;
+    }
+    if (slot->feed_eos_mask != slot->feed_session_mask || (atomic_load(&slot->submit_inflight) & track_mask)) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    /* Pin the slot while allowing stop/unlink to interrupt the wait. */
+    atomic_fetch_or(&slot->submit_inflight, track_mask);
+    TickType_t start = xTaskGetTickCount();
+    uint32_t gen = slot->transport_gen;
+    esp_err_t ret = ESP_OK;
+    while (ps_state_is_active(ps_slot_get_play_state(slot))) {
+        if (xTaskGetTickCount() - start >= pdMS_TO_TICKS(ESP_PLAYER_SERVICE_FEED_TIMEOUT_MS)) {
+            ret = ESP_ERR_TIMEOUT;
+            break;
+        }
+        ps_slot_unlock(slot);
+        vTaskDelay(pdMS_TO_TICKS(ESP_PLAYER_SERVICE_TASK_JOIN_POLL_MS));
+        ps_slot_lock(slot);
+        if (slot->stop_task) {
+            ret = ESP_ERR_INVALID_STATE;
+            break;
+        }
+        if (gen != slot->transport_gen) {
+            /* A peer waiting on the same drain may have started the next AV run. */
+            if (!slot->feed_session || slot->feed_session_mask != ESP_PLAYER_MASK_AV) {
+                ret = ESP_ERR_INVALID_STATE;
+            }
+            break;
+        }
+    }
+    atomic_fetch_and(&slot->submit_inflight, ~(uint32_t)track_mask);
+    return ret;
+}
+
+static esp_err_t submit_feed_frame_and_unlock(player_stream_slot_t *slot, const esp_media_frame_t *frame,
+                                              uint8_t track_mask, bool block)
+{
+    if (slot->stop_task || slot->player == NULL || (atomic_load(&slot->submit_inflight) & track_mask)) {
+        ps_slot_unlock(slot);
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (slot->feed_eos_mask & track_mask) {
+        ps_slot_unlock(slot);
+        return frame->size == 0 ? ESP_OK : ESP_ERR_INVALID_STATE;
+    }
+    esp_player_handle_t player = slot->player;
+    esp_player_frame_t pf = {
+        .data = frame->size > 0 ? frame->data : NULL,
+        .data_len = (uint32_t)frame->size,
+        .pts = frame->pts > 0 ? (uint64_t)frame->pts : 0,
+        .eos = frame_is_eos(frame),
+        .track_type = track_mask == ESP_PLAYER_MASK_AUDIO ? ESP_PLAYER_TRACK_TYPE_AUDIO : ESP_PLAYER_TRACK_TYPE_VIDEO,
+    };
+    atomic_fetch_or(&slot->submit_inflight, track_mask);
+    if (pf.eos) {
+        slot->feed_eos_mask |= track_mask;
+    }
+    ps_slot_unlock(slot);
+
+    uint32_t timeout_ms = block ? 0 : ESP_PLAYER_SERVICE_FEED_TIMEOUT_MS;
+    esp_err_t ret = ps_player_err_to_esp(esp_player_submit_frame(player, &pf, timeout_ms));
+    if (pf.eos && ret != ESP_OK) {
+        ps_slot_lock(slot);
+        slot->feed_eos_mask &= ~track_mask;
+        ps_slot_unlock(slot);
+    }
+    atomic_fetch_and(&slot->submit_inflight, ~(uint32_t)track_mask);
+    return ret;
+}
+
+static bool should_drop_preempted_frame_locked(const player_stream_slot_t *slot,
+                                               const esp_media_frame_t *frame,
+                                               bool audio_only)
+{
+    if (!slot->mix.preempted || slot->mix.on_preempt != ESP_PLAYER_ON_PREEMPT_DROP) {
+        return false;
+    }
+    esp_player_state_t cur_st = ps_slot_get_play_state(slot);
+    bool cur_active = ps_state_is_active(cur_st);
+    bool eos = frame_is_eos(frame);
+    if (audio_only) {
+        return !eos || slot->mix.preempt_dropped || !cur_active;
+    }
+    return slot->mix.preempt_dropped || !cur_active ||
+           (!eos && frame->type == ESP_MEDIA_TRACK_TYPE_AUDIO);
+}
+
 static esp_err_t write_audio_frame(esp_player_service_t *service, esp_media_stream_id_t stream,
                                    const esp_media_frame_t *frame)
 {
     if (service == NULL || frame == NULL || frame->type != ESP_MEDIA_TRACK_TYPE_AUDIO ||
-        frame->data == NULL || frame->size == 0 || stream >= service->max_stream_num) {
+        !frame_has_valid_payload(frame) || stream >= service->max_stream_num) {
+        ESP_LOGE(TAG, "Write audio frame failed: invalid argument");
         return ESP_ERR_INVALID_ARG;
     }
+    bool eos = frame_is_eos(frame);
     player_stream_slot_t *slot = &service->streams[stream];
     if (!slot->configured || slot->track_id != frame->track_id) {
         slot = find_slot_by_track(service, frame->track_id);
@@ -524,14 +633,9 @@ static esp_err_t write_audio_frame(esp_player_service_t *service, esp_media_stre
         ps_slot_unlock(slot);
         return ESP_ERR_NOT_FOUND;
     }
-    if (slot->mix.preempted && slot->mix.on_preempt == ESP_PLAYER_ON_PREEMPT_DROP) {
-        esp_player_state_t cur_st = ps_slot_get_play_state(slot);
-        bool cur_active = (cur_st == ESP_PLAYER_STATE_PLAYING || cur_st == ESP_PLAYER_STATE_PREPARING || cur_st == ESP_PLAYER_STATE_PAUSED);
-        if (!(frame->flags & ESP_MEDIA_FRAME_FLAG_EOS) ||
-            slot->mix.preempt_dropped || !cur_active) {
-            ps_slot_unlock(slot);
-            return ESP_OK;
-        }
+    if (should_drop_preempted_frame_locked(slot, frame, true)) {
+        ps_slot_unlock(slot);
+        return ESP_OK;
     }
     /* Same test as the A/V path: linked means block:// with no submit timeout. */
     bool block = ps_slot_linked(slot);
@@ -546,13 +650,33 @@ static esp_err_t write_audio_frame(esp_player_service_t *service, esp_media_stre
     }
     slot->mix.source_kind = old_kind;
 
-    esp_err_t ret = ps_ensure_player(service, slot, slot_stream);
+    esp_err_t ret = ESP_OK;
+    if (frame->size > 0) {
+        ret = wait_feed_drain_locked(slot, ESP_PLAYER_MASK_AUDIO);
+        if (ret != ESP_OK) {
+            ps_slot_unlock(slot);
+            return ret;
+        }
+        /* Re-check after drain: ctrl_lock was dropped while polling, so a DROP
+           preemption may have stopped the player in the meantime. */
+        if (should_drop_preempted_frame_locked(slot, frame, true)) {
+            ps_slot_unlock(slot);
+            return ESP_OK;
+        }
+    }
+    esp_player_state_t st = ps_slot_get_play_state(slot);
+    bool active = ps_state_is_active(st);
+    if (eos && frame->size == 0 &&
+        (!active || slot->mix.source_kind != new_kind || block != feed_url_is_block(slot->url))) {
+        ps_slot_unlock(slot);
+        return ESP_OK;
+    }
+
+    ret = ps_ensure_player(service, slot, slot_stream);
     if (ret != ESP_OK) {
         ps_slot_unlock(slot);
         return ret;
     }
-    esp_player_state_t st = ps_slot_get_play_state(slot);
-    bool active = (st == ESP_PLAYER_STATE_PLAYING || st == ESP_PLAYER_STATE_PREPARING || st == ESP_PLAYER_STATE_PAUSED);
     if (!active || (block != feed_url_is_block(slot->url))) {
         char *url = NULL;
         ret = build_feed_url(slot, block, &url);
@@ -585,27 +709,12 @@ static esp_err_t write_audio_frame(esp_player_service_t *service, esp_media_stre
             ps_slot_unlock(slot);
             return ret;
         }
+        slot->feed_session_mask = ESP_PLAYER_MASK_AUDIO;
+        slot->feed_eos_mask = 0;
     } else {
         slot->mix.source_kind = new_kind;
     }
-    if (slot->stop_task || slot->player == NULL) {
-        ps_slot_unlock(slot);
-        return ESP_ERR_INVALID_STATE;
-    }
-    esp_player_handle_t player = slot->player;
-    atomic_fetch_add(&slot->submit_inflight, 1);
-    ps_slot_unlock(slot);
-
-    esp_player_frame_t pf = {
-        .data = frame->data,
-        .data_len = (uint32_t)frame->size,
-        .pts = frame->pts > 0 ? (uint64_t)frame->pts : 0,
-        .eos = (frame->flags & ESP_MEDIA_FRAME_FLAG_EOS) != 0,
-    };
-    uint32_t timeout_ms = block ? 0 : ESP_PLAYER_SERVICE_FEED_TIMEOUT_MS;
-    ret = ps_player_err_to_esp(esp_player_submit_frame(player, &pf, timeout_ms));
-    atomic_fetch_sub(&slot->submit_inflight, 1);
-    return ret;
+    return submit_feed_frame_and_unlock(slot, frame, ESP_PLAYER_MASK_AUDIO, block);
 }
 
 static int feed_track_slot_from_media(esp_media_track_type_t type)
@@ -739,16 +848,19 @@ static esp_err_t ensure_av_feed_session(esp_player_service_t *service,
     slot->feed_session = true;
     slot->feed_session_block = want_block;
     slot->feed_session_mask = mask;
+    slot->feed_eos_mask = 0;
     return ESP_OK;
 }
 
 static esp_err_t write_av_frame(esp_player_service_t *service, esp_media_stream_id_t stream,
                                 const esp_media_frame_t *frame)
 {
-    if (service == NULL || frame == NULL || frame->data == NULL || frame->size == 0 ||
+    if (service == NULL || frame == NULL || !frame_has_valid_payload(frame) ||
         stream >= service->max_stream_num) {
+        ESP_LOGE(TAG, "Write A/V frame failed: invalid argument");
         return ESP_ERR_INVALID_ARG;
     }
+    bool eos = frame_is_eos(frame);
     player_stream_slot_t *slot = &service->streams[stream];
     int track_slot = feed_track_slot_from_media(frame->type);
     if (track_slot == ESP_PLAYER_SERVICE_FEED_TRACK_MAX) {
@@ -780,41 +892,41 @@ static esp_err_t write_av_frame(esp_player_service_t *service, esp_media_stream_
         ps_slot_unlock(slot);
         return ESP_ERR_NOT_FOUND;
     }
-    if (slot->mix.preempted && slot->mix.on_preempt == ESP_PLAYER_ON_PREEMPT_DROP) {
-        esp_player_state_t cur_st = ps_slot_get_play_state(slot);
-        bool cur_active = (cur_st == ESP_PLAYER_STATE_PLAYING || cur_st == ESP_PLAYER_STATE_PREPARING || cur_st == ESP_PLAYER_STATE_PAUSED);
-        if (slot->mix.preempt_dropped || !cur_active ||
-            (!(frame->flags & ESP_MEDIA_FRAME_FLAG_EOS) && frame->type == ESP_MEDIA_TRACK_TYPE_AUDIO)) {
+    if (should_drop_preempted_frame_locked(slot, frame, false)) {
+        ps_slot_unlock(slot);
+        return ESP_OK;
+    }
+    bool block = ps_slot_linked(slot);
+    player_source_kind_t new_kind = block ? PS_SRC_LINK : PS_SRC_FEED;
+    uint8_t session_mask = ps_feed_session_mask(slot);
+    bool session_valid = slot->feed_session && slot->feed_session_block == block && slot->feed_session_mask == session_mask;
+    esp_err_t ret = ESP_OK;
+    if (eos && frame->size == 0) {
+        if (!session_valid || !ps_state_is_active(ps_slot_get_play_state(slot)) || slot->player == NULL ||
+            slot->mix.source_kind != new_kind || (session_mask & track_mask) == 0) {
             ps_slot_unlock(slot);
             return ESP_OK;
         }
+    } else {
+        /* Any mismatch means the running session was invalidated; drop stale EOS
+           state so wait_feed_drain_locked() does not block or reject the next round. */
+        if (!session_valid) {
+            slot->feed_eos_mask = 0;
+        }
+        ret = wait_feed_drain_locked(slot, track_mask);
+        if (ret == ESP_OK && should_drop_preempted_frame_locked(slot, frame, false)) {
+            ps_slot_unlock(slot);
+            return ESP_OK;
+        }
+        if (ret == ESP_OK) {
+            ret = ensure_av_feed_session(service, slot, stream);
+        }
+        if (ret != ESP_OK) {
+            ps_slot_unlock(slot);
+            return ret;
+        }
     }
-    bool block = ps_slot_linked(slot);
-    esp_err_t ret = ensure_av_feed_session(service, slot, stream);
-    if (ret != ESP_OK) {
-        ps_slot_unlock(slot);
-        return ret;
-    }
-    if (slot->stop_task || slot->player == NULL) {
-        ps_slot_unlock(slot);
-        return ESP_ERR_INVALID_STATE;
-    }
-    esp_player_handle_t player = slot->player;
-    atomic_fetch_add(&slot->submit_inflight, 1);
-    ps_slot_unlock(slot);
-
-    esp_player_frame_t pf = {
-        .data = frame->data,
-        .data_len = (uint32_t)frame->size,
-        .pts = frame->pts > 0 ? (uint64_t)frame->pts : 0,
-        .eos = (frame->flags & ESP_MEDIA_FRAME_FLAG_EOS) != 0,
-        .track_type = (track_slot == ESP_PLAYER_SERVICE_FEED_TRACK_AUDIO) ? ESP_PLAYER_TRACK_TYPE_AUDIO
-                                                                          : ESP_PLAYER_TRACK_TYPE_VIDEO,
-    };
-    uint32_t timeout_ms = block ? 0 : ESP_PLAYER_SERVICE_FEED_TIMEOUT_MS;
-    ret = ps_player_err_to_esp(esp_player_submit_frame(player, &pf, timeout_ms));
-    atomic_fetch_sub(&slot->submit_inflight, 1);
-    return ret;
+    return submit_feed_frame_and_unlock(slot, frame, track_mask, block);
 }
 
 static esp_err_t feed_media_frame(esp_player_service_t *service, esp_media_stream_id_t stream,
@@ -951,7 +1063,7 @@ static void player_provider_task(void *arg)
             break;
         }
         if ((frame.flags & ESP_MEDIA_FRAME_FLAG_TRACK_CHANGED) == 0 &&
-            frame.data != NULL && frame.size != 0) {
+            frame_has_valid_payload(&frame)) {
             ret = feed_media_frame(service, stream, &frame);
             if (ret != ESP_OK && ret != ESP_ERR_NOT_SUPPORTED && !slot->stop_task) {
                 ESP_LOGW(TAG, "Failed to feed %s frame: %s",
@@ -1085,10 +1197,11 @@ static void ps_wait_slot_submit_idle(const player_stream_slot_t *slot, unsigned 
 static void stop_slot_provider_task(player_stream_slot_t *slot, unsigned stream)
 {
     slot->stop_task = true;
+    /* Abort waits for held frames, including the one borrowed by BLOCK. */
+    wake_slot_player(slot);
     if (ps_slot_linked(slot)) {
         esp_media_provider_abort(&slot->provider);
     }
-    wake_slot_player(slot);
     ps_wait_slot_provider_join(slot, stream);
 }
 
@@ -1318,15 +1431,10 @@ static esp_err_t audio_player_service_on_deinit(esp_service_t *base)
     /* Drop provider cbs and slot resources before invoking deinit_cb (unlink may be skipped). */
     for (uint8_t i = 0; service->streams != NULL && i < service->max_stream_num; i++) {
         player_stream_slot_t *slot = &service->streams[i];
-        slot->stop_task = true;
-        if (ps_slot_linked(slot)) {
-            esp_media_provider_abort(&slot->provider);
-            esp_media_provider_set_event_cb(&slot->provider, NULL, NULL);
-        }
-        wake_slot_player(slot);
-        ps_wait_slot_provider_join(slot, i);
+        stop_slot_provider_task(slot, i);
         ps_wait_slot_submit_idle(slot, i);
         if (ps_slot_linked(slot)) {
+            esp_media_provider_set_event_cb(&slot->provider, NULL, NULL);
             slot->provider.ops = NULL;
             slot->provider.ctx = NULL;
         }
@@ -1617,12 +1725,15 @@ esp_err_t ps_stop_runtime(esp_player_service_t *service, bool keep_stopped)
     for (uint8_t i = 0; service->streams != NULL && i < service->max_stream_num; i++) {
         service->streams[i].stop_task = true;
     }
+    /* Wake every consumer before any provider waits for its held frames. */
+    for (uint8_t i = 0; service->streams != NULL && i < service->max_stream_num; i++) {
+        wake_slot_player(&service->streams[i]);
+    }
     for (uint8_t i = 0; service->streams != NULL && i < service->max_stream_num; i++) {
         player_stream_slot_t *slot = &service->streams[i];
         if (ps_slot_linked(slot)) {
             esp_media_provider_abort(&slot->provider);
         }
-        wake_slot_player(slot);
     }
     for (uint8_t i = 0; service->streams != NULL && i < service->max_stream_num; i++) {
         player_stream_slot_t *slot = &service->streams[i];
@@ -1634,6 +1745,7 @@ esp_err_t ps_stop_runtime(esp_player_service_t *service, bool keep_stopped)
         slot->audio_slot = NULL;
         player_out_slot_release(service->out, i);
         slot->feed_session = false;
+        slot->feed_eos_mask = 0;
         slot->feed_decl_reset = false;
         free(slot->url);
         slot->url = NULL;

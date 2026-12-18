@@ -1,4 +1,4 @@
-version: "1.0.0-beta1"
+version: "1.0.0-beta2"
 description: Configuration manager with pluggable storage, optional crypto, defaults merge, backup slot, CRC, and primary repair
 url: https://github.com/espressif/esp-adf/tree/master/components/esp_config_manager
 issues: https://github.com/espressif/esp-adf/issues

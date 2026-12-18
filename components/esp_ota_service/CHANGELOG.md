@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.0.0-beta2
+
+### Changes
+
+- Add ESP32-P4/S31 example support, remove hardcoded `ota_ble` target, update partition offsets, and add ESP32-P4 Wi-Fi dependencies
+
 ## v1.0.0-beta1
 
 ### Breaking changes

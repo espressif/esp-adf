@@ -105,6 +105,6 @@ def _run_wakeup_flow(dut: Dut) -> None:
     dut.expect(r'Example finished', timeout=30)
 
 
-@pytest.mark.parametrize('target', ['esp32s3'], indirect=['target'])
+@pytest.mark.parametrize('target', ['esp32s3', 'esp32s31'], indirect=['target'])
 def test_audio_power_save_wakeup(dut: Dut) -> None:
     _run_wakeup_flow(dut)
