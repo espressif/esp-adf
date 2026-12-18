@@ -185,7 +185,6 @@ void app_main(void)
         },
     };
     ESP_ERROR_CHECK(esp_audio_capture_service_apply_setup(capture, &capture_setup));
-    xiaozhi_cfg.service.audio_ai_cfg.capture = capture;
 
     esp_audio_player_service_cfg_t player_cfg = ESP_AUDIO_PLAYER_SERVICE_CFG_DEFAULT();
     esp_player_service_t *player = NULL;

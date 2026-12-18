@@ -39,14 +39,8 @@ static const esp_llm_cap_desc_t s_cap_desc[] = {
 
 static esp_err_t write_json_result(cJSON *json, char *result, size_t result_size)
 {
-    if (json == NULL || result == NULL || result_size == 0) {
-        ESP_LOGE(TAG, "Write result failed: JSON or result buffer is invalid");
-        return ESP_ERR_INVALID_ARG;
-    }
-
     char *payload = cJSON_PrintUnformatted(json);
     if (payload == NULL) {
-        ESP_LOGE(TAG, "Write result failed: JSON serialization failed");
         return ESP_ERR_NO_MEM;
     }
 
@@ -66,19 +60,14 @@ static esp_err_t write_operation_result(char *result, size_t result_size,
 {
     cJSON *root = cJSON_CreateObject();
     if (root == NULL) {
-        ESP_LOGE(TAG, "Write operation result failed: JSON allocation failed");
         return ESP_ERR_NO_MEM;
     }
 
-    bool ok = operation_ret == ESP_OK;
-    esp_err_t ret = ESP_OK;
-    if (!cJSON_AddStringToObject(root, "operation", operation != NULL ? operation : "") ||
-        !cJSON_AddBoolToObject(root, "ok", ok) ||
-        !cJSON_AddNumberToObject(root, "error", operation_ret) ||
-        !cJSON_AddStringToObject(root, "error_name", esp_err_to_name(operation_ret))) {
-        ESP_LOGE(TAG, "Write operation result failed: JSON construction failed");
-        ret = ESP_ERR_NO_MEM;
-    } else {
+    esp_err_t ret = ESP_ERR_NO_MEM;
+    if (cJSON_AddStringToObject(root, "operation", operation) &&
+        cJSON_AddBoolToObject(root, "ok", operation_ret == ESP_OK) &&
+        cJSON_AddNumberToObject(root, "error", operation_ret) &&
+        cJSON_AddStringToObject(root, "error_name", esp_err_to_name(operation_ret))) {
         ret = write_json_result(root, result, result_size);
     }
     cJSON_Delete(root);
@@ -87,12 +76,7 @@ static esp_err_t write_operation_result(char *result, size_t result_size,
 
 static esp_err_t parse_args(const char *args, cJSON **out_root)
 {
-    if (out_root == NULL) {
-        ESP_LOGE(TAG, "Parse arguments failed: out_root is NULL");
-        return ESP_ERR_INVALID_ARG;
-    }
-    const char *json = args != NULL && args[0] != '\0' ? args : "{}";
-    cJSON *root = cJSON_Parse(json);
+    cJSON *root = cJSON_Parse(args != NULL && args[0] != '\0' ? args : "{}");
     if (root == NULL || !cJSON_IsObject(root)) {
         cJSON_Delete(root);
         ESP_LOGE(TAG, "Parse arguments failed: arguments are not a JSON object");
@@ -102,40 +86,26 @@ static esp_err_t parse_args(const char *args, cJSON **out_root)
     return ESP_OK;
 }
 
-static esp_err_t resolve_llm_service(esp_llm_service_t *self, const cJSON *root,
-                                     esp_llm_service_t **out_service, uint16_t *out_index)
+static esp_err_t resolve_llm_service(esp_llm_service_t *self, const cJSON *root)
 {
-    if (self == NULL || out_service == NULL) {
-        ESP_LOGE(TAG, "Resolve session failed: service or out_service is NULL");
+    if (self == NULL) {
         return ESP_ERR_INVALID_ARG;
     }
-    *out_service = NULL;
-    if (out_index != NULL) {
-        *out_index = 0;
-    }
-
-    const cJSON *name_item = root != NULL ? cJSON_GetObjectItemCaseSensitive(root, "name") : NULL;
+    const cJSON *name_item = cJSON_GetObjectItemCaseSensitive(root, "name");
     if (name_item != NULL) {
-        if (!cJSON_IsString(name_item) || name_item->valuestring == NULL || name_item->valuestring[0] == '\0') {
-            ESP_LOGE(TAG, "Resolve session failed: name is invalid");
+        if (!cJSON_IsString(name_item) || name_item->valuestring[0] == '\0') {
             return ESP_ERR_INVALID_ARG;
         }
         if (strcmp(name_item->valuestring, session_instance_name(self)) != 0) {
-            ESP_LOGE(TAG, "Resolve session failed: name '%s' is not this service",
-                     name_item->valuestring);
             return ESP_ERR_NOT_FOUND;
         }
-        *out_service = self;
         return ESP_OK;
     }
 
-    /* Both selectors are optional in the schema; an omitted index means 0 (this instance). */
-    const cJSON *index_item = root != NULL ? cJSON_GetObjectItemCaseSensitive(root, "index") : NULL;
+    const cJSON *index_item = cJSON_GetObjectItemCaseSensitive(root, "index");
     if (index_item != NULL && (!cJSON_IsNumber(index_item) || index_item->valuedouble != 0)) {
-        ESP_LOGE(TAG, "Resolve session failed: name or index is invalid");
         return ESP_ERR_INVALID_ARG;
     }
-    *out_service = self;
     return ESP_OK;
 }
 
@@ -143,7 +113,6 @@ static cJSON *capability_names_create(esp_llm_capability_t caps)
 {
     cJSON *names = cJSON_CreateArray();
     if (names == NULL) {
-        ESP_LOGE(TAG, "Create capability names failed: JSON allocation failed");
         return NULL;
     }
     for (size_t i = 0; i < sizeof(s_cap_desc) / sizeof(s_cap_desc[0]); ++i) {
@@ -169,22 +138,19 @@ static const char *session_instance_name(esp_llm_service_t *service)
     return "";
 }
 
-static esp_err_t append_session_fields(cJSON *obj, uint16_t index,
-                                       esp_llm_service_t *service, esp_llm_capability_t capabilities)
+static esp_err_t append_session_fields(cJSON *obj, esp_llm_service_t *service)
 {
+    esp_llm_capability_t capabilities = service->effective_capabilities;
     cJSON *cap_names = capability_names_create(capabilities);
     if (cap_names == NULL) {
         return ESP_ERR_NO_MEM;
     }
-    const char *adapter_name = esp_llm_adapter_name(service);
-    const char *instance_name = session_instance_name(service);
-    if (!cJSON_AddNumberToObject(obj, "index", index) ||
-        !cJSON_AddStringToObject(obj, "name", instance_name) ||
-        !cJSON_AddStringToObject(obj, "backend", adapter_name) ||
+    if (!cJSON_AddNumberToObject(obj, "index", 0) ||
+        !cJSON_AddStringToObject(obj, "name", session_instance_name(service)) ||
+        !cJSON_AddStringToObject(obj, "backend", esp_llm_adapter_name(service)) ||
         !cJSON_AddNumberToObject(obj, "capabilities", capabilities) ||
         !cJSON_AddItemToObject(obj, "capability_names", cap_names)) {
         cJSON_Delete(cap_names);
-        ESP_LOGE(TAG, "Append session fields failed: JSON construction failed");
         return ESP_ERR_NO_MEM;
     }
     return ESP_OK;
@@ -193,60 +159,31 @@ static esp_err_t append_session_fields(cJSON *obj, uint16_t index,
 static esp_err_t tool_list(esp_llm_service_t *service, char *result, size_t result_size)
 {
     if (service == NULL) {
-        ESP_LOGE(TAG, "List sessions failed: service is NULL");
         return ESP_ERR_INVALID_ARG;
     }
 
     cJSON *root = cJSON_CreateObject();
-    cJSON *services = cJSON_CreateArray();
-    if (root == NULL || services == NULL) {
-        cJSON_Delete(root);
-        cJSON_Delete(services);
-        ESP_LOGE(TAG, "List sessions failed: JSON allocation failed");
-        return ESP_ERR_NO_MEM;
-    }
-
-    esp_err_t ret = ESP_OK;
-    esp_llm_capability_t capabilities = (esp_llm_capability_t)0;
-    if (esp_llm_service_get_capabilities(service, &capabilities) != ESP_OK) {
-        ESP_LOGW(TAG, "List sessions: session could not be queried");
-    } else {
-        cJSON *entry = cJSON_CreateObject();
-        if (entry == NULL) {
+    cJSON *services = root != NULL ? cJSON_AddArrayToObject(root, "services") : NULL;
+    cJSON *entry = services != NULL ? cJSON_CreateObject() : NULL;
+    esp_err_t ret = ESP_ERR_NO_MEM;
+    if (entry != NULL && cJSON_AddBoolToObject(root, "ok", true)) {
+        ret = append_session_fields(entry, service);
+        if (ret == ESP_OK && !cJSON_AddItemToArray(services, entry)) {
             ret = ESP_ERR_NO_MEM;
-        } else {
-            ret = append_session_fields(entry, 0, service, capabilities);
-            if (ret != ESP_OK) {
-                cJSON_Delete(entry);
-            } else if (!cJSON_AddItemToArray(services, entry)) {
-                cJSON_Delete(entry);
-                ret = ESP_ERR_NO_MEM;
-            }
+        }
+        if (ret == ESP_OK) {
+            entry = NULL;
+            ret = write_json_result(root, result, result_size);
         }
     }
-
-    if (ret == ESP_OK &&
-        (!cJSON_AddBoolToObject(root, "ok", true) ||
-         !cJSON_AddItemToObject(root, "services", services))) {
-        ret = ESP_ERR_NO_MEM;
-    }
-    if (ret == ESP_OK) {
-        ret = write_json_result(root, result, result_size);
-    }
-    if (cJSON_GetObjectItemCaseSensitive(root, "services") != services) {
-        cJSON_Delete(services);
-    }
+    cJSON_Delete(entry);
     cJSON_Delete(root);
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "List sessions failed: %s", esp_err_to_name(ret));
-    }
     return ret;
 }
 
 static esp_err_t tool_send_string(esp_llm_service_t *self, const char *args,
                                   char *result, size_t result_size,
-                                  const char *field, const char *log_what,
-                                  const char *operation,
+                                  const char *field, const char *operation,
                                   esp_err_t (*fn)(esp_llm_service_t *service, const char *value))
 {
     cJSON *root = NULL;
@@ -255,63 +192,36 @@ static esp_err_t tool_send_string(esp_llm_service_t *self, const char *args,
         return ret;
     }
     const cJSON *item = cJSON_GetObjectItemCaseSensitive(root, field);
-    esp_llm_service_t *service = NULL;
     if (!cJSON_IsString(item) || item->valuestring == NULL) {
         cJSON_Delete(root);
-        ESP_LOGE(TAG, "%s failed: %s is invalid", log_what, field);
         return ESP_ERR_INVALID_ARG;
     }
-    ret = resolve_llm_service(self, root, &service, NULL);
+    ret = resolve_llm_service(self, root);
     if (ret == ESP_OK) {
-        ret = fn(service, item->valuestring);
+        ret = fn(self, item->valuestring);
     }
     esp_err_t json_ret = write_operation_result(result, result_size, operation, ret);
     cJSON_Delete(root);
     return ret == ESP_OK ? json_ret : ret;
 }
 
-static esp_err_t tool_send_text(esp_llm_service_t *self, const char *args,
-                                char *result, size_t result_size)
-{
-    return tool_send_string(self, args, result, result_size, "text", "Send text tool",
-                            "esp_llm_service_send_text", esp_llm_service_send_text);
-}
-
-static esp_err_t start_service(esp_llm_service_t *service)
-{
-    return esp_service_start(ESP_SERVICE_BASE(service));
-}
-
-static esp_err_t stop_service(esp_llm_service_t *service)
-{
-    return esp_service_stop(ESP_SERVICE_BASE(service));
-}
-
 static esp_err_t tool_session_control(esp_llm_service_t *self, const char *args,
                                       char *result, size_t result_size,
                                       const char *operation,
-                                      esp_err_t (*fn)(esp_llm_service_t *service))
+                                      esp_err_t (*fn)(esp_service_t *base))
 {
     cJSON *root = NULL;
     esp_err_t ret = parse_args(args, &root);
     if (ret != ESP_OK) {
         return ret;
     }
-    esp_llm_service_t *service = NULL;
-    ret = resolve_llm_service(self, root, &service, NULL);
+    ret = resolve_llm_service(self, root);
     if (ret == ESP_OK) {
-        ret = fn(service);
+        ret = fn != NULL ? fn(ESP_SERVICE_BASE(self)) : esp_llm_service_cancel_response(self);
     }
     esp_err_t json_ret = write_operation_result(result, result_size, operation, ret);
     cJSON_Delete(root);
     return ret == ESP_OK ? json_ret : ret;
-}
-
-static esp_err_t tool_send_custom_data(esp_llm_service_t *self, const char *args,
-                                       char *result, size_t result_size)
-{
-    return tool_send_string(self, args, result, result_size, "data", "Send custom data tool",
-                            "esp_llm_service_send_custom_data", esp_llm_service_send_custom_data);
 }
 
 static esp_err_t tool_get_session(esp_llm_service_t *self, const char *args,
@@ -323,48 +233,31 @@ static esp_err_t tool_get_session(esp_llm_service_t *self, const char *args,
         return ret;
     }
 
-    esp_llm_service_t *service = NULL;
-    uint16_t index = 0;
-    ret = resolve_llm_service(self, root, &service, &index);
+    ret = resolve_llm_service(self, root);
     if (ret != ESP_OK) {
-        goto fail;
-    }
-
-    esp_llm_capability_t capabilities = (esp_llm_capability_t)0;
-    ret = esp_llm_service_get_capabilities(service, &capabilities);
-    if (ret != ESP_OK) {
-        goto fail;
-    }
-
-    cJSON *response = cJSON_CreateObject();
-    if (response == NULL ||
-        !cJSON_AddBoolToObject(response, "ok", true)) {
-        cJSON_Delete(response);
-        cJSON_Delete(root);
-        ESP_LOGE(TAG, "Get session tool failed: JSON construction failed");
-        return ESP_ERR_NO_MEM;
-    }
-    ret = append_session_fields(response, index, service, capabilities);
-    if (ret == ESP_OK) {
-        ret = write_json_result(response, result, result_size);
-    }
-    cJSON_Delete(response);
-    cJSON_Delete(root);
-    return ret;
-
-fail:
-    {
         esp_err_t json_ret = write_operation_result(result, result_size,
                                                     "esp_llm_service_get_session", ret);
         cJSON_Delete(root);
         return json_ret == ESP_OK ? ret : json_ret;
     }
+
+    cJSON *response = cJSON_CreateObject();
+    if (response == NULL || !cJSON_AddBoolToObject(response, "ok", true)) {
+        ret = ESP_ERR_NO_MEM;
+    } else {
+        ret = append_session_fields(response, self);
+        if (ret == ESP_OK) {
+            ret = write_json_result(response, result, result_size);
+        }
+    }
+    cJSON_Delete(response);
+    cJSON_Delete(root);
+    return ret;
 }
 
 esp_err_t esp_llm_service_mcp_schema_get(const char **out_schema)
 {
     if (out_schema == NULL) {
-        ESP_LOGE(TAG, "Get schema failed: out_schema is NULL");
         return ESP_ERR_INVALID_ARG;
     }
     *out_schema = (const char *)esp_llm_service_mcp_json_start;
@@ -378,35 +271,31 @@ esp_err_t esp_llm_service_tool_invoke(esp_service_t *service,
                                       size_t result_size)
 {
     if (tool == NULL || tool->name == NULL || result == NULL || result_size == 0) {
-        ESP_LOGE(TAG, "Invoke tool failed: invalid argument");
         return ESP_ERR_INVALID_ARG;
     }
     esp_llm_service_t *self = (esp_llm_service_t *)service;
-    if (strcmp(tool->name, "esp_llm_service_list") == 0) {
+    const char *name = tool->name;
+    if (strcmp(name, "esp_llm_service_list") == 0) {
         return tool_list(self, result, result_size);
     }
-    if (strcmp(tool->name, "esp_llm_service_get_session") == 0) {
+    if (strcmp(name, "esp_llm_service_get_session") == 0) {
         return tool_get_session(self, args, result, result_size);
     }
-    if (strcmp(tool->name, "esp_llm_service_start") == 0) {
-        return tool_session_control(self, args, result, result_size, "esp_llm_service_start",
-                                    start_service);
+    if (strcmp(name, "esp_llm_service_start") == 0) {
+        return tool_session_control(self, args, result, result_size, name, esp_service_start);
     }
-    if (strcmp(tool->name, "esp_llm_service_stop") == 0) {
-        return tool_session_control(self, args, result, result_size, "esp_llm_service_stop",
-                                    stop_service);
+    if (strcmp(name, "esp_llm_service_stop") == 0) {
+        return tool_session_control(self, args, result, result_size, name, esp_service_stop);
     }
-    if (strcmp(tool->name, "esp_llm_service_send_text") == 0) {
-        return tool_send_text(self, args, result, result_size);
+    if (strcmp(name, "esp_llm_service_cancel_response") == 0) {
+        return tool_session_control(self, args, result, result_size, name, NULL);
     }
-    if (strcmp(tool->name, "esp_llm_service_send_custom_data") == 0) {
-        return tool_send_custom_data(self, args, result, result_size);
+    if (strcmp(name, "esp_llm_service_send_text") == 0) {
+        return tool_send_string(self, args, result, result_size, "text", name, esp_llm_service_send_text);
     }
-    if (strcmp(tool->name, "esp_llm_service_cancel_response") == 0) {
-        return tool_session_control(self, args, result, result_size,
-                                    "esp_llm_service_cancel_response",
-                                    esp_llm_service_cancel_response);
+    if (strcmp(name, "esp_llm_service_send_custom_data") == 0) {
+        return tool_send_string(self, args, result, result_size, "data", name, esp_llm_service_send_custom_data);
     }
-    ESP_LOGW(TAG, "Invoke tool: tool '%s' is not supported", tool->name);
+    ESP_LOGW(TAG, "Invoke tool: tool '%s' is not supported", name);
     return ESP_ERR_NOT_SUPPORTED;
 }

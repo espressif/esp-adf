@@ -5,7 +5,7 @@
 
 ## Example Brief
 
-This example demonstrates a Xiaozhi voice conversation on ESP32-C3, C5, or C6. After Wi-Fi provisioning and activation, WakeNet starts a session, the device uploads Opus, and it plays the reply. Another wake word interrupts playback. Prompt tones report provisioning, activation, connection, and wake-up. The LCD shows status, an emotion, and one sentence.
+This example demonstrates a Xiaozhi voice conversation on ESP32, ESP32-C3, C5, C6, S3, S31, and P4. After Wi-Fi provisioning and activation, WakeNet starts a session, the device uploads Opus, and it plays the reply. Another wake word interrupts playback. Prompt tones report provisioning, activation, connection, and wake-up. On boards with an LCD, the display shows status, an emotion, and one sentence.
 
 Capture and playback share one `esp_lite_audio_service` codec task. The example does not create a GMF pipeline and does not change the capture or player services.
 
@@ -32,7 +32,7 @@ Boot starts a player for provisioning and activation prompts, then releases it. 
 
 ### Hardware Required
 
-ESP32-C3, C5, or C6 with at least 8 MB flash and Wi-Fi. The microphone, speaker, LCD, and button come from the board selected with `esp_board_manager`. The example uses those board devices and does not hard-code GPIO numbers. Input and output are 16 kHz PCM16. The default microphone gain is 30 dB and can be changed in menuconfig.
+ESP32, ESP32-C3, C5, C6, S3, S31, or P4 (paired with an `esp_hosted` Wi-Fi companion such as ESP32-C6) with at least 8 MB flash (16 MB required for ESP32-S31/ESP32-P4) and Wi-Fi. The microphone, speaker, LCD, and button come from the board selected with `esp_board_manager`. The example uses those board devices and does not hard-code GPIO numbers. Input and output are 16 kHz PCM16. The default microphone gain is 30 dB and can be changed in menuconfig (`40 dB` in `sdkconfig.defaults.esp32s31`).
 
 ### Default IDF Branch
 
@@ -52,19 +52,27 @@ Set up the ESP-IDF environment, then enter this example:
 cd adf_examples/ai_agent/esp_llm_xiaozhi_lite_app
 idf.py set-target <target>
 idf.py bmgr -b <board>
+idf.py reconfigure
 idf.py menuconfig
 idf.py build
 idf.py -p PORT flash monitor
 ```
 
-Run `idf.py set-target` (for example `esp32c3`, `esp32c5`, or `esp32c6`) before `idf.py bmgr`. ESP32-C3 loads `sdkconfig.defaults.esp32c3`. An existing `sdkconfig` is not overwritten by those defaults. `idf.py flash` writes the application, the model partition, and the prompt partition.
+Run `idf.py set-target` (for example `esp32`, `esp32c3`, `esp32c5`, `esp32c6`, `esp32s3`, `esp32s31`, or `esp32p4`) before `idf.py bmgr` and `idf.py reconfigure` so `board_manager.defaults` and target defaults (`sdkconfig.defaults.<target>`) take effect cleanly. Target-specific defaults:
+- `esp32`: `sdkconfig.defaults.esp32` (240 MHz CPU and internal-RAM/IRAM savings compatible with both PSRAM and non-PSRAM boards).
+- `esp32c3`: `sdkconfig.defaults.esp32c3` (internal-RAM Wi-Fi/TLS/task optimizations).
+- `esp32s3`: `sdkconfig.defaults.esp32s3` (240 MHz CPU, PSRAM BSS/TLS placement, WakeNet9 TTS model; PSRAM mode/speed comes from the selected board).
+- `esp32s31`: `sdkconfig.defaults.esp32s31` (`partitions.s31.csv`, 40 dB mic gain, WakeNet9 TTS model).
+- `esp32p4`: `sdkconfig.defaults.esp32p4` (`partitions.p4.csv` with `0xA000` partition table offset and 4 MB OTA slots, PSRAM BSS/TLS placement, WakeNet9 TTS model; `esp_hosted` / `esp_wifi_remote` companion target defaults to `esp32c6` unless overridden by the board).
+
+An existing `sdkconfig` is not overwritten by those defaults. `idf.py flash` writes the application, the model partition, and the prompt partition. `CONFIG_XIAOZHI_LITE_DISPLAY` depends on `ESP_BOARD_DEV_DISPLAY_LCD_SUPPORT`, so boards without an LCD build automatically in headless mode.
 
 Menuconfig items:
 
 - `Xiaozhi Lite application`: display toggle (`Show XiaoZhi emotions, status and dialogue on the board LCD`), BOOT button, WakeNet and wake phrase, volume, microphone input gain (`Microphone input gain (dB)`), Wi-Fi SSID and password, HTTP provisioning, OTA (`Install firmware offered by the activation server`), and run duration.
-- `ESP Speech Recognition`: WakeNet9s model. The default phrase is “你好小智” and must match the selected model.
-- `Xiaozhi Assistant`: activation server (`Default OTA URL`) and protocol settings; `Store chat vision explain endpoints` is disabled in `sdkconfig.defaults.esp32c3`.
-- `Install firmware offered by the activation server`: enabled by default, so the example flashes firmware provided by the activation server (using the 16384-byte mbedTLS incoming fragment length and certificate bundle set in `sdkconfig.defaults`). Disable it if the server offers an image built for a different board or example.
+- `ESP Speech Recognition`: WakeNet model (`WakeNet9s` by default; `WakeNet9 TTS` on `esp32s3`/`esp32s31`/`esp32p4`). The default phrase is “你好小智” and must match the selected model.
+- `Xiaozhi Assistant`: activation server (`Default OTA URL`) and protocol settings; `Store chat vision explain endpoints` is disabled in `sdkconfig.defaults`.
+- `Install firmware offered by the activation server`: enabled by default, so the example flashes firmware provided by the activation server or triggered by MCP `self.upgrade_firmware` (using the 16384-byte mbedTLS incoming fragment length and certificate bundle set in `sdkconfig.defaults`). Disable it if the server offers an image built for a different board or example.
 
 ## How to Use the Example
 

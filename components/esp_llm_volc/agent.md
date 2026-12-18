@@ -107,15 +107,16 @@ ESP_ERROR_CHECK(esp_llm_volc_create(&cfg, &llm));
 
 ## Events
 
-| `common_id` | Typical `backend_event_name` | Payload |
-|---|---|---|
-| `CONNECTED` | `CONNECTED` | RTC joined |
-| `MEDIA_READY` | `MEDIA_READY` | media path ready |
-| `DISCONNECTED` | `DISCONNECTED` | room left |
-| `TEXT` | `TEXT` | subtitle / transcript when present |
-| `ERROR` | `ERROR` | text |
-| `FINISHED` | — | answer finished |
-| `WAKEUP` / `VAD` | — | from AFE |
+Common events (`common_id != ESP_LLM_EVENT_NONE`) clear `backend_event_name` to `NULL` before publish:
+
+| `common_id` | Payload |
+|---|---|
+| `CONNECTED` | RTC joined |
+| `MEDIA_READY` | media path ready |
+| `DISCONNECTED` | room left |
+| `ERROR` | text |
+| `FINISHED` | answer finished |
+| `WAKEUP` / `VAD` | from AFE |
 
 Raw backend names:
 
@@ -123,6 +124,7 @@ Raw backend names:
 |---|---|
 | `CONV_STATUS` | status name text: `Listening` / `Thinking` / `Answering` / `Interrupted` / `AnswerFinish` |
 | `MESSAGE` | JSON from the engine |
+| `TOKEN_WILL_EXPIRE` | empty; token nearing expiration |
 
 `CONV_STATUS` carries the name as text, not the SDK enum, so applications do
 not need `volc_conv_ai.h`. `FINISHED` follows `Interrupted` and `AnswerFinish`.

@@ -18,11 +18,11 @@
 
 - `esp_mcp_t` 由应用创建和持有，可在不重建 MCP 工具的情况下重启 LLM 服务。
 - 因为 `espressif/esp_xiaozhi` 的传输事件不携带 chat 句柄，同一时刻仅支持一个活跃的 `esp_llm_xiaozhi` 实例。
-- `ESP_LLM_EVENT_MEDIA_READY` 在音频通道打开（并核对协商为 16 kHz 单声道 Opus）**且**开始聆听请求成功后上报。
+- `ESP_LLM_EVENT_MEDIA_READY` 在音频通道打开（并核对协商为 8–48 kHz 单声道 Opus）**且**开始聆听请求成功后上报。
 - 下行 PTS 使用包到达时的单调时间，用于媒体队列排序，并非 Opus 解码时长测量值。
 
 ## 示例工程
 
 - 基础语音对话示例：[xiaozhi_voice_chat](./examples/xiaozhi_voice_chat)
 - 完整智能体示例（ESP32-S3，支持 AFE AEC/VAD/WakeNet、EFC 表情动画、摄像头识图与 OTA）：[esp_llm_xiaozhi_agent_app](../../adf_examples/ai_agent/esp_llm_xiaozhi_agent_app)
-- 轻量级内部 RAM 示例（ESP32-C3/C5/C6，基于 `esp_lite_audio_service`）：[esp_llm_xiaozhi_lite_app](../../adf_examples/ai_agent/esp_llm_xiaozhi_lite_app)
+- 轻量级内部 RAM 示例（ESP32/C3/C5/C6/S3/S31/P4，基于 `esp_lite_audio_service`）：[esp_llm_xiaozhi_lite_app](../../adf_examples/ai_agent/esp_llm_xiaozhi_lite_app)

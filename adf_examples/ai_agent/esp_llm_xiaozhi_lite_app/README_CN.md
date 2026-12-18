@@ -5,9 +5,9 @@
 
 ## 例程简介
 
-本例程演示 ESP32-C3/C5/C6 通过小智服务进行语音对话。设备完成 Wi-Fi 配网和激活后，
+本例程演示 ESP32 / ESP32-C3 / C5 / C6 / S3 / S31 / P4 通过小智服务进行语音对话。设备完成 Wi-Fi 配网和激活后，
 使用 WakeNet 唤醒、上传 Opus 语音并播放回复；再次唤醒可打断回复。
-配网、激活、连接和唤醒状态通过小智原版提示音反馈，LCD 显示状态、表情与对话文本。
+配网、激活、连接和唤醒状态通过小智原版提示音反馈；在带 LCD 的板卡上显示状态、表情与对话文本（无屏板卡自动关闭 LCD 支持）。
 
 ### 典型场景
 
@@ -71,8 +71,8 @@ WakeNet 持续运行。
 
 ### 硬件要求
 
-ESP32-C3/C5/C6、至少 8 MB flash、Wi-Fi。麦克风、扬声器、LCD 和按键由 `esp_board_manager` 所选板卡提供，程序使用板级设备，不写死 GPIO。
-输入输出为 16 kHz PCM16。麦克风增益默认为 30 dB，可在 menuconfig 中修改。
+ESP32 / ESP32-C3 / C5 / C6 / S3 / S31 / P4（P4 需搭配 `esp_hosted` Wi-Fi 协处理器，默认 `esp32c6`）、至少 8 MB flash（ESP32-S31/ESP32-P4 需 16 MB flash）和 Wi-Fi。麦克风、扬声器、LCD 和按键由 `esp_board_manager` 所选板卡提供，程序使用板级设备，不写死 GPIO。
+输入输出为 16 kHz PCM16。麦克风增益默认为 30 dB，可在 menuconfig 中修改（`sdkconfig.defaults.esp32s31` 默认为 40 dB）。
 
 ### 默认 IDF 分支
 
@@ -101,26 +101,26 @@ cd adf_examples/ai_agent/esp_llm_xiaozhi_lite_app
 
 idf.py set-target <target>
 idf.py bmgr -b <board>
+idf.py reconfigure
 idf.py menuconfig
 idf.py build
 idf.py -p PORT flash monitor
 ```
 
-先执行 `idf.py set-target`（例如 `esp32c3`、`esp32c5` 或 `esp32c6`），再执行 `idf.py bmgr`。
-已有 sdkconfig 时，在 `Serial flasher config` 确认 flash 为 8 MB；board defaults 不会覆盖已保存的全部设置。
-首次安装 board manager 时，按其 assistant 提示完成下载；已有独立安装可将 `IDF_EXTRA_ACTIONS_PATH`
-设为包含 `idf_ext.py` 的 `esp_board_manager` 目录。
+先执行 `idf.py set-target`（例如 `esp32`、`esp32c3`、`esp32c5`、`esp32c6`、`esp32s3`、`esp32s31` 或 `esp32p4`），再执行 `idf.py bmgr` 和 `idf.py reconfigure`（切换板卡/芯片时确保已清理旧 `sdkconfig`），使 `board_manager.defaults` 与目标 defaults 完整生效。各芯片补充配置：
+- `esp32`：[`sdkconfig.defaults.esp32`](sdkconfig.defaults.esp32)（240 MHz 主频及 IRAM/内部 RAM 优化，兼容有/无 PSRAM 板卡）。
+- `esp32c3`：[`sdkconfig.defaults.esp32c3`](sdkconfig.defaults.esp32c3)（内部 RAM 的 Wi-Fi/TLS/栈优化；无 PSRAM）。
+- `esp32s3`：[`sdkconfig.defaults.esp32s3`](sdkconfig.defaults.esp32s3)（240 MHz 主频、PSRAM BSS/TLS 分配及 WakeNet9 TTS 模型；PSRAM 模式与频率由所选板卡决定）。
+- `esp32s31`：[`sdkconfig.defaults.esp32s31`](sdkconfig.defaults.esp32s31)（`partitions.s31.csv`、40 dB 麦克风增益、WakeNet9 TTS 模型）。
+- `esp32p4`：[`sdkconfig.defaults.esp32p4`](sdkconfig.defaults.esp32p4)（[`partitions.p4.csv`](partitions.p4.csv)、`0xA000` 分区表偏移及 4 MB OTA 分区、PSRAM BSS/TLS 分配及 WakeNet9 TTS 模型；`esp_hosted`/`esp_wifi_remote` 协处理器默认 `esp32c6`，由板卡按需覆盖）。
 
-ESP32-C3 自动加载 [`sdkconfig.defaults.esp32c3`](sdkconfig.defaults.esp32c3)，同步参考小智的
-Wi-Fi 缓冲、IRAM、IPv4、idle 栈和 TLS 内存设置。C3 默认使用 WPA2/IPv4，关闭 WPA3 和企业认证。
-已有 `sdkconfig` 的设置优先于 defaults；迁移现有配置时需在 menuconfig 中同步这些项。
-8 MB flash 和分区仍由本例程及 board manager 配置，C5/C6 使用通用 defaults。
+已有 sdkconfig 时，在 `Serial flasher config` 确认 flash 容量；`board_manager.defaults` 与 `sdkconfig.defaults.<target>` 不会覆盖已存在的 `sdkconfig`。此外，`CONFIG_XIAOZHI_LITE_DISPLAY` 依赖 `ESP_BOARD_DEV_DISPLAY_LCD_SUPPORT`，无屏板卡会自动关闭 LCD 显示路径。
 
 menuconfig 项目：
 
 - `Xiaozhi Lite application`：LCD 显示开关（`Show XiaoZhi emotions, status and dialogue on the board LCD`）、BOOT 按键、WakeNet 与唤醒词、输出音量、麦克风输入增益（`Microphone input gain (dB)`）、Wi-Fi SSID/密码、HTTP 配网、固件升级开关（`Install firmware offered by the activation server`）和运行时长。本例程使用单声道 ADC 布局，不含独立的 `Xiaozhi display` 菜单或麦克风声道选择项。
-- `ESP Speech Recognition`：选择 WakeNet9s 模型；默认“你好小智”，须与实际唤醒词一致。
-- `Xiaozhi Assistant`：激活服务地址（`Default OTA URL`）和协议参数；`Xiaozhi Assistant -> Store chat vision explain endpoints` 在 `sdkconfig.defaults.esp32c3` 中默认关闭，避免分配 chat vision 缓冲。
+- `ESP Speech Recognition`：选择 WakeNet 模型（默认 `WakeNet9s`，`esp32s3`/`esp32s31`/`esp32p4` 默认 `WakeNet9 TTS`）；默认唤醒词“你好小智”，须与实际模型一致。
+- `Xiaozhi Assistant`：激活服务地址（`Default OTA URL`）和协议参数；`Xiaozhi Assistant -> Store chat vision explain endpoints` 在 `sdkconfig.defaults` 中默认关闭，避免分配 chat vision 缓冲。
   UDP/MQTT 栈分别使用其现有配置项；更新已有 `sdkconfig` 时需同步 defaults。
 - `Xiaozhi Lite application -> Install firmware offered by the activation server`：默认开启，设备会下载并安装激活服务器下发（或 MCP `self.upgrade_firmware` 触发）的固件。若所用服务器下发的是其他板卡或例程的固件，请在 menuconfig 中关闭此选项。该选项依赖 `mbedTLS -> TLS maximum incoming fragment length` 为 `16384` 并开启证书 bundle（已在 `sdkconfig.defaults` 中配置）。
   OTA service 的 HTTP source 没有 ESP HTTPS OTA 的分段请求配置，不能用旧的 partial download
@@ -131,7 +131,7 @@ menuconfig 项目：
   `esp_ota_service_confirm_update()` 确认新固件，避免配网或服务器异常期间重启触发回滚，再按需发起下一版升级。
 
 `idf.py flash` 同时下载应用、model 分区和本地提示音分区。
-分区包含两个 3 MiB OTA slot、1 MiB model 和 896 KiB 提示音 SPIFFS。
+分区包含两个 3 MiB OTA slot（ESP32-S31/ESP32-P4 为两个 4 MiB OTA slot）、1 MiB model 和 896 KiB 提示音 SPIFFS。
 本例程所选 WakeNet 模型约 123 KiB；更换模型后须重新检查 model 分区容量。
 
 ## 如何使用例程

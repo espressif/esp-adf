@@ -2,6 +2,7 @@ menu "Xiaozhi Lite application"
     config XIAOZHI_LITE_DISPLAY
         bool "Show XiaoZhi emotions, status and dialogue on the board LCD"
         default y
+        depends on ESP_BOARD_DEV_DISPLAY_LCD_SUPPORT
 
     config XIAOZHI_LITE_BOOT_BUTTON
         bool "Enable board BOOT button for conversation / startup provisioning"

@@ -13,6 +13,7 @@ idf_component_register(
         esp_audio_capture_service
         esp_audio_player_service
         esp_board_manager
+        gmf_ai_audio
         esp_video_capture_service
         esp_video_codec
         esp_video_player_service

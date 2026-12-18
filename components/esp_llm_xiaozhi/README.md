@@ -18,11 +18,11 @@ Xiaozhi protocol adapter for [esp_llm_service](../esp_llm_service), connecting E
 
 - The application owns the `esp_mcp_t` engine and may restart the LLM service without recreating its MCP tools.
 - Only one active `esp_llm_xiaozhi` instance is supported because `espressif/esp_xiaozhi` transport events do not identify their originating chat handle.
-- `ESP_LLM_EVENT_MEDIA_READY` is emitted after the audio channel opens (negotiated 16 kHz mono Opus) **and** the listen request succeeds.
+- `ESP_LLM_EVENT_MEDIA_READY` is emitted after the audio channel opens (negotiated 8–48 kHz mono Opus) **and** the listen request succeeds.
 - Downlink PTS uses monotonic packet arrival time for media ordering rather than Opus decode duration.
 
 ## Examples
 
 - Minimal voice chat: [xiaozhi_voice_chat](./examples/xiaozhi_voice_chat)
 - Full-featured agent (ESP32-S3, AFE AEC/VAD/WakeNet, EFC emotions, camera vision, OTA): [esp_llm_xiaozhi_agent_app](../../adf_examples/ai_agent/esp_llm_xiaozhi_agent_app)
-- Lightweight internal-RAM agent (ESP32-C3/C5/C6 via `esp_lite_audio_service`): [esp_llm_xiaozhi_lite_app](../../adf_examples/ai_agent/esp_llm_xiaozhi_lite_app)
+- Lightweight internal-RAM agent (ESP32/C3/C5/C6/S3/S31/P4 via `esp_lite_audio_service`): [esp_llm_xiaozhi_lite_app](../../adf_examples/ai_agent/esp_llm_xiaozhi_lite_app)

@@ -22,7 +22,7 @@ extern "C" {
 #define APP_MEDIA_TTS_STREAM     ((esp_media_stream_id_t)0)
 #define APP_MEDIA_PROMPT_STREAM  ((esp_media_stream_id_t)1)
 
-/* Korvo-2 ES7210. 0xff uses the last ADC slot as the AEC reference. */
+/* Korvo-2 ES7210. 0xff resolves the "RE" slot from the board ADC label. */
 #define APP_MEDIA_MIC_GAIN_DB  32.0f
 #define APP_MEDIA_REF_GAIN_DB  20.0f
 #define APP_MEDIA_REF_CHANNEL  0xff
@@ -78,15 +78,14 @@ esp_err_t app_media_open(app_media_t *media, const esp_llm_xiaozhi_cfg_t *xz_cfg
 esp_err_t app_media_start(app_media_t *media, esp_llm_service_t *llm);
 
 /**
- * @brief  Stop capture, the LLM, and the player, then unlink them
+ * @brief  Stop capture, the player, and the LLM, then unlink them
  *
  *         A NULL media pointer is already stopped. Not thread-safe. Not ISR-safe.
  *
  * @param[in,out]  media  Media from app_media_open()
  *
  * @return
- *       - ESP_OK  On success, including when nothing was started
- *       - Others  First error returned while stopping or unlinking
+ *       - ESP_OK  Always; stop and unlink errors are logged
  */
 esp_err_t app_media_stop(app_media_t *media);
 

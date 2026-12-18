@@ -28,6 +28,7 @@
 #if CONFIG_XIAOZHI_WIFI_HTTP_PROV
 #include "esp_mac.h"
 #include "esp_wifi_service_prov_http.h"
+#include "soc/soc_caps.h"
 #endif  /* CONFIG_XIAOZHI_WIFI_HTTP_PROV */
 
 #include "app_agent.h"
@@ -100,18 +101,15 @@ static void wifi_service_event_handler(const adf_event_t *event, void *ctx)
 static esp_err_t app_network_stop(app_network_t *network)
 {
     if (network == NULL) {
-        ESP_LOGE(TAG, "Stop network failed: network is NULL");
-        return ESP_ERR_INVALID_ARG;
+        return ESP_OK;
     }
-    esp_err_t result = ESP_OK;
     if (network->wifi != NULL) {
         (void)esp_service_stop(ESP_SERVICE_BASE(network->wifi));
         (void)esp_service_event_unsubscribe(ESP_SERVICE_BASE(network->wifi), NULL, ADF_EVENT_ANY_ID);
-        esp_err_t destroy_ret = esp_wifi_service_destroy(network->wifi);
-        if (destroy_ret != ESP_OK) {
-            ESP_LOGE(TAG, "Destroy Wi-Fi service failed: %s; retaining network dependencies",
-                     esp_err_to_name(destroy_ret));
-            return destroy_ret;
+        esp_err_t ret = esp_wifi_service_destroy(network->wifi);
+        if (ret != ESP_OK) {
+            ESP_LOGE(TAG, "Destroy Wi-Fi service failed: %s", esp_err_to_name(ret));
+            return ret;
         }
         network->wifi = NULL;
     }
@@ -133,7 +131,8 @@ static esp_err_t app_network_stop(app_network_t *network)
         vEventGroupDelete(network->net_events);
         network->net_events = NULL;
     }
-    return result;
+    network->prompt_player = NULL;
+    return ESP_OK;
 }
 
 static esp_err_t app_network_start(app_network_t *network, esp_player_service_t *prompt_player)
@@ -179,7 +178,12 @@ static esp_err_t app_network_start(app_network_t *network, esp_player_service_t 
     if (need_prov) {
         uint8_t mac[6] = {0};
         /* Same as xiaozhi-esp32 WifiConfigurationAp::GetSsid(): "Xiaozhi-%02X%02X". */
-        if (esp_read_mac(mac, ESP_MAC_WIFI_SOFTAP) == ESP_OK) {
+#if SOC_WIFI_SUPPORTED
+        esp_err_t mac_ret = esp_read_mac(mac, ESP_MAC_WIFI_SOFTAP);
+#else
+        esp_err_t mac_ret = esp_read_mac(mac, ESP_MAC_BASE);
+#endif  /* SOC_WIFI_SUPPORTED */
+        if (mac_ret == ESP_OK) {
             snprintf(network->ap_ssid, sizeof(network->ap_ssid), "Xiaozhi-%02X%02X", mac[4], mac[5]);
         } else {
             snprintf(network->ap_ssid, sizeof(network->ap_ssid), "Xiaozhi");
@@ -285,14 +289,10 @@ static esp_err_t app_network_start(app_network_t *network, esp_player_service_t 
     ESP_LOGI(TAG, "Start 'network': Wi-Fi connected");
     return ESP_OK;
 
-fail: {
+fail:
     ESP_LOGE(TAG, "Start network failed: %s", esp_err_to_name(ret));
-    esp_err_t cleanup_ret = app_network_stop(network);
-    if (cleanup_ret != ESP_OK) {
-        ESP_LOGW(TAG, "Network cleanup: %s", esp_err_to_name(cleanup_ret));
-    }
+    app_network_stop(network);
     return ret;
-}
 }
 
 static esp_err_t app_platform_start(void)
@@ -343,7 +343,8 @@ static void app_platform_stop(void)
 
 void app_main(void)
 {
-    app_network_t network = {0};
+    /* Wi-Fi callbacks retain this context after app_main returns. */
+    static app_network_t network;
     app_agent_t *agent = NULL;
     esp_err_t result = app_platform_start();
     if (result == ESP_OK) {
@@ -369,24 +370,38 @@ void app_main(void)
     if (result == ESP_OK) {
         ESP_LOGI(TAG, "Start 'xiaozhi_agent': ready");
         if (CONFIG_XIAOZHI_RUN_TIME_SEC == 0) {
-            while (true) {
-                vTaskDelay(pdMS_TO_TICKS(1000));
-            }
+            /* The services own their tasks. Let IDF reclaim the main task stack. */
+            return;
         }
         for (int i = 0; i < CONFIG_XIAOZHI_RUN_TIME_SEC; i++) {
             vTaskDelay(pdMS_TO_TICKS(1000));
         }
     }
 
+    /* Detach Wi-Fi callbacks from the borrowed prompt player before destroying the agent. */
+    if (network.wifi != NULL) {
+        (void)esp_service_event_unsubscribe(ESP_SERVICE_BASE(network.wifi), NULL, ADF_EVENT_ANY_ID);
+    }
+    network.prompt_player = NULL;
     if (agent != NULL) {
-        (void)app_agent_destroy(&agent);
+        esp_err_t ret = app_agent_destroy(&agent);
+        if (ret != ESP_OK && result == ESP_OK) {
+            result = ret;
+        }
+        if (agent != NULL) {
+            ESP_LOGE(TAG, "Skip network and platform teardown: active agent remains");
+            return;
+        }
     }
-    (void)app_network_stop(&network);
-    if (agent == NULL && network.wifi == NULL) {
-        app_platform_stop();
-    } else {
-        ESP_LOGE(TAG, "Skip platform teardown: active services remain");
+    esp_err_t net_ret = app_network_stop(&network);
+    if (net_ret != ESP_OK) {
+        if (result == ESP_OK) {
+            result = net_ret;
+        }
+        ESP_LOGE(TAG, "Skip platform teardown: active network remains");
+        return;
     }
+    app_platform_stop();
 
     if (result != ESP_OK) {
         ESP_LOGE(TAG, "Stop application failed: %s", esp_err_to_name(result));

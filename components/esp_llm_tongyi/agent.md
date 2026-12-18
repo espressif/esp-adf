@@ -50,14 +50,14 @@ under `ESP Tongyi` also sets WebSocket buffer, send, and image limits.
 ## Streams
 
 `ESP_LLM_TONGYI_CFG_DEFAULT()` enables `AUDIO_UP` and `AUDIO_DN` (Opus, 16 kHz).
-`VIDEO_UP` is present but disabled. `VIDEO_DN` is not supported.
+`VIDEO_UP` and `VIDEO_DN` are not supported.
 
 | Stream | Supported | Notes |
 |---|---|---|
 | `AUDIO_UP` | Yes | Linked capture. Format comes from `cfg.service.streams[]` |
 | `AUDIO_DN` | Yes | TTS Opus through the service downlink provider |
 | `VIDEO_UP` | No | Rejected if enabled |
-| `VIDEO_DN` | No | Not advertised |
+| `VIDEO_DN` | No | Rejected if enabled |
 
 Vision is **one-shot**, not a linked camera stream. Push a JPEG with
 `esp_llm_service_send_frame()`.
@@ -112,17 +112,16 @@ replies “请先进入探索视界” and ignores the JPEG.
 
 ## Events
 
-Subscribe with `esp_service_event_subscribe()`. Common IDs:
+Subscribe with `esp_service_event_subscribe()`. Common events (`common_id != ESP_LLM_EVENT_NONE`) clear `backend_event_name` to `NULL` before publish:
 
-| `common_id` | Typical `backend_event_name` | Payload |
-|---|---|---|
-| `CONNECTED` | `CONNECTED` | none |
-| `DISCONNECTED` | `DISCONNECTED` | none |
-| `MEDIA_READY` | `SESSION_READY` | session is Started |
-| `TEXT` | `SPEECH_CONTENT` / `RESPONDING_CONTENT` | user ASR or assistant text |
-| `ERROR` | `ERROR` | JSON from the platform; plain text for SDK errors (reconnect exhausted, RX assembly failure) |
-| `FINISHED` | — | chat turn complete |
-| `WAKEUP` / `VAD` | — | from AFE, not Tongyi |
+| `common_id` | Payload |
+|---|---|
+| `CONNECTED` | none |
+| `DISCONNECTED` | none |
+| `MEDIA_READY` | session is Started |
+| `TEXT` | user ASR or assistant text |
+| `ERROR` | JSON from the platform; plain text for SDK errors (reconnect exhausted, RX assembly failure) |
+| `WAKEUP` / `VAD` | from AFE, not Tongyi |
 
 Raw backend names (`ESP_LLM_EVENT_NONE`):
 

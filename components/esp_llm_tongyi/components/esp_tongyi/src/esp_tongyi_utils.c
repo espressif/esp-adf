@@ -21,21 +21,11 @@ esp_err_t esp_tongyi_base64_encoded_size(size_t data_len, size_t *out_len)
         ESP_LOGE(TAG, "Base64 encoded size failed: out_len is NULL");
         return ESP_ERR_INVALID_ARG;
     }
-    if (data_len > SIZE_MAX - 2U) {
+    if (data_len > ((SIZE_MAX - 1U) / 4U) * 3U) {
         ESP_LOGE(TAG, "Base64 encoded size failed: encoded size overflow, data_len=%zu", data_len);
         return ESP_ERR_INVALID_SIZE;
     }
-    size_t groups = (data_len + 2U) / 3U;
-    if (groups > SIZE_MAX / 4U) {
-        ESP_LOGE(TAG, "Base64 encoded size failed: encoded size overflow, data_len=%zu", data_len);
-        return ESP_ERR_INVALID_SIZE;
-    }
-    size_t encoded = groups * 4U;
-    if (encoded > SIZE_MAX - 1U) {
-        ESP_LOGE(TAG, "Base64 encoded size failed: encoded size overflow, data_len=%zu", data_len);
-        return ESP_ERR_INVALID_SIZE;
-    }
-    *out_len = encoded + 1U;
+    *out_len = ((data_len + 2U) / 3U) * 4U + 1U;
     return ESP_OK;
 }
 

@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.0.0-beta2
+
+### Changes
+
+- Simplified Volc adapter lifecycle/event handling and reused `esp_llm_service` helpers
+- Removed `CONFIG_ESP_LLM_VOLC_ENABLE` Kconfig option (component is always built when included in dependencies)
+
 ## v1.0.0-beta1
 
 ### Bug Fixes

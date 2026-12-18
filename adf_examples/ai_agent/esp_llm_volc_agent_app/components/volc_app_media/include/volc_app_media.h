@@ -94,9 +94,8 @@ esp_err_t volc_app_media_start(volc_app_media_t *media, esp_llm_service_t *llm);
  * @param[in]  media  Media handle returned by volc_app_media_create()
  *
  * @return
- *       - ESP_OK               On success, including when already stopped
+ *       - ESP_OK               Always when @p media is valid; stop and unlink errors are logged
  *       - ESP_ERR_INVALID_ARG  If @p media is NULL
- *       - Others               First error returned during stop or unlink
  */
 esp_err_t volc_app_media_stop(volc_app_media_t *media);
 

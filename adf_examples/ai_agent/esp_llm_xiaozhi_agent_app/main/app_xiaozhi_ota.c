@@ -28,10 +28,6 @@ static const char *TAG = "APP_XZ_OTA";
 #define OTA_EVT_FAIL  BIT1
 #define OTA_WAIT_MS   (10 * 60 * 1000)
 
-typedef struct {
-    EventGroupHandle_t  events;
-} ota_wait_t;
-
 esp_err_t app_xiaozhi_ota_confirm_if_pending(void)
 {
     bool pending = false;
@@ -56,9 +52,9 @@ esp_err_t app_xiaozhi_ota_confirm_if_pending(void)
 
 static void on_ota_event(const adf_event_t *event, void *ctx)
 {
-    ota_wait_t *wait = (ota_wait_t *)ctx;
+    EventGroupHandle_t events = (EventGroupHandle_t)ctx;
     if (event == NULL || event->payload == NULL ||
-        event->payload_len < sizeof(esp_ota_service_event_t) || wait == NULL) {
+        event->payload_len < sizeof(esp_ota_service_event_t) || events == NULL) {
         return;
     }
     const esp_ota_service_event_t *evt = (const esp_ota_service_event_t *)event->payload;
@@ -76,9 +72,9 @@ static void on_ota_event(const adf_event_t *event, void *ctx)
         }
         case ESP_OTA_SERVICE_EVT_SESSION_END:
             if (evt->session_end.aborted || evt->session_end.failed_count > 0) {
-                xEventGroupSetBits(wait->events, OTA_EVT_DONE | OTA_EVT_FAIL);
+                xEventGroupSetBits(events, OTA_EVT_DONE | OTA_EVT_FAIL);
             } else {
-                xEventGroupSetBits(wait->events, OTA_EVT_DONE);
+                xEventGroupSetBits(events, OTA_EVT_DONE);
             }
             break;
         default:
@@ -118,10 +114,8 @@ esp_err_t app_xiaozhi_ota_upgrade(esp_player_service_t *player,
         return ret;
     }
 
-    ota_wait_t wait = {
-        .events = xEventGroupCreate(),
-    };
-    if (wait.events == NULL) {
+    EventGroupHandle_t events = xEventGroupCreate();
+    if (events == NULL) {
         ESP_LOGE(TAG, "OTA failed: no memory");
         esp_ota_service_destroy(svc);
         return ESP_ERR_NO_MEM;
@@ -129,7 +123,7 @@ esp_err_t app_xiaozhi_ota_upgrade(esp_player_service_t *player,
 
     adf_event_subscribe_info_t sub = ADF_EVENT_SUBSCRIBE_INFO_DEFAULT();
     sub.handler = on_ota_event;
-    sub.handler_ctx = &wait;
+    sub.handler_ctx = events;
     ret = esp_service_event_subscribe((esp_service_t *)svc, &sub);
     if (ret != ESP_OK) {
         goto fail;
@@ -179,7 +173,7 @@ esp_err_t app_xiaozhi_ota_upgrade(esp_player_service_t *player,
         goto fail;
     }
 
-    EventBits_t bits = xEventGroupWaitBits(wait.events, OTA_EVT_DONE | OTA_EVT_FAIL,
+    EventBits_t bits = xEventGroupWaitBits(events, OTA_EVT_DONE | OTA_EVT_FAIL,
                                            pdFALSE, pdFALSE, pdMS_TO_TICKS(OTA_WAIT_MS));
     if (bits == 0) {
         ESP_LOGE(TAG, "OTA timed out after %u ms; restarting to protect active OTA task",
@@ -194,7 +188,7 @@ esp_err_t app_xiaozhi_ota_upgrade(esp_player_service_t *player,
 
     ESP_LOGI(TAG, "OTA complete: written, rebooting");
     if (esp_ota_service_destroy(svc) == ESP_OK) {
-        vEventGroupDelete(wait.events);
+        vEventGroupDelete(events);
     }
     esp_restart();
     return ESP_OK;
@@ -206,7 +200,7 @@ fail:
         esp_restart();
         return ret;
     }
-    vEventGroupDelete(wait.events);
+    vEventGroupDelete(events);
     xiaozhi_app_display_set_status(XZ_STR_ERROR);
     xiaozhi_app_display_set_message("升级失败");
     return ret;

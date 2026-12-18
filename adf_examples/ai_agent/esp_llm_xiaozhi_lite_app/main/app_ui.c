@@ -152,59 +152,54 @@ static esp_err_t build_screen(struct app_screen *screen)
 
 static esp_err_t screen_stop(struct app_screen *screen)
 {
-    esp_err_t first_err = ESP_OK;
+    esp_err_t result = ESP_OK;
     if (screen->status != NULL || screen->emotion != NULL || screen->message != NULL) {
-        esp_err_t  ret = esp_lv_adapter_lock(-1);
-        if (ret != ESP_OK) {
-            ESP_LOGE(TAG, "Stop display failed: lock returned %s", esp_err_to_name(ret));
-            first_err = ret;
-        } else {
+        esp_err_t lock_ret = esp_lv_adapter_lock(-1);
+        if (lock_ret == ESP_OK) {
             if (screen->status != NULL) {
                 lv_obj_delete(screen->status);
+                screen->status = NULL;
             }
             if (screen->emotion != NULL) {
                 lv_obj_delete(screen->emotion);
+                screen->emotion = NULL;
             }
             if (screen->message != NULL) {
                 lv_obj_delete(screen->message);
+                screen->message = NULL;
             }
-            screen->status = NULL;
-            screen->emotion = NULL;
-            screen->message = NULL;
             esp_lv_adapter_unlock();
+        } else {
+            ESP_LOGE(TAG, "Stop display: LVGL lock failed: %s", esp_err_to_name(lock_ret));
+            return lock_ret;
         }
     }
     if (screen->display != NULL) {
         esp_err_t ret = esp_lv_adapter_unregister_display(screen->display);
         if (ret != ESP_OK) {
-            ESP_LOGE(TAG, "Stop display failed: %s", esp_err_to_name(ret));
-            if (first_err == ESP_OK) {
-                first_err = ret;
-            }
+            ESP_LOGE(TAG, "Stop display: unregister failed: %s", esp_err_to_name(ret));
+            return ret;
         }
         screen->display = NULL;
     }
     if (screen->adapter_inited) {
         esp_err_t ret = esp_lv_adapter_deinit();
         if (ret != ESP_OK) {
-            ESP_LOGE(TAG, "Stop display failed: %s", esp_err_to_name(ret));
-            if (first_err == ESP_OK) {
-                first_err = ret;
-            }
+            ESP_LOGE(TAG, "Stop display: LVGL deinit failed: %s", esp_err_to_name(ret));
+            return ret;
         }
         screen->adapter_inited = false;
     }
     if (screen->lcd_inited) {
         esp_err_t ret = esp_board_manager_deinit_device_by_name(ESP_BOARD_DEVICE_NAME_DISPLAY_LCD);
         if (ret != ESP_OK) {
-            ESP_LOGE(TAG, "Stop display failed: %s", esp_err_to_name(ret));
-            if (first_err == ESP_OK) {
-                first_err = ret;
-            }
+            ESP_LOGE(TAG, "Stop display: LCD deinit failed: %s", esp_err_to_name(ret));
+            result = ret;
+        } else {
+            screen->lcd_inited = false;
         }
-        screen->lcd_inited = false;
     }
-    return first_err;
+    return result;
 }
 
 static esp_err_t screen_start(struct app_screen *screen)
@@ -359,18 +354,22 @@ esp_err_t app_ui_stop(app_t *app)
         if (button_ret != ESP_OK) {
             ESP_LOGE(TAG, "Stop BOOT button failed: %s", esp_err_to_name(button_ret));
             result = button_ret;
+        } else {
+            app->boot_button = NULL;
         }
-        app->boot_button = NULL;
     }
 #endif  /* defined(CONFIG_XIAOZHI_LITE_BOOT_BUTTON) && defined(CONFIG_ESP_BOARD_DEV_BUTTON_SUPPORT) */
 #ifdef CONFIG_XIAOZHI_LITE_DISPLAY
     if (app->screen != NULL) {
-        esp_err_t ret = screen_stop(app->screen);
-        if (ret != ESP_OK && result == ESP_OK) {
-            result = ret;
+        esp_err_t screen_ret = screen_stop(app->screen);
+        if (screen_ret != ESP_OK) {
+            if (result == ESP_OK) {
+                result = screen_ret;
+            }
+        } else {
+            free(app->screen);
+            app->screen = NULL;
         }
-        free(app->screen);
-        app->screen = NULL;
     }
 #endif  /* CONFIG_XIAOZHI_LITE_DISPLAY */
     return result;

@@ -18,7 +18,6 @@ Adapter 只拥有 BRTC 引擎和房间会话。Capture 和 player 仍归应用�
 - 通过通用 API 输入文本、取消回答，以及发送 backend 原生引擎命令
 - 通过 `esp_llm_baidu_send_text_to_tts()` 直接朗读，不发起对话查询
 - 通过 `esp_llm_baidu_send_function_call_result()` 回复 FunctionCall
-- 通过 `esp_llm_baidu_set_enhance_query()` 为每次提问追加上下文
 - Audio AI 功能挂载到应用 capture 上：AEC、NS、VAD 和 WakeNet
 - 提供借用原始引擎和 RTC client 句柄的出口，用于未封装的 SDK 调用
 
@@ -94,7 +93,6 @@ agent 模式下，场景决定会话需要哪些媒体流。场景配置与 `esp
 
 | 选项 | 默认值 |
 | --- | --- |
-| `ESP_LLM_BAIDU_ENABLE` | 开启；依赖 `ESP_LLM_SERVICE_ENABLE` |
 | `ESP_LLM_BAIDU_AGENT_AUDIO_CODEC` | 应用侧编解码并透传的 OPUS；也可选由 SDK 编成 G.722 的 PCM |
 | `ESP_LLM_BAIDU_VOICE_INTERRUPT_ENABLE` | 开启，`ESP_LLM_BAIDU_VOICE_INTERRUPT_LEVEL` 为 80；只影响 `ESP_LLM_BAIDU_ENGINE_CFG_DEFAULT()` 的默认值 |
 | `ESP_LLM_BAIDU_VIDEO_CODEC` | JPEG；也可选 H.264 |
@@ -109,7 +107,6 @@ agent 模式下，场景决定会话需要哪些媒体流。场景配置与 `esp
 | --- | --- | --- |
 | `esp_llm_baidu_send_text_to_tts()` | Agent | 朗读 UTF-8 文本，不发起对话查询 |
 | `esp_llm_baidu_send_function_call_result()` | Agent | 回复 `FUNCTION_CALL` 事件 |
-| `esp_llm_baidu_set_enhance_query()` | Agent | 为每次用户提问追加上下文 |
 | `esp_llm_baidu_backend_acquire()` | 两者 | 借用原始引擎和 RTC client 句柄 |
 | `esp_llm_baidu_backend_release()` | 两者 | 归还借用的句柄 |
 
@@ -132,7 +129,7 @@ if (esp_llm_baidu_backend_acquire(llm, &backend) == ESP_OK) {
 - 借用期间会持有引擎互斥锁并钉住 adapter 上下文。请尽量缩短借用时间、在同一线程内成对调用，期间不要调用其他 LLM API；漏掉 release 会让 destroy 死锁。
 - 所有上行必须在 `esp_service_start()` 之前 link；对运行中的服务 link 会返回 `ESP_ERR_INVALID_STATE`。
 - player 要在 LLM 之前启动，capture 要在其之后启动，AFE sidecar 才能挂载。停止顺序相反。
-- 下行音频和生成图像都走服务下行通路，需要 link 一个视频播放器来接收。
+- 下行音频和生成图像都走服务下行通路，需要 link 一个视频播放器来接收（若音视频播放生命周期相互独立，可开启 `cfg.service.disable_shared_downlink_cache = true` 并将 `AUDIO_DN` 与 `VIDEO_DN` 分别 link 到不同的播放器流）。
 - 场景只声明协议层需求。还要打开 `cfg.service.streams[]` 中对应的条目，否则能力掩码会把它们求交去掉。
 - 相机 JPEG 宽高与 LCD 尺寸无关；采集尺寸必须匹配一个真实存在的 esp-video 传感器 mode。
 - 许可证密钥和应用凭据属于机密。量产构建中请勿把它们留在提交的默认值里。

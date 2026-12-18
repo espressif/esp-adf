@@ -25,33 +25,14 @@ struct app_agent {
     esp_llm_service_t *llm;    /*!< Application-owned Volc LLM service */
 };
 
-static void record_first_error(esp_err_t *result, esp_err_t error)
-{
-    if (*result == ESP_OK && error != ESP_OK) {
-        *result = error;
-    }
-}
-
 static esp_err_t validate_account_config(void)
 {
-    if (strlen(CONFIG_VOLC_IOT_INSTANCE_ID) == 0) {
-        ESP_LOGE(TAG, "Validate configuration failed: Volc IoT instance ID is empty");
-        return ESP_ERR_INVALID_STATE;
-    }
-    if (strlen(CONFIG_VOLC_IOT_PRODUCT_KEY) == 0) {
-        ESP_LOGE(TAG, "Validate configuration failed: Volc IoT product key is empty");
-        return ESP_ERR_INVALID_STATE;
-    }
-    if (strlen(CONFIG_VOLC_IOT_PRODUCT_SECRET) == 0) {
-        ESP_LOGE(TAG, "Validate configuration failed: Volc IoT product secret is empty");
-        return ESP_ERR_INVALID_STATE;
-    }
-    if (strlen(CONFIG_VOLC_IOT_DEVICE_NAME) == 0) {
-        ESP_LOGE(TAG, "Validate configuration failed: Volc IoT device name is empty");
-        return ESP_ERR_INVALID_STATE;
-    }
-    if (strlen(CONFIG_VOLC_BOT_ID) == 0) {
-        ESP_LOGE(TAG, "Validate configuration failed: Volc bot ID is empty");
+    if (CONFIG_VOLC_IOT_INSTANCE_ID[0] == '\0' ||
+        CONFIG_VOLC_IOT_PRODUCT_KEY[0] == '\0' ||
+        CONFIG_VOLC_IOT_PRODUCT_SECRET[0] == '\0' ||
+        CONFIG_VOLC_IOT_DEVICE_NAME[0] == '\0' ||
+        CONFIG_VOLC_BOT_ID[0] == '\0') {
+        ESP_LOGE(TAG, "Validate configuration failed: Volc IoT credentials or bot ID are incomplete");
         return ESP_ERR_INVALID_STATE;
     }
     return ESP_OK;
@@ -237,19 +218,13 @@ esp_err_t app_agent_create(app_agent_t **out_agent)
     return ESP_OK;
 
 fail:
-    {
-        esp_err_t cleanup_ret = app_agent_destroy(out_agent);
-        if (cleanup_ret != ESP_OK) {
-            ESP_LOGW(TAG, "Create cleanup failed: %s", esp_err_to_name(cleanup_ret));
-        }
-    }
+    (void)app_agent_destroy(out_agent);
     return ret;
 }
 
 esp_err_t app_agent_start(app_agent_t *agent)
 {
     if (agent == NULL) {
-        ESP_LOGE(TAG, "Start failed: agent is NULL");
         return ESP_ERR_INVALID_ARG;
     }
     return volc_app_media_start(agent->media, agent->llm);
@@ -258,42 +233,37 @@ esp_err_t app_agent_start(app_agent_t *agent)
 esp_err_t app_agent_stop(app_agent_t *agent)
 {
     if (agent == NULL) {
-        ESP_LOGE(TAG, "Stop failed: agent is NULL");
         return ESP_ERR_INVALID_ARG;
     }
-    if (agent->media == NULL) {
-        return ESP_OK;
-    }
-    return volc_app_media_stop(agent->media);
+    return agent->media != NULL ? volc_app_media_stop(agent->media) : ESP_OK;
 }
 
 esp_err_t app_agent_destroy(app_agent_t **agent)
 {
     if (agent == NULL || *agent == NULL) {
-        ESP_LOGE(TAG, "Destroy failed: agent handle is NULL");
         return ESP_ERR_INVALID_ARG;
     }
 
     app_agent_t *ctx = *agent;
-    esp_err_t result = app_agent_stop(ctx);
     if (ctx->llm != NULL) {
         (void)esp_service_event_unsubscribe(ESP_SERVICE_BASE(ctx->llm), NULL, ADF_EVENT_ANY_ID);
-        record_first_error(&result, esp_llm_service_destroy(&ctx->llm));
+    }
+    (void)app_agent_stop(ctx);
+    if (ctx->llm != NULL) {
+        esp_err_t ret = esp_llm_service_destroy(&ctx->llm);
         if (ctx->llm != NULL) {
-            ESP_LOGW(TAG, "Destroy deferred: LLM service retained for cleanup retry");
-            return result;
+            return ret != ESP_OK ? ret : ESP_ERR_INVALID_STATE;
         }
     }
     if (ctx->media != NULL) {
-        record_first_error(&result, volc_app_media_destroy(&ctx->media));
+        esp_err_t ret = volc_app_media_destroy(&ctx->media);
         if (ctx->media != NULL) {
-            ESP_LOGW(TAG, "Destroy deferred: media resources retained for cleanup retry");
-            return result;
+            return ret != ESP_OK ? ret : ESP_ERR_INVALID_STATE;
         }
     }
 
     free(ctx);
     *agent = NULL;
     ESP_LOGI(TAG, "Destroy 'volc_agent'");
-    return result;
+    return ESP_OK;
 }

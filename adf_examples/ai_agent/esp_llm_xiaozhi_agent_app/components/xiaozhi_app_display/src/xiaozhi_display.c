@@ -7,18 +7,15 @@
 #include "xiaozhi_display_priv.h"
 
 #include <string.h>
+#include <sys/lock.h>
 
 #include "dev_display_lcd.h"
 #include "esp_board_manager_includes.h"
 #include "esp_log.h"
-#include "freertos/FreeRTOS.h"
-#include "freertos/semphr.h"
 
 static const char *TAG = "XZ_APP_DISPLAY";
 
-static StaticSemaphore_t s_lock_buf;
-static SemaphoreHandle_t s_lock;
-static portMUX_TYPE s_lock_init_mux = portMUX_INITIALIZER_UNLOCKED;
+static _lock_t s_lock;
 
 static const xiaozhi_app_display_ops_t *s_ops;
 static void *s_ctx;
@@ -26,19 +23,12 @@ static bool s_inited;
 
 static void lock_api(void)
 {
-    if (s_lock == NULL) {
-        portENTER_CRITICAL(&s_lock_init_mux);
-        if (s_lock == NULL) {
-            s_lock = xSemaphoreCreateMutexStatic(&s_lock_buf);
-        }
-        portEXIT_CRITICAL(&s_lock_init_mux);
-    }
-    (void)xSemaphoreTake(s_lock, portMAX_DELAY);
+    _lock_acquire(&s_lock);
 }
 
 static void unlock_api(void)
 {
-    (void)xSemaphoreGive(s_lock);
+    _lock_release(&s_lock);
 }
 
 esp_err_t xiaozhi_board_lcd_acquire(xiaozhi_board_lcd_t *out)

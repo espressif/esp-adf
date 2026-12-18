@@ -110,7 +110,7 @@ esp_llm_service_send_frame(llm, &image);
 ## 注意事项
 
 - Wi-Fi 连上后要用 SNTP 同步时钟。时钟不准会导致 TLS 握手失败。
-- DEFAULT 宏默认关闭 `VIDEO_UP`，并应保持关闭；视觉走 `send_frame()`，而不是 link 视频 provider。
+- 视频流（`VIDEO_UP` / `VIDEO_DN`）不支持且启用时会被拒绝；视觉走 `send_frame()`，而不是 link 视频 provider。
 - 所有上行必须在 `esp_service_start()` 之前 link；对运行中的服务 link 会返回 `ESP_ERR_INVALID_STATE`。
 - player 要在 LLM 之前启动，capture 要在其之后启动，AFE sidecar 才能挂载。停止顺序相反。
 - 下行 TTS 走服务下行通路，因此必须把 player link 到 `AUDIO_DN` 才能听到声音。

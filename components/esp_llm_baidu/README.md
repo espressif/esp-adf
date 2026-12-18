@@ -18,7 +18,6 @@ The adapter owns the BRTC engine and the room session only. Capture and player o
 - Text input, cancellation, and backend-native engine commands through the generic API
 - Direct speech through `esp_llm_baidu_send_text_to_tts()` without a chat query
 - FunctionCall replies through `esp_llm_baidu_send_function_call_result()`
-- Query enrichment through `esp_llm_baidu_set_enhance_query()`
 - Audio AI features attached to the application capture: AEC, NS, VAD, and WakeNet
 - Escape hatch to borrow the raw engine and RTC client handles for unwrapped SDK calls
 
@@ -94,7 +93,6 @@ Component Kconfig lives under `ESP LLM Baidu`:
 
 | Option | Default |
 | --- | --- |
-| `ESP_LLM_BAIDU_ENABLE` | Enabled; depends on `ESP_LLM_SERVICE_ENABLE` |
 | `ESP_LLM_BAIDU_AGENT_AUDIO_CODEC` | OPUS passthrough with application encode and decode; PCM with SDK-side G.722 also selectable |
 | `ESP_LLM_BAIDU_VOICE_INTERRUPT_ENABLE` | Enabled, with `ESP_LLM_BAIDU_VOICE_INTERRUPT_LEVEL` at 80; only seeds `ESP_LLM_BAIDU_ENGINE_CFG_DEFAULT()` |
 | `ESP_LLM_BAIDU_VIDEO_CODEC` | JPEG; H.264 also selectable |
@@ -109,7 +107,6 @@ Most control goes through the generic `esp_llm_service_*` API. These extras cove
 | --- | --- | --- |
 | `esp_llm_baidu_send_text_to_tts()` | Agent | Speak UTF-8 text without a chat query |
 | `esp_llm_baidu_send_function_call_result()` | Agent | Answer a `FUNCTION_CALL` event |
-| `esp_llm_baidu_set_enhance_query()` | Agent | Wrap every user query with extra context |
 | `esp_llm_baidu_backend_acquire()` | Both | Borrow the raw engine and RTC client handles |
 | `esp_llm_baidu_backend_release()` | Both | Return the borrowed handles |
 
@@ -132,7 +129,7 @@ if (esp_llm_baidu_backend_acquire(llm, &backend) == ESP_OK) {
 - The borrow holds the engine mutex and pins the adapter context. Keep it short, pair acquire and release on one thread, and call no other LLM API in between; a missing release deadlocks destroy.
 - Link every uplink before `esp_service_start()`; linking a running service returns `ESP_ERR_INVALID_STATE`.
 - Start the player before the LLM and the capture after it, so the AFE sidecar can attach. Stop in reverse.
-- Downlink audio and generated images both travel through the service downlink path, so link a video player to receive them.
+- Downlink audio and generated images both travel through the service downlink path, so link a video player to receive them (set `cfg.service.disable_shared_downlink_cache = true` to link `AUDIO_DN` and `VIDEO_DN` to separate player streams with independent lifecycles).
 - A scene only states the protocol requirement. Enable the matching `cfg.service.streams[]` entries, otherwise the capability mask intersects them away.
 - Camera JPEG dimensions are independent of the LCD size; the capture size must match a real esp-video sensor mode.
 - The license key and application credentials are secrets. Keep them out of committed defaults in product builds.

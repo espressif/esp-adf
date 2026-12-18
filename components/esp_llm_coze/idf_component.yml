@@ -1,4 +1,4 @@
-version: "1.0.0-beta1"
+version: "1.0.0-beta2"
 description: Coze adapter for esp_llm_service
 url: https://github.com/espressif/esp-adf/tree/master/components/esp_llm_coze
 issues: https://github.com/espressif/esp-adf/issues
@@ -24,7 +24,7 @@ dependencies:
     version: ">=5.5"
   espressif/esp_llm_service:
     require: public
-    version: "~1.0.0-beta1"
+    version: "~1.0.0-beta3"
     override_path: "../esp_llm_service"
   espressif/esp_coze:
     require: private

@@ -1,5 +1,5 @@
 idf_component_register(
-    SRCS "tongyi_app_media.c"
+    SRCS "tongyi_app_media.c" "tongyi_vision.c"
     INCLUDE_DIRS "include"
     PRIV_INCLUDE_DIRS "."
     REQUIRES
@@ -11,6 +11,7 @@ idf_component_register(
         esp_audio_capture_service
         esp_audio_player_service
         esp_board_manager
+        gmf_ai_audio
         gmf_core
         esp_lcd
         esp_video

@@ -154,20 +154,6 @@ char *esp_tongyi_proto_build_image(const char *task_id, const char *dialog_id,
                                    bool update_info);
 
 /**
- * @brief  Wrap a caller-built payload JSON object in continue-task
- *
- *         Caller frees the returned string with free().
- *
- * @param[in]  task_id       Task identifier
- * @param[in]  payload_json  JSON object string
- *
- * @return
- *       - Heap JSON string  On success
- *       - NULL              If construction fails
- */
-char *esp_tongyi_proto_build_payload_wrap(const char *task_id, const char *payload_json);
-
-/**
  * @brief  Parse one server JSON message and invoke matching handlers
  *
  * @param[in]  message  NUL-terminated JSON message

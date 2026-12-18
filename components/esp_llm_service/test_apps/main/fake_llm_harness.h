@@ -92,7 +92,6 @@ bool fake_wait_atomic_ge(atomic_int *value, int min, uint32_t timeout_ms);
 
 #ifdef CONFIG_ESP_LLM_SERVICE_TEST_HOOKS
 void esp_llm_media_test_fail_uplink_start_call(int n);
-void esp_llm_audio_ai_test_fail_next_detach(int count);
 #endif
 
 #ifdef __cplusplus

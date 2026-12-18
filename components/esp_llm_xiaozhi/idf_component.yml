@@ -21,7 +21,7 @@ dependencies:
   idf: ">=5.5"
   espressif/esp_llm_service:
     require: public
-    version: "~1.0.0-beta2"
+    version: "~1.0.0-beta3"
     override_path: "../esp_llm_service"
   espressif/esp_xiaozhi:
     require: public

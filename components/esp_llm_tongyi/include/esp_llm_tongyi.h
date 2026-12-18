@@ -20,10 +20,6 @@ extern "C" {
 
 #define ESP_LLM_TONGYI_DEFAULT_AUDIO_FOURCC  ESP_FOURCC_OPUS
 #define ESP_LLM_TONGYI_DEFAULT_AUDIO_BITS    0
-#define ESP_LLM_TONGYI_DEFAULT_VIDEO_FOURCC  ESP_FOURCC_MJPG
-#define ESP_LLM_TONGYI_DEFAULT_VIDEO_WIDTH   320
-#define ESP_LLM_TONGYI_DEFAULT_VIDEO_HEIGHT  240
-#define ESP_LLM_TONGYI_DEFAULT_VIDEO_FPS     2
 
 #define ESP_LLM_TONGYI_AUDIO_UP_STREAM_CFG()                                                       \
     ESP_LLM_STREAM_CFG_AUDIO(true, ESP_LLM_TONGYI_DEFAULT_AUDIO_FOURCC,                            \
@@ -34,11 +30,6 @@ extern "C" {
     ESP_LLM_STREAM_CFG_AUDIO(true, ESP_LLM_TONGYI_DEFAULT_AUDIO_FOURCC,                            \
                              CONFIG_ESP_LLM_TONGYI_SAMPLE_RATE, ESP_LLM_TONGYI_DEFAULT_AUDIO_BITS, \
                              1, ((uint32_t)CONFIG_ESP_LLM_TONGYI_BIT_RATE_KBPS * 1000U))
-
-#define ESP_LLM_TONGYI_VIDEO_UP_STREAM_CFG(en)                                                        \
-    ESP_LLM_STREAM_CFG_VIDEO((en), ESP_LLM_TONGYI_DEFAULT_VIDEO_FOURCC,                               \
-                             ESP_LLM_TONGYI_DEFAULT_VIDEO_WIDTH, ESP_LLM_TONGYI_DEFAULT_VIDEO_HEIGHT, \
-                             ESP_LLM_TONGYI_DEFAULT_VIDEO_FPS)
 
 /**
  * @brief  Tongyi adapter configuration
@@ -94,7 +85,6 @@ typedef struct {
         .streams = {                                                                      \
             [ESP_LLM_MEDIA_STREAM_AUDIO_UP] = ESP_LLM_TONGYI_AUDIO_UP_STREAM_CFG(),       \
             [ESP_LLM_MEDIA_STREAM_AUDIO_DN] = ESP_LLM_TONGYI_AUDIO_DN_STREAM_CFG(),       \
-            [ESP_LLM_MEDIA_STREAM_VIDEO_UP] = ESP_LLM_TONGYI_VIDEO_UP_STREAM_CFG(false),  \
         },                                                                                \
     },                                                                                    \
 }

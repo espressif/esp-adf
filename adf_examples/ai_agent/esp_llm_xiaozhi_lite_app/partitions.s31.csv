@@ -1,0 +1,10 @@
+# Name,    Type, SubType, Offset,   Size
+# ESP32-S31 Korvo has 16 MB flash. The C3 table's 3 MB OTA slots are too small.
+# Shared sdkconfig.defaults sets CONFIG_PARTITION_TABLE_OFFSET=0x9000, so nvs starts at 0xa000.
+nvs,       data, nvs,     0xa000,   0x5000
+otadata,   data, ota,     0xf000,   0x2000
+phy_init,  data, phy,    0x11000,   0x1000
+ota_0,     app,  ota_0,  0x20000,  0x400000
+ota_1,     app,  ota_1, 0x420000,  0x400000
+model,     data, 0x82,  0x820000,  0x100000
+prompts,   data, spiffs,0x920000,   0xe0000

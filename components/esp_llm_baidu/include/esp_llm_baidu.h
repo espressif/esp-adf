@@ -76,16 +76,6 @@ typedef enum {
 } esp_llm_baidu_vision_mode_t;
 
 /**
- * @brief  User-query enhancement mode (maps to BRTC ENHANCE_QUERY_TYPE_*)
- */
-typedef enum {
-    ESP_LLM_BAIDU_ENHANCE_QUERY_NONE    = 0,  /*!< No text is inserted */
-    ESP_LLM_BAIDU_ENHANCE_QUERY_PRE     = 1,  /*!< Insert before the user query */
-    ESP_LLM_BAIDU_ENHANCE_QUERY_POST    = 2,  /*!< Insert after the user query */
-    ESP_LLM_BAIDU_ENHANCE_QUERY_BOTHWAY = 3,  /*!< Insert before and after the user query */
-} esp_llm_baidu_enhance_query_t;
-
-/**
  * @brief  Agent platform access region
  */
 typedef enum {
@@ -401,32 +391,6 @@ esp_err_t esp_llm_baidu_send_text_to_tts(esp_llm_service_t *service, const char 
 esp_err_t esp_llm_baidu_send_function_call_result(esp_llm_service_t *service,
                                                   const char *id,
                                                   const char *result);
-
-/**
- * @brief  Wrap every user query with extra context before it reaches the LLM
- *
- *         For example, with BOTHWAY, pre "我现在在成都" and post "用2个字回答",
- *         the query "今晚吃什么" reaches the model as
- *         "我现在在成都，今晚吃什么，用2个字回答".
- *
- * @note  Control-plane API. Do not overlap with other control calls.
- *         Call after the session is connected. NONE clears the enhancement.
- *
- * @param[in]  service     Handle returned by esp_llm_baidu_create()
- * @param[in]  type        Insertion mode
- * @param[in]  pre_query   Text inserted before the query; NULL means none
- * @param[in]  post_query  Text inserted after the query; NULL means none
- *
- * @return
- *       - ESP_OK                 On success
- *       - ESP_ERR_INVALID_ARG    If type is out of range
- *       - ESP_ERR_INVALID_STATE  If the agent engine is not running
- *       - ESP_ERR_NOT_SUPPORTED  If the instance is not in agent mode
- */
-esp_err_t esp_llm_baidu_set_enhance_query(esp_llm_service_t *service,
-                                          esp_llm_baidu_enhance_query_t type,
-                                          const char *pre_query,
-                                          const char *post_query);
 
 /**
  * @brief  Borrow the raw BRTC handles to call the SDK directly

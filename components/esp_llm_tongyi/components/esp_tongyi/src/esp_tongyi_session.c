@@ -21,14 +21,12 @@
 
 static const char *TAG = "TONGYI_SESS";
 
-#define REQUEST_TO_SPEAK_THROTTLE_MS  \
-    1000
-#define RECONNECT_QUEUE_RETRY_MS  \
-    100U
+#define REQUEST_TO_SPEAK_THROTTLE_MS  1000
+#define RECONNECT_QUEUE_RETRY_MS      100U
 
-void esp_tongyi_session_emit(esp_tongyi_t *inst,
-                             esp_tongyi_event_t event,
-                             const esp_tongyi_event_data_t *event_data)
+static void session_emit(esp_tongyi_t *inst,
+                         esp_tongyi_event_t event,
+                         const esp_tongyi_event_data_t *event_data)
 {
     if (inst == NULL || inst->cfg.event_cb == NULL || atomic_load(&inst->closing)) {
         return;
@@ -36,26 +34,36 @@ void esp_tongyi_session_emit(esp_tongyi_t *inst,
     inst->cfg.event_cb(inst, event, event_data, inst->cfg.event_ctx);
 }
 
-void esp_tongyi_session_fill_start_cfg(const esp_tongyi_t *inst, esp_tongyi_proto_start_cfg_t *out)
+static void emit_text(esp_tongyi_t *inst, esp_tongyi_event_t event, const char *text)
 {
-    memset(out, 0, sizeof(*out));
-    out->task_id = inst->cfg.task_id;
-    out->workspace_id = inst->cfg.workspace_id;
-    out->app_id = inst->cfg.app_id;
-    out->biz_params_json = inst->cfg.biz_params_json;
-    out->up_type = inst->cfg.upstream.type;
-    out->up_mode = inst->cfg.upstream.mode;
-    out->up_audio_format = inst->cfg.upstream.audio_format;
-    out->up_sample_rate = inst->cfg.upstream.sample_rate;
-    out->down_voice = inst->cfg.downstream.voice;
-    out->down_audio_format = inst->cfg.downstream.audio_format;
-    out->down_sample_rate = inst->cfg.downstream.sample_rate;
-    out->down_frame_size = inst->cfg.downstream.frame_size;
-    out->down_volume = inst->cfg.downstream.volume;
-    out->down_bit_rate = inst->cfg.downstream.bit_rate;
-    out->down_transmit_rate_limit = inst->cfg.downstream.transmit_rate_limit;
-    out->user_id = inst->cfg.client.user_id;
-    out->device_uuid = inst->cfg.client.device_uuid;
+    esp_tongyi_event_data_t data = {
+        .text = text,
+        .text_len = text != NULL ? strlen(text) : 0,
+    };
+    session_emit(inst, event, &data);
+}
+
+static void fill_start_cfg(const esp_tongyi_t *inst, esp_tongyi_proto_start_cfg_t *out)
+{
+    *out = (esp_tongyi_proto_start_cfg_t) {
+        .task_id                  = inst->cfg.task_id,
+        .workspace_id             = inst->cfg.workspace_id,
+        .app_id                   = inst->cfg.app_id,
+        .biz_params_json          = inst->cfg.biz_params_json,
+        .up_type                  = inst->cfg.upstream.type,
+        .up_mode                  = inst->cfg.upstream.mode,
+        .up_audio_format          = inst->cfg.upstream.audio_format,
+        .up_sample_rate           = inst->cfg.upstream.sample_rate,
+        .down_voice               = inst->cfg.downstream.voice,
+        .down_audio_format        = inst->cfg.downstream.audio_format,
+        .down_sample_rate         = inst->cfg.downstream.sample_rate,
+        .down_frame_size          = inst->cfg.downstream.frame_size,
+        .down_volume              = inst->cfg.downstream.volume,
+        .down_bit_rate            = inst->cfg.downstream.bit_rate,
+        .down_transmit_rate_limit = inst->cfg.downstream.transmit_rate_limit,
+        .user_id                  = inst->cfg.client.user_id,
+        .device_uuid              = inst->cfg.client.device_uuid,
+    };
 }
 
 esp_err_t esp_tongyi_session_snapshot_dialog_id(esp_tongyi_t *inst, char *buf, size_t buf_len)
@@ -88,10 +96,9 @@ esp_err_t esp_tongyi_session_send_json(esp_tongyi_t *inst, char *json)
         ESP_LOGE(TAG, "Send JSON failed: builder returned NULL");
         return ESP_ERR_NO_MEM;
     }
-    size_t len = strlen(json);
-    esp_err_t ret = esp_tongyi_transport_send_text(&inst->transport, json, len);
+    esp_err_t ret = esp_tongyi_transport_send_text(&inst->transport, json, strlen(json));
     free(json);
-    return ret;  /* transport_send_text already logged */
+    return ret;
 }
 
 static void set_state(esp_tongyi_t *inst, esp_tongyi_state_t state)
@@ -99,11 +106,6 @@ static void set_state(esp_tongyi_t *inst, esp_tongyi_state_t state)
     xSemaphoreTake(inst->lock, portMAX_DELAY);
     inst->state = state;
     xSemaphoreGive(inst->lock);
-}
-
-static void set_ready(esp_tongyi_t *inst, bool ready)
-{
-    atomic_store(&inst->ready, ready);
 }
 
 static void clear_dialog_locked(esp_tongyi_t *inst, bool clear_saved)
@@ -144,9 +146,6 @@ static void save_dialog_for_reconnect(esp_tongyi_t *inst)
 
 static esp_err_t snapshot_resume_dialog_id(esp_tongyi_t *inst, char **out_dialog)
 {
-    if (out_dialog == NULL) {
-        return ESP_ERR_INVALID_ARG;
-    }
     *out_dialog = NULL;
     xSemaphoreTake(inst->lock, portMAX_DELAY);
     const char *src = (inst->saved_dialog_id != NULL && inst->saved_dialog_id[0] != '\0')
@@ -181,7 +180,7 @@ static void start_keep_alive(esp_tongyi_t *inst)
     (void)esp_timer_start_periodic(inst->keep_alive_timer, keep_us);
 }
 
-void esp_tongyi_session_schedule_reconnect(esp_tongyi_t *inst)
+static void schedule_reconnect(esp_tongyi_t *inst)
 {
     if (inst == NULL || atomic_load(&inst->closing) || atomic_load(&inst->user_stopped) ||
         !inst->cfg.reconnect.enabled) {
@@ -196,27 +195,17 @@ void esp_tongyi_session_schedule_reconnect(esp_tongyi_t *inst)
     if (max_attempts != 0 && attempt >= max_attempts) {
         atomic_store(&inst->reconnect_pending, false);
         if (attempt == max_attempts) {
-            static const char give_up[] = "reconnect attempts exhausted";
             ESP_LOGE(TAG, "Reconnect failed: giving up after %u attempts", (unsigned)max_attempts);
-            esp_tongyi_event_data_t data = {
-                .text = give_up,
-                .text_len = sizeof(give_up) - 1U,
-            };
-            esp_tongyi_session_emit(inst, ESP_TONGYI_EVENT_ERROR, &data);
+            emit_text(inst, ESP_TONGYI_EVENT_ERROR, "reconnect attempts exhausted");
         }
         return;
     }
     save_dialog_for_reconnect(inst);
     uint32_t base_ms = inst->cfg.reconnect.delay_ms != 0 ? inst->cfg.reconnect.delay_ms : ESP_TONGYI_DEFAULT_RECONNECT_DELAY_MS;
     uint64_t cap_ms = base_ms > ESP_TONGYI_RECONNECT_MAX_DELAY_MS ? (uint64_t)base_ms : (uint64_t)ESP_TONGYI_RECONNECT_MAX_DELAY_MS;
-    /* Exponential backoff capped by value so small base delays still reach cap_ms without overflow */
     uint64_t delay_ms = base_ms;
     for (uint32_t i = 0; i < attempt && delay_ms < cap_ms; i++) {
-        if (delay_ms > cap_ms / 2U) {
-            delay_ms = cap_ms;
-            break;
-        }
-        delay_ms *= 2U;
+        delay_ms = (delay_ms > cap_ms / 2U) ? cap_ms : (delay_ms * 2U);
     }
     esp_err_t timer_err = ESP_ERR_INVALID_STATE;
     if (inst->reconnect_timer != NULL) {
@@ -226,13 +215,8 @@ void esp_tongyi_session_schedule_reconnect(esp_tongyi_t *inst)
     if (timer_err != ESP_OK) {
         atomic_store(&inst->reconnect_pending, false);
         if (!atomic_load(&inst->closing) && !atomic_load(&inst->user_stopped)) {
-            static const char timer_fail[] = "reconnect timer failed";
             ESP_LOGE(TAG, "Reconnect failed: start timer err=%s", esp_err_to_name(timer_err));
-            esp_tongyi_event_data_t data = {
-                .text = timer_fail,
-                .text_len = sizeof(timer_fail) - 1U,
-            };
-            esp_tongyi_session_emit(inst, ESP_TONGYI_EVENT_ERROR, &data);
+            emit_text(inst, ESP_TONGYI_EVENT_ERROR, "reconnect timer failed");
         }
     }
 }
@@ -243,9 +227,7 @@ static void keep_alive_timer_cb(void *arg)
     if (inst == NULL || atomic_load(&inst->closing) || !atomic_load(&inst->ready)) {
         return;
     }
-    esp_tongyi_ctrl_msg_t msg = {
-        .cmd = ESP_TONGYI_CTRL_HEARTBEAT,
-    };
+    esp_tongyi_ctrl_msg_t msg = {.cmd = ESP_TONGYI_CTRL_HEARTBEAT};
     (void)xQueueSend(inst->ctrl_queue, &msg, 0);
 }
 
@@ -258,9 +240,7 @@ static void reconnect_timer_cb(void *arg)
         }
         return;
     }
-    esp_tongyi_ctrl_msg_t msg = {
-        .cmd = ESP_TONGYI_CTRL_RECONNECT,
-    };
+    esp_tongyi_ctrl_msg_t msg = {.cmd = ESP_TONGYI_CTRL_RECONNECT};
     if (xQueueSend(inst->ctrl_queue, &msg, 0) != pdTRUE) {
         ESP_LOGW(TAG, "Reconnect timer: control queue full, retrying in %u ms",
                  (unsigned)RECONNECT_QUEUE_RETRY_MS);
@@ -287,9 +267,9 @@ static void handle_heartbeat(esp_tongyi_t *inst)
     (void)esp_tongyi_session_send_json(inst, json);
 }
 
-static esp_err_t session_start_locked(esp_tongyi_t *inst);                /* Caller holds session_sem; on failure caller runs session_abort_locked() */
-static void session_stop_locked(esp_tongyi_t *inst, bool explicit_stop);  /* Caller holds session_sem */
-static void session_abort_locked(esp_tongyi_t *inst);                     /* Caller holds session_sem; leaves session in ERROR with WS task joined */
+static esp_err_t session_start_locked(esp_tongyi_t *inst);
+static void session_stop_locked(esp_tongyi_t *inst, bool explicit_stop);
+static void session_abort_locked(esp_tongyi_t *inst);
 
 static bool reconnect_allowed(esp_tongyi_t *inst)
 {
@@ -303,21 +283,15 @@ static void handle_reconnect(esp_tongyi_t *inst)
     if (!reconnect_allowed(inst)) {
         return;
     }
-    /* Hold session_sem across stop and start so a user stop cannot slip in
-       between and be undone by the restart */
     xSemaphoreTake(inst->session_sem, portMAX_DELAY);
     if (!reconnect_allowed(inst) || atomic_load(&inst->ready)) {
-        /* Stopped, destroyed, or already restarted by a user start while queued */
         xSemaphoreGive(inst->session_sem);
         return;
     }
     ESP_LOGI(TAG, "Reconnect 'tongyi': restarting session");
     set_state(inst, ESP_TONGYI_STATE_RECONNECT_WAIT);
     session_stop_locked(inst, false);
-    esp_err_t ret = ESP_ERR_INVALID_STATE;
-    if (reconnect_allowed(inst)) {
-        ret = session_start_locked(inst);
-    }
+    esp_err_t ret = reconnect_allowed(inst) ? session_start_locked(inst) : ESP_ERR_INVALID_STATE;
     if (ret == ESP_OK) {
         xSemaphoreTake(inst->lock, portMAX_DELAY);
         bool reopen_video = inst->video_channel_enabled && !atomic_load(&inst->user_stopped) && !atomic_load(&inst->closing);
@@ -335,14 +309,13 @@ static void handle_reconnect(esp_tongyi_t *inst)
                 }
             }
         }
-    }
-    if (ret != ESP_OK) {
+    } else {
         session_abort_locked(inst);
     }
     xSemaphoreGive(inst->session_sem);
     if (ret != ESP_OK && reconnect_allowed(inst)) {
         ESP_LOGE(TAG, "Reconnect failed: %s", esp_err_to_name(ret));
-        esp_tongyi_session_schedule_reconnect(inst);
+        schedule_reconnect(inst);
     }
 }
 
@@ -351,9 +324,6 @@ static void ctrl_thread(void *arg)
     esp_tongyi_t *inst = (esp_tongyi_t *)arg;
     while (!atomic_load(&inst->closing)) {
         esp_tongyi_ctrl_msg_t msg = {0};
-        /* Block until work arrives. Destroy sets closing first and posts QUIT
-           only to wake this wait; a timed poll here would wake the thread for
-           the whole session and change heartbeat/reconnect timing. */
         if (xQueueReceive(inst->ctrl_queue, &msg, portMAX_DELAY) != pdTRUE) {
             continue;
         }
@@ -426,8 +396,6 @@ esp_err_t esp_tongyi_session_ctrl_start(esp_tongyi_t *inst)
 
 void esp_tongyi_session_ctrl_stop(esp_tongyi_t *inst)
 {
-    /* Stop timers first without deleting them: callbacks or transport teardown
-       may still reference timer handles and ctrl_queue until transport stops */
     if (inst->keep_alive_timer != NULL) {
         (void)esp_timer_stop(inst->keep_alive_timer);
     }
@@ -436,14 +404,10 @@ void esp_tongyi_session_ctrl_stop(esp_tongyi_t *inst)
     }
     if (inst->ctrl_thread != NULL && inst->ctrl_queue != NULL) {
         esp_tongyi_ctrl_msg_t msg = {.cmd = ESP_TONGYI_CTRL_QUIT};
-        /* closing is already true, so the thread leaves once it finishes the
-           command in progress. QUIT only wakes an idle receive; retry it when
-           the queue was full and the first send did not land. */
         (void)xQueueSendToFront(inst->ctrl_queue, &msg, pdMS_TO_TICKS(100));
         while ((xEventGroupWaitBits(inst->event_group, ESP_TONGYI_BIT_CTRL_DONE,
                                     pdTRUE, pdTRUE, pdMS_TO_TICKS(2000))
-                & ESP_TONGYI_BIT_CTRL_DONE)
-               == 0) {
+                & ESP_TONGYI_BIT_CTRL_DONE) == 0) {
             if (xQueueSendToFront(inst->ctrl_queue, &msg, pdMS_TO_TICKS(100)) != pdTRUE) {
                 ESP_LOGW(TAG, "Destroy: control queue full while waiting for thread exit");
             } else {
@@ -473,25 +437,19 @@ void esp_tongyi_session_ctrl_deinit(esp_tongyi_t *inst)
     }
 }
 
-static esp_err_t wait_bits(esp_tongyi_t *inst, EventBits_t want, EventBits_t *out_bits)
+static esp_err_t wait_bits(esp_tongyi_t *inst, EventBits_t want)
 {
     EventBits_t bits = xEventGroupWaitBits(inst->event_group,
                                            want | ESP_TONGYI_BIT_DISCONNECTED | ESP_TONGYI_BIT_FAIL | ESP_TONGYI_BIT_STOP,
                                            pdFALSE, pdFALSE,
                                            pdMS_TO_TICKS(inst->cfg.connect_timeout_ms));
-    if (out_bits != NULL) {
-        *out_bits = bits;
-    }
     if (atomic_load(&inst->closing) || (bits & ESP_TONGYI_BIT_STOP)) {
-        return ESP_ERR_INVALID_STATE;  /* stop or destroy interrupted the start */
+        return ESP_ERR_INVALID_STATE;
     }
     if (bits & (ESP_TONGYI_BIT_DISCONNECTED | ESP_TONGYI_BIT_FAIL)) {
         return ESP_FAIL;
     }
-    if ((bits & want) == 0) {
-        return ESP_ERR_TIMEOUT;
-    }
-    return ESP_OK;
+    return (bits & want) != 0 ? ESP_OK : ESP_ERR_TIMEOUT;
 }
 
 static void cancel_reconnect(esp_tongyi_t *inst)
@@ -504,16 +462,12 @@ static void cancel_reconnect(esp_tongyi_t *inst)
 
 static void session_abort_locked(esp_tongyi_t *inst)
 {
-    set_ready(inst, false);
     stop_keep_alive(inst);
-    /* Hold inst->lock while setting ERROR and clearing ready so a concurrent
-       json_on_started() cannot publish ready=true after state leaves STARTING */
     xSemaphoreTake(inst->lock, portMAX_DELAY);
     inst->state = ESP_TONGYI_STATE_ERROR;
-    set_ready(inst, false);
+    atomic_store(&inst->ready, false);
     xSemaphoreGive(inst->lock);
     esp_tongyi_transport_abort_ws(inst);
-    set_ready(inst, false);
     xEventGroupClearBits(inst->event_group, ESP_TONGYI_BIT_READY | ESP_TONGYI_BIT_CONNECTED);
 }
 
@@ -524,15 +478,13 @@ static esp_err_t session_start_locked(esp_tongyi_t *inst)
                          ESP_TONGYI_BIT_CONNECTED | ESP_TONGYI_BIT_READY |
                              ESP_TONGYI_BIT_DISCONNECTED | ESP_TONGYI_BIT_FAIL);
 
-    esp_err_t ret = ESP_OK;
     bool connected = false;
-    ret = esp_tongyi_transport_is_connected(&inst->transport, &connected);
+    esp_err_t ret = esp_tongyi_transport_is_connected(&inst->transport, &connected);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Start failed: query connected err=%s", esp_err_to_name(ret));
         return ret;
     }
     if (!connected) {
-        /* Ensure any previous WebSocket task is fully stopped before starting a new one */
         esp_tongyi_transport_abort_ws(inst);
         atomic_store(&inst->transport.disconnect_reported, false);
         ret = esp_websocket_client_start(inst->transport.client);
@@ -540,7 +492,7 @@ static esp_err_t session_start_locked(esp_tongyi_t *inst)
             ESP_LOGE(TAG, "Start failed: WebSocket client start failed, err=%s", esp_err_to_name(ret));
             return ret;
         }
-        ret = wait_bits(inst, ESP_TONGYI_BIT_CONNECTED, NULL);
+        ret = wait_bits(inst, ESP_TONGYI_BIT_CONNECTED);
         if (ret != ESP_OK) {
             ESP_LOGE(TAG, "Start failed: WebSocket connect err=%s", esp_err_to_name(ret));
             return ret;
@@ -551,7 +503,7 @@ static esp_err_t session_start_locked(esp_tongyi_t *inst)
     xEventGroupClearBits(inst->event_group, ESP_TONGYI_BIT_READY | ESP_TONGYI_BIT_FAIL);
 
     esp_tongyi_proto_start_cfg_t start_cfg;
-    esp_tongyi_session_fill_start_cfg(inst, &start_cfg);
+    fill_start_cfg(inst, &start_cfg);
     char *dialog = NULL;
     ret = snapshot_resume_dialog_id(inst, &dialog);
     if (ret != ESP_OK) {
@@ -566,7 +518,7 @@ static esp_err_t session_start_locked(esp_tongyi_t *inst)
         return ret;
     }
 
-    ret = wait_bits(inst, ESP_TONGYI_BIT_READY, NULL);
+    ret = wait_bits(inst, ESP_TONGYI_BIT_READY);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Start failed: waiting for Started err=%s", esp_err_to_name(ret));
         return ret;
@@ -580,7 +532,7 @@ static esp_err_t session_start_locked(esp_tongyi_t *inst)
 esp_err_t esp_tongyi_session_start(esp_tongyi_t *inst)
 {
     if (inst == NULL) {
-        return ESP_ERR_INVALID_ARG;  /* public start already logged */
+        return ESP_ERR_INVALID_ARG;
     }
     if (atomic_load(&inst->closing)) {
         ESP_LOGE(TAG, "Start failed: session is closing");
@@ -595,13 +547,10 @@ esp_err_t esp_tongyi_session_start(esp_tongyi_t *inst)
     atomic_store(&inst->user_stopped, false);
     atomic_store(&inst->reconnect_attempts, 0U);
     xEventGroupClearBits(inst->event_group, ESP_TONGYI_BIT_STOP);
-    /* A stale reconnect from an earlier session must not restart this one */
     cancel_reconnect(inst);
 
     esp_err_t ret = session_start_locked(inst);
     if (ret != ESP_OK) {
-        /* A failed user start does not reconnect in the background: treat it
-           like an explicit stop until the next start */
         atomic_store(&inst->user_stopped, true);
         session_abort_locked(inst);
         cancel_reconnect(inst);
@@ -612,7 +561,7 @@ esp_err_t esp_tongyi_session_start(esp_tongyi_t *inst)
 
 static void session_stop_locked(esp_tongyi_t *inst, bool explicit_stop)
 {
-    set_ready(inst, false);
+    atomic_store(&inst->ready, false);
     stop_keep_alive(inst);
     set_state(inst, ESP_TONGYI_STATE_STOPPING);
 
@@ -625,31 +574,26 @@ static void session_stop_locked(esp_tongyi_t *inst, bool explicit_stop)
         (void)esp_tongyi_session_send_json(inst, json);
     }
 
-    if (!explicit_stop) {
-        /* Reconnect tears down a failed/stale link without a close handshake,
-           so a stalled peer cannot block ctrl_thread inside esp_websocket_client_close() */
+    if (!explicit_stop || inst->cfg.disconnect_after_stop) {
         esp_tongyi_transport_abort_ws(inst);
-    } else if (inst->cfg.disconnect_after_stop) {
-        esp_tongyi_transport_stop_ws(inst);
     } else if (inst->transport.send_lock != NULL) {
-        /* Drain any in-flight send that passed the ready check before stop */
         xSemaphoreTake(inst->transport.send_lock, portMAX_DELAY);
         xSemaphoreGive(inst->transport.send_lock);
     }
 
     xSemaphoreTake(inst->lock, portMAX_DELAY);
+    if (explicit_stop) {
+        inst->stop_gen++;
+        inst->video_channel_enabled = false;
+        atomic_store(&inst->user_stopped, true);
+    }
     clear_dialog_locked(inst, explicit_stop);
     inst->state = ESP_TONGYI_STATE_IDLE;
-    set_ready(inst, false);
-    if (explicit_stop) {
-        inst->video_channel_enabled = false;
-        inst->stop_gen++;
-    }
+    atomic_store(&inst->ready, false);
     xSemaphoreGive(inst->lock);
     xEventGroupClearBits(inst->event_group, ESP_TONGYI_BIT_READY | ESP_TONGYI_BIT_CONNECTED);
 
     if (explicit_stop) {
-        atomic_store(&inst->user_stopped, true);
         cancel_reconnect(inst);
         ESP_LOGI(TAG, "Stop 'tongyi': session stopped%s",
                  inst->cfg.disconnect_after_stop ? ", WebSocket closed" : ", WebSocket kept");
@@ -668,7 +612,6 @@ esp_err_t esp_tongyi_session_stop(esp_tongyi_t *inst, bool explicit_stop)
         inst->video_channel_enabled = false;
         atomic_store(&inst->user_stopped, true);
         xSemaphoreGive(inst->lock);
-        /* Wake a start or reconnect that is waiting for Connected or Started */
         xEventGroupSetBits(inst->event_group, ESP_TONGYI_BIT_STOP);
         cancel_reconnect(inst);
     }
@@ -712,25 +655,25 @@ esp_err_t esp_tongyi_session_send_directive(esp_tongyi_t *inst,
         ESP_LOGE(TAG, "%s failed: session is not ready", name);
         return ESP_ERR_INVALID_STATE;
     }
-    bool reserved_speak_slot = false;
-    int64_t reserved_speak_ms = -1;
+
+    const bool is_rts = (directive == ESP_TONGYI_SPEECH_ACTION_REQUEST_TO_SPEAK);
     int64_t prev_speak_ms = -1;
-    if (directive == ESP_TONGYI_SPEECH_ACTION_REQUEST_TO_SPEAK) {
+    int64_t reserved_speak_ms = -1;
+    if (is_rts) {
         int64_t now_ms = esp_timer_get_time() / 1000;
         xSemaphoreTake(inst->lock, portMAX_DELAY);
-        if (inst->last_request_to_speak_ms >= 0 &&
-            now_ms - inst->last_request_to_speak_ms < REQUEST_TO_SPEAK_THROTTLE_MS) {
-            xSemaphoreGive(inst->lock);
+        bool throttled = (inst->last_request_to_speak_ms >= 0 &&
+                          now_ms - inst->last_request_to_speak_ms < REQUEST_TO_SPEAK_THROTTLE_MS);
+        if (!throttled) {
+            prev_speak_ms = inst->last_request_to_speak_ms;
+            reserved_speak_ms = now_ms;
+            inst->last_request_to_speak_ms = reserved_speak_ms;
+        }
+        xSemaphoreGive(inst->lock);
+        if (throttled) {
             ESP_LOGW(TAG, "Request to speak throttled: limited to once per second");
             return ESP_ERR_NOT_ALLOWED;
         }
-        /* Reserve the slot under lock so concurrent callers cannot both pass,
-           and restore prev_speak_ms if building/sending the directive fails. */
-        prev_speak_ms = inst->last_request_to_speak_ms;
-        inst->last_request_to_speak_ms = now_ms;
-        reserved_speak_ms = now_ms;
-        reserved_speak_slot = true;
-        xSemaphoreGive(inst->lock);
     }
 
     char dialog_id[ESP_TONGYI_ID_MAX];
@@ -739,11 +682,11 @@ esp_err_t esp_tongyi_session_send_directive(esp_tongyi_t *inst,
         char *json = esp_tongyi_proto_build_directive(inst->cfg.task_id, dialog_id, name);
         ret = esp_tongyi_session_send_json(inst, json);
     }
-    if (reserved_speak_slot) {
-        int64_t target_ms = (ret == ESP_OK) ? (esp_timer_get_time() / 1000) : prev_speak_ms;
+    if (is_rts) {
+        int64_t done_ms = esp_timer_get_time() / 1000;
         xSemaphoreTake(inst->lock, portMAX_DELAY);
         if (inst->last_request_to_speak_ms == reserved_speak_ms) {
-            inst->last_request_to_speak_ms = target_ms;
+            inst->last_request_to_speak_ms = (ret == ESP_OK) ? done_ms : prev_speak_ms;
         }
         xSemaphoreGive(inst->lock);
     }
@@ -754,45 +697,44 @@ void esp_tongyi_session_on_connected(esp_tongyi_t *inst)
 {
     xEventGroupClearBits(inst->event_group, ESP_TONGYI_BIT_DISCONNECTED);
     xEventGroupSetBits(inst->event_group, ESP_TONGYI_BIT_CONNECTED);
-    esp_tongyi_session_emit(inst, ESP_TONGYI_EVENT_CONNECTED, NULL);
+    session_emit(inst, ESP_TONGYI_EVENT_CONNECTED, NULL);
 }
 
 void esp_tongyi_session_on_disconnected(esp_tongyi_t *inst)
 {
-    set_ready(inst, false);
+    atomic_store(&inst->ready, false);
     xEventGroupClearBits(inst->event_group, ESP_TONGYI_BIT_CONNECTED | ESP_TONGYI_BIT_READY);
     xEventGroupSetBits(inst->event_group, ESP_TONGYI_BIT_DISCONNECTED);
-    esp_tongyi_session_emit(inst, ESP_TONGYI_EVENT_DISCONNECTED, NULL);
+    session_emit(inst, ESP_TONGYI_EVENT_DISCONNECTED, NULL);
     if (!atomic_load(&inst->closing)) {
         xSemaphoreTake(inst->lock, portMAX_DELAY);
-        bool should_reconnect = (inst->state == ESP_TONGYI_STATE_READY || inst->state == ESP_TONGYI_STATE_STARTING || inst->state == ESP_TONGYI_STATE_CONNECTING);
+        bool should_reconnect = (inst->state == ESP_TONGYI_STATE_READY ||
+                                 inst->state == ESP_TONGYI_STATE_STARTING ||
+                                 inst->state == ESP_TONGYI_STATE_CONNECTING);
         if (should_reconnect) {
             inst->state = ESP_TONGYI_STATE_ERROR;
         }
         xSemaphoreGive(inst->lock);
         if (should_reconnect) {
-            esp_tongyi_session_schedule_reconnect(inst);
+            schedule_reconnect(inst);
         }
     }
 }
 
 void esp_tongyi_session_on_error(esp_tongyi_t *inst)
 {
-    set_ready(inst, false);
+    atomic_store(&inst->ready, false);
     xEventGroupSetBits(inst->event_group, ESP_TONGYI_BIT_FAIL);
     if (!atomic_load(&inst->closing)) {
         set_state(inst, ESP_TONGYI_STATE_ERROR);
-        esp_tongyi_session_schedule_reconnect(inst);
+        schedule_reconnect(inst);
     }
 }
 
 void esp_tongyi_session_on_assembler_error(esp_tongyi_t *inst, esp_err_t err)
 {
     ESP_LOGE(TAG, "Assembler failed: %s", esp_err_to_name(err));
-    esp_tongyi_event_data_t data = {0};
-    data.text = esp_err_to_name(err);
-    data.text_len = data.text != NULL ? strlen(data.text) : 0;
-    esp_tongyi_session_emit(inst, ESP_TONGYI_EVENT_ERROR, &data);
+    emit_text(inst, ESP_TONGYI_EVENT_ERROR, esp_err_to_name(err));
 }
 
 static void json_on_started(void *ctx, const char *dialog_id)
@@ -800,7 +742,6 @@ static void json_on_started(void *ctx, const char *dialog_id)
     esp_tongyi_t *inst = (esp_tongyi_t *)ctx;
     xSemaphoreTake(inst->lock, portMAX_DELAY);
     if (inst->state != ESP_TONGYI_STATE_STARTING) {
-        /* Late Started after the start timed out or was aborted */
         xSemaphoreGive(inst->lock);
         ESP_LOGW(TAG, "Started ignored: no start is pending");
         return;
@@ -810,7 +751,6 @@ static void json_on_started(void *ctx, const char *dialog_id)
         ret = replace_string(&inst->saved_dialog_id, dialog_id);
     }
     if (ret != ESP_OK || inst->dialog_id == NULL) {
-        /* Without a dialog id every directive and heartbeat would fail silently */
         inst->state = ESP_TONGYI_STATE_ERROR;
         xSemaphoreGive(inst->lock);
         ESP_LOGE(TAG, "Started rejected: dialog id unavailable, err=%s", esp_err_to_name(ret));
@@ -820,41 +760,49 @@ static void json_on_started(void *ctx, const char *dialog_id)
     inst->state = ESP_TONGYI_STATE_READY;
     inst->session_gen++;
     atomic_store(&inst->reconnect_attempts, 0U);
-    set_ready(inst, true);
+    atomic_store(&inst->ready, true);
     xSemaphoreGive(inst->lock);
     xEventGroupSetBits(inst->event_group, ESP_TONGYI_BIT_READY);
     ESP_LOGI(TAG, "Start 'dialog': id=%s", dialog_id != NULL ? dialog_id : "(none)");
-    esp_tongyi_session_emit(inst, ESP_TONGYI_EVENT_SESSION_READY, NULL);
+    session_emit(inst, ESP_TONGYI_EVENT_SESSION_READY, NULL);
 }
 
 static void json_on_dialog_state_changed(void *ctx, const char *state_str)
 {
-    esp_tongyi_t *inst = (esp_tongyi_t *)ctx;
-    esp_tongyi_dialog_state_t dialog_state;
-    if (strcmp(state_str, "Listening") == 0) {
-        dialog_state = ESP_TONGYI_DIALOG_STATE_LISTENING;
-    } else if (strcmp(state_str, "Thinking") == 0) {
-        dialog_state = ESP_TONGYI_DIALOG_STATE_THINKING;
-    } else if (strcmp(state_str, "Responding") == 0) {
-        dialog_state = ESP_TONGYI_DIALOG_STATE_RESPONDING;
-    } else if (strcmp(state_str, "Stop") == 0 || strcmp(state_str, "Idle") == 0) {
-        dialog_state = ESP_TONGYI_DIALOG_STATE_IDLE;
-    } else {
+    static const struct {
+        const char                *name;
+        esp_tongyi_dialog_state_t  state;
+    } s_map[] = {
+        { "Listening",  ESP_TONGYI_DIALOG_STATE_LISTENING  },
+        { "Thinking",   ESP_TONGYI_DIALOG_STATE_THINKING   },
+        { "Responding", ESP_TONGYI_DIALOG_STATE_RESPONDING },
+        { "Stop",       ESP_TONGYI_DIALOG_STATE_IDLE       },
+        { "Idle",       ESP_TONGYI_DIALOG_STATE_IDLE       },
+    };
+    esp_tongyi_dialog_state_t dialog_state = ESP_TONGYI_DIALOG_STATE_IDLE;
+    bool found = false;
+    for (size_t i = 0; i < sizeof(s_map) / sizeof(s_map[0]); i++) {
+        if (strcmp(state_str, s_map[i].name) == 0) {
+            dialog_state = s_map[i].state;
+            found = true;
+            break;
+        }
+    }
+    if (!found) {
         ESP_LOGW(TAG, "Dialog state ignored: unknown state=%s", state_str);
         return;
     }
+    esp_tongyi_t *inst = (esp_tongyi_t *)ctx;
     xSemaphoreTake(inst->lock, portMAX_DELAY);
     inst->dialog_state = dialog_state;
     xSemaphoreGive(inst->lock);
-    esp_tongyi_event_data_t event_data = {
-        .dialog_state = dialog_state,
-    };
-    esp_tongyi_session_emit(inst, ESP_TONGYI_EVENT_DIALOG_STATE, &event_data);
+    esp_tongyi_event_data_t event_data = {.dialog_state = dialog_state};
+    session_emit(inst, ESP_TONGYI_EVENT_DIALOG_STATE, &event_data);
 }
 
 static void json_on_speech_started(void *ctx)
 {
-    esp_tongyi_session_emit((esp_tongyi_t *)ctx, ESP_TONGYI_EVENT_SPEECH_STARTED, NULL);
+    session_emit((esp_tongyi_t *)ctx, ESP_TONGYI_EVENT_SPEECH_STARTED, NULL);
 }
 
 static void json_on_responding_started(void *ctx)
@@ -863,49 +811,36 @@ static void json_on_responding_started(void *ctx)
     xSemaphoreTake(inst->lock, portMAX_DELAY);
     inst->dialog_state = ESP_TONGYI_DIALOG_STATE_RESPONDING;
     xSemaphoreGive(inst->lock);
-    esp_tongyi_session_emit(inst, ESP_TONGYI_EVENT_RESPONDING_STARTED, NULL);
+    session_emit(inst, ESP_TONGYI_EVENT_RESPONDING_STARTED, NULL);
 }
 
 static void json_on_responding_ended(void *ctx)
 {
-    esp_tongyi_session_emit((esp_tongyi_t *)ctx, ESP_TONGYI_EVENT_RESPONDING_ENDED, NULL);
+    session_emit((esp_tongyi_t *)ctx, ESP_TONGYI_EVENT_RESPONDING_ENDED, NULL);
 }
 
 static void json_on_speech_content(void *ctx, const char *asr_text)
 {
-    esp_tongyi_event_data_t event_data = {0};
-    event_data.text = asr_text;
-    event_data.text_len = asr_text != NULL ? strlen(asr_text) : 0;
-    ESP_LOGI(TAG, "Speech content: len=%u", (unsigned)event_data.text_len);
-    esp_tongyi_session_emit((esp_tongyi_t *)ctx, ESP_TONGYI_EVENT_SPEECH_CONTENT, &event_data);
+    ESP_LOGI(TAG, "Speech content: len=%u", (unsigned)(asr_text != NULL ? strlen(asr_text) : 0));
+    emit_text((esp_tongyi_t *)ctx, ESP_TONGYI_EVENT_SPEECH_CONTENT, asr_text);
 }
 
 static void json_on_responding_content(void *ctx, const char *raw_message)
 {
-    esp_tongyi_event_data_t event_data = {0};
-    event_data.text = raw_message;
-    event_data.text_len = raw_message != NULL ? strlen(raw_message) : 0;
-    ESP_LOGI(TAG, "Reply: len=%u", (unsigned)event_data.text_len);
-    esp_tongyi_session_emit((esp_tongyi_t *)ctx, ESP_TONGYI_EVENT_RESPONDING_CONTENT, &event_data);
+    ESP_LOGI(TAG, "Reply: len=%u", (unsigned)(raw_message != NULL ? strlen(raw_message) : 0));
+    emit_text((esp_tongyi_t *)ctx, ESP_TONGYI_EVENT_RESPONDING_CONTENT, raw_message);
 }
 
 static void json_on_error(void *ctx, const char *raw_message)
 {
-    esp_tongyi_event_data_t event_data = {0};
-    event_data.text = raw_message;
-    event_data.text_len = raw_message != NULL ? strlen(raw_message) : 0;
-    ESP_LOGW(TAG, "Error event: len=%u", (unsigned)event_data.text_len);
-    esp_tongyi_session_emit((esp_tongyi_t *)ctx, ESP_TONGYI_EVENT_ERROR, &event_data);
+    ESP_LOGW(TAG, "Error event: len=%u", (unsigned)(raw_message != NULL ? strlen(raw_message) : 0));
+    emit_text((esp_tongyi_t *)ctx, ESP_TONGYI_EVENT_ERROR, raw_message);
 }
 
 static void json_on_task_failed(void *ctx, const char *raw_message)
 {
-    esp_tongyi_t *inst = (esp_tongyi_t *)ctx;
     json_on_error(ctx, raw_message);
-    set_ready(inst, false);
-    xEventGroupSetBits(inst->event_group, ESP_TONGYI_BIT_FAIL);
-    set_state(inst, ESP_TONGYI_STATE_ERROR);
-    esp_tongyi_session_schedule_reconnect(inst);
+    esp_tongyi_session_on_error((esp_tongyi_t *)ctx);
 }
 
 void esp_tongyi_session_on_text(esp_tongyi_t *inst, const char *message)
@@ -931,5 +866,5 @@ void esp_tongyi_session_on_binary(esp_tongyi_t *inst, const uint8_t *data, size_
         .audio = data,
         .audio_len = len,
     };
-    esp_tongyi_session_emit(inst, ESP_TONGYI_EVENT_AUDIO, &event_data);
+    session_emit(inst, ESP_TONGYI_EVENT_AUDIO, &event_data);
 }

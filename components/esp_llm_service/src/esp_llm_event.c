@@ -64,8 +64,7 @@ esp_err_t esp_llm_event_dispatch(esp_llm_service_t *service, const esp_llm_event
         return ESP_ERR_INVALID_SIZE;
     }
 
-    size_t alloc_size = payload_offset + event->payload_len;
-    esp_llm_event_t *copy = calloc(1, alloc_size);
+    esp_llm_event_t *copy = calloc(1, payload_offset + event->payload_len);
     if (copy == NULL) {
         ESP_LOGE(TAG, "Dispatch event failed: memory allocation failed");
         return ESP_ERR_NO_MEM;

@@ -6,6 +6,7 @@ set(reqs
     adf_event_hub
     espressif__esp_xiaozhi
     espressif__esp_ota_service
+    espressif__gmf_ai_audio
     espressif__gmf_core
     app_update
     esp_wifi

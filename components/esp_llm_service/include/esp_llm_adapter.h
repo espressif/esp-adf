@@ -46,8 +46,10 @@ typedef enum {
 /**
  * @brief  LLM media stream identifiers for esp_media_service_link()
  *
- *         AUDIO_DN and VIDEO_DN share one downlink provider when both use the
- *         player path. Link AUDIO_DN (or VIDEO_DN when audio is unused) once.
+ *         By default AUDIO_DN and VIDEO_DN share one downlink cache when both
+ *         use the player path (link AUDIO_DN, or VIDEO_DN when audio is unused).
+ *         Set esp_llm_service_cfg_t.disable_shared_downlink_cache to export
+ *         independent AUDIO_DN and VIDEO_DN caches instead.
  */
 typedef enum {
     ESP_LLM_MEDIA_STREAM_AUDIO_UP = 0,  /*!< Audio uplink: capture to LLM */

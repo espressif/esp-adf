@@ -110,7 +110,7 @@ Component Kconfig lives under `ESP LLM Tongyi`:
 ## Notes
 
 - Sync the clock with SNTP after Wi-Fi. The TLS handshake fails with a stale clock.
-- `VIDEO_UP` is disabled by the DEFAULT macro and should stay that way; vision uses `send_frame()` instead of a linked video provider.
+- Video streams (`VIDEO_UP` / `VIDEO_DN`) are unsupported and rejected if enabled; vision uses `send_frame()` instead of a linked video provider.
 - Link every uplink before `esp_service_start()`; linking a running service returns `ESP_ERR_INVALID_STATE`.
 - Start the player before the LLM and the capture after it, so the AFE sidecar can attach. Stop in reverse.
 - Downlink TTS is written through the service downlink path, so a player must be linked to `AUDIO_DN` for audio to be heard.

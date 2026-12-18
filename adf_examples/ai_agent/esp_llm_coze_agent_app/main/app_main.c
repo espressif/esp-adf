@@ -37,27 +37,17 @@ typedef struct {
     esp_wifi_service_t              *wifi;             /*!< Application-owned Wi-Fi service */
 } app_network_t;
 
-static void record_first_error(esp_err_t *result, esp_err_t error)
-{
-    if (*result == ESP_OK && error != ESP_OK) {
-        *result = error;
-    }
-}
-
 static esp_err_t app_network_stop(app_network_t *network)
 {
     if (network == NULL) {
-        ESP_LOGE(TAG, "Stop network failed: network context is NULL");
-        return ESP_ERR_INVALID_ARG;
+        return ESP_OK;
     }
-
-    esp_err_t result = ESP_OK;
     if (network->wifi != NULL) {
         esp_err_t ret = esp_wifi_service_destroy(network->wifi);
         if (ret != ESP_OK) {
-            ESP_LOGW(TAG, "Destroy Wi-Fi service failed: %s", esp_err_to_name(ret));
+            ESP_LOGE(TAG, "Destroy Wi-Fi service failed: %s", esp_err_to_name(ret));
+            return ret;
         }
-        record_first_error(&result, ret);
         network->wifi = NULL;
     }
     if (network->profile_manager != NULL) {
@@ -68,7 +58,7 @@ static esp_err_t app_network_stop(app_network_t *network)
         esp_config_storage_deinit(network->storage);
         network->storage = NULL;
     }
-    return result;
+    return ESP_OK;
 }
 
 static esp_err_t app_network_start(app_network_t *network)
@@ -131,12 +121,7 @@ static esp_err_t app_network_start(app_network_t *network)
     goto fail;
 
 fail:
-    {
-        esp_err_t cleanup_ret = app_network_stop(network);
-        if (cleanup_ret != ESP_OK) {
-            ESP_LOGW(TAG, "Network startup cleanup failed: %s", esp_err_to_name(cleanup_ret));
-        }
-    }
+    app_network_stop(network);
     return ret;
 }
 
@@ -190,7 +175,7 @@ static void app_platform_stop(void)
 
 void app_main(void)
 {
-    app_network_t network = {0};
+    static app_network_t network;
     app_agent_t *agent = NULL;
     esp_err_t result = app_platform_start();
 
@@ -207,9 +192,8 @@ void app_main(void)
     if (result == ESP_OK) {
         ESP_LOGI(TAG, "Coze agent is ready");
         if (CONFIG_COZE_RUN_TIME_SEC == 0) {
-            while (true) {
-                vTaskDelay(pdMS_TO_TICKS(1000));
-            }
+            /* The services own their tasks. Let IDF reclaim the main task stack. */
+            return;
         }
         for (int elapsed_sec = 0; elapsed_sec < CONFIG_COZE_RUN_TIME_SEC; elapsed_sec++) {
             vTaskDelay(pdMS_TO_TICKS(1000));
@@ -219,21 +203,23 @@ void app_main(void)
 
     if (agent != NULL) {
         esp_err_t ret = app_agent_destroy(&agent);
-        if (ret != ESP_OK) {
-            ESP_LOGW(TAG, "Destroy agent failed: %s", esp_err_to_name(ret));
+        if (ret != ESP_OK && result == ESP_OK) {
+            result = ret;
         }
-        record_first_error(&result, ret);
+        if (agent != NULL) {
+            ESP_LOGE(TAG, "Application cleanup stopped: agent resources are retained for retry");
+            if (result != ESP_OK) {
+                ESP_LOGE(TAG, "Application stopped with error: %s", esp_err_to_name(result));
+            }
+            return;
+        }
     }
-    if (agent != NULL) {
-        ESP_LOGE(TAG, "Application cleanup stopped: agent resources are retained for retry");
+    if (app_network_stop(&network) != ESP_OK) {
+        ESP_LOGE(TAG, "Application cleanup stopped: network resources are retained for retry");
+        if (result != ESP_OK) {
+            ESP_LOGE(TAG, "Application stopped with error: %s", esp_err_to_name(result));
+        }
         return;
-    }
-    {
-        esp_err_t ret = app_network_stop(&network);
-        if (ret != ESP_OK) {
-            ESP_LOGW(TAG, "Stop network failed: %s", esp_err_to_name(ret));
-        }
-        record_first_error(&result, ret);
     }
     app_platform_stop();
 

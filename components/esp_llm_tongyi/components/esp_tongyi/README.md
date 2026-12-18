@@ -59,4 +59,3 @@ ESP_ERROR_CHECK(esp_tongyi_send_audio(tongyi, audio_data, audio_len));
 - `task_id` 为空时由 SDK 生成 UUID v4。
 - 事件回调在 create 时固定；payload 指针仅在回调期间有效。
 - 不要在回调里调用阻塞 send API，改用 `esp_tongyi_post_directive()`。
-- 自定义 continue-task payload 使用 caller-retained JSON 字符串：`esp_tongyi_send_payload_json()`。

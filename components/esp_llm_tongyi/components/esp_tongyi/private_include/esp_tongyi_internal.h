@@ -107,7 +107,6 @@ struct esp_tongyi_transport {
     int                            send_timeout_ms;      /*!< Send timeout in milliseconds */
     esp_tongyi_rx_assembler_t      rx;                   /*!< RX fragment assembler */
     atomic_bool                    disconnect_reported;  /*!< Deduplicates DISCONNECTED and CLOSED */
-    struct esp_tongyi             *owner;                /*!< Owning session instance */
 };
 
 struct esp_tongyi {
@@ -133,7 +132,6 @@ struct esp_tongyi {
     atomic_bool                user_stopped;              /*!< True after an explicit stop, until the next start */
     atomic_bool                reconnect_pending;         /*!< True while a reconnect is scheduled */
     atomic_uint                reconnect_attempts;        /*!< Consecutive reconnects since the last Started */
-    atomic_int                 in_callback;               /*!< Outstanding event-callback count */
 };
 
 /**
@@ -146,12 +144,6 @@ static inline void esp_tongyi_secure_zero(void *buf, size_t len)
         *p++ = 0;
     }
 }
-
-void esp_tongyi_owned_cfg_deinit(esp_tongyi_owned_cfg_t *cfg);
-
-void esp_tongyi_session_emit(esp_tongyi_t *inst,
-                             esp_tongyi_event_t event,
-                             const esp_tongyi_event_data_t *event_data);
 
 esp_err_t esp_tongyi_session_ctrl_start(esp_tongyi_t *inst);
 
@@ -171,8 +163,6 @@ esp_err_t esp_tongyi_session_send_directive(esp_tongyi_t *inst,
 
 esp_err_t esp_tongyi_session_snapshot_dialog_id(esp_tongyi_t *inst, char *buf, size_t buf_len);
 
-void esp_tongyi_session_fill_start_cfg(const esp_tongyi_t *inst, esp_tongyi_proto_start_cfg_t *out);
-
 void esp_tongyi_session_on_connected(esp_tongyi_t *inst);
 
 void esp_tongyi_session_on_disconnected(esp_tongyi_t *inst);
@@ -185,28 +175,16 @@ void esp_tongyi_session_on_binary(esp_tongyi_t *inst, const uint8_t *data, size_
 
 void esp_tongyi_session_on_assembler_error(esp_tongyi_t *inst, esp_err_t err);
 
-void esp_tongyi_session_schedule_reconnect(esp_tongyi_t *inst);
-
 esp_err_t esp_tongyi_transport_open(esp_tongyi_t *inst);
 
 /**
  * @brief  Force-stop the WebSocket client without a closing handshake
  *
- *         Used on abort and destroy paths so a hung remote cannot block
+ *         Used on abort, stop, and destroy paths so a hung remote cannot block
  *         inside esp_websocket_client_close(). Must not be called from the
  *         WebSocket event handler.
  */
 void esp_tongyi_transport_abort_ws(esp_tongyi_t *inst);
-
-/**
- * @brief  Stop the WebSocket client and join its task without a blocking close
- *         handshake
- *
- *         Uses #esp_tongyi_transport_abort_ws() because esp_websocket_client_close()
- *         sends the close frame with portMAX_DELAY and can hang on a stalled link.
- *         Must not be called from the WebSocket event handler.
- */
-void esp_tongyi_transport_stop_ws(esp_tongyi_t *inst);
 
 void esp_tongyi_transport_destroy(esp_tongyi_t *inst);
 
