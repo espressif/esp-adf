@@ -169,22 +169,13 @@ static void ws_global_ctx_noop_free(void *ctx)
     (void)ctx;
 }
 
-/* Compare the Origin header's host part with the Host header */
-static bool ws_origin_matches_host(const char *origin, const char *host)
-{
-    const char *sep = strstr(origin, "://");
-    const char *origin_host = sep ? sep + 3 : origin;
-    size_t len = strcspn(origin_host, "/");
-    return strlen(host) == len && strncasecmp(origin_host, host, len) == 0;
-}
-
 /**
  * @brief  Validate the upgrade request before (or right after) the handshake
  *
  * @return
  *       - ESP_OK                 Accept the client
  *       - ESP_ERR_INVALID_STATE  Missing/invalid bearer token (401)
- *       - ESP_ERR_NOT_ALLOWED    Cross-origin browser request with CORS disabled (403)
+ *       - ESP_ERR_NOT_ALLOWED    Origin is not allowed (403)
  */
 static esp_err_t ws_check_upgrade(ws_impl_t *ws, httpd_req_t *req)
 {
@@ -192,28 +183,7 @@ static esp_err_t ws_check_upgrade(ws_impl_t *ws, httpd_req_t *req)
         ESP_LOGW(TAG, "Rejected upgrade without valid bearer token");
         return ESP_ERR_INVALID_STATE;
     }
-    if (ws->config.enable_cors) {
-        return ESP_OK;
-    }
-    char origin[128];
-    esp_err_t origin_ret = httpd_req_get_hdr_value_str(req, "Origin", origin, sizeof(origin));
-    if (origin_ret == ESP_ERR_NOT_FOUND) {
-        /* No Origin: not a browser, nothing to check */
-        return ESP_OK;
-    }
-    if (origin_ret != ESP_OK) {
-        /* Present but truncated or unreadable: fail closed, an over-long
-         * origin must not pass as a non-browser client */
-        ESP_LOGW(TAG, "Rejected upgrade with unreadable Origin header (%s)", esp_err_to_name(origin_ret));
-        return ESP_ERR_NOT_ALLOWED;
-    }
-    char host[128] = {0};
-    if (httpd_req_get_hdr_value_str(req, "Host", host, sizeof(host)) != ESP_OK) {
-        ESP_LOGW(TAG, "Rejected cross-origin upgrade from %s: Host header unreadable", origin);
-        return ESP_ERR_NOT_ALLOWED;
-    }
-    if (!ws_origin_matches_host(origin, host)) {
-        ESP_LOGW(TAG, "Rejected cross-origin upgrade from %s", origin);
+    if (!mcp_httpd_origin_allowed(req, ws->config.allowed_origins)) {
         return ESP_ERR_NOT_ALLOWED;
     }
     return ESP_OK;
@@ -347,8 +317,7 @@ static esp_err_t ws_handler(httpd_req_t *req)
          * (v5.4.3, v5.5.2-v5.5.4, v6.0) and releases without either (v5.5.0,
          * v5.5.1) call it after the 101 is sent, so the client is registered
          * here. Without any callback the check below runs after the 101 and
-         * is a second line of defence only: ws_start() refuses to run with a
-         * token or CORS disabled in such a build. */
+         * is a second line of defence only: ws_start() refuses that build. */
 #if !CONFIG_HTTPD_WS_PRE_HANDSHAKE_CB_SUPPORT
         esp_err_t chk = ws_check_upgrade(ws, req);
         if (chk != ESP_OK) {
@@ -485,12 +454,10 @@ static esp_err_t ws_start(esp_service_mcp_trans_t *transport)
      * handler for it, so ws_check_upgrade() only runs from a handshake
      * callback. Without one the token and Origin checks would be inert:
      * refuse to start instead of accepting every upgrade. */
-    if (ws->config.auth_token || !ws->config.enable_cors) {
-        ESP_LOGE(TAG,
-                 "Cannot start: bearer/Origin checks need CONFIG_HTTPD_WS_PRE_HANDSHAKE_CB_SUPPORT "
-                 "or CONFIG_HTTPD_WS_POST_HANDSHAKE_CB_SUPPORT");
-        return ESP_ERR_NOT_SUPPORTED;
-    }
+    ESP_LOGE(TAG,
+             "Cannot start: bearer/Origin checks need CONFIG_HTTPD_WS_PRE_HANDSHAKE_CB_SUPPORT "
+             "or CONFIG_HTTPD_WS_POST_HANDSHAKE_CB_SUPPORT");
+    return ESP_ERR_NOT_SUPPORTED;
 #endif  /* !CONFIG_HTTPD_WS_PRE_HANDSHAKE_CB_SUPPORT && !CONFIG_HTTPD_WS_POST_HANDSHAKE_CB_SUPPORT */
 
     httpd_config_t server_config = HTTPD_DEFAULT_CONFIG();
@@ -580,6 +547,7 @@ static esp_err_t ws_destroy(esp_service_mcp_trans_t *transport)
     }
 
     free((char *)ws->config.auth_token);
+    free((char *)ws->config.allowed_origins);
     free(ws);
     ESP_LOGI(TAG, "WebSocket transport destroyed");
     return ESP_OK;
@@ -686,9 +654,20 @@ esp_err_t esp_service_mcp_trans_ws_create(const esp_service_mcp_ws_config_t *con
     } else {
         ws->config.auth_token = NULL;
     }
+    if (ws->config.allowed_origins && ws->config.allowed_origins[0] != '\0') {
+        ws->config.allowed_origins = strdup(ws->config.allowed_origins);
+        if (!ws->config.allowed_origins) {
+            free((char *)ws->config.auth_token);
+            free(ws);
+            return ESP_ERR_NO_MEM;
+        }
+    } else {
+        ws->config.allowed_origins = NULL;
+    }
 
     ws->mutex = xSemaphoreCreateMutex();
     if (!ws->mutex) {
+        free((char *)ws->config.allowed_origins);
         free((char *)ws->config.auth_token);
         free(ws);
         return ESP_ERR_NO_MEM;

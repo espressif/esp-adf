@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <stdbool.h>
@@ -15,10 +16,49 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_http_server.h"
+#include "esp_service_mcp_origin.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif  /* __cplusplus */
+
+/**
+ * @brief  Copy one request header into a heap buffer sized to the value
+ *
+ * @return
+ *       - Header  value, or NULL when the header is absent or allocation fails
+ *       - err     ESP_OK, ESP_ERR_NOT_FOUND, or ESP_ERR_NO_MEM
+ */
+static inline char *mcp_httpd_hdr_dup(httpd_req_t *req, const char *field, esp_err_t *err)
+{
+    size_t len = httpd_req_get_hdr_value_len(req, field);
+    if (len == 0) {
+        char empty[1];
+        esp_err_t probe = httpd_req_get_hdr_value_str(req, field, empty, sizeof(empty));
+        *err = probe;
+        if (*err != ESP_OK) {
+            return NULL;
+        }
+        char *empty_val = malloc(1);
+        if (!empty_val) {
+            *err = ESP_ERR_NO_MEM;
+            return NULL;
+        }
+        empty_val[0] = '\0';
+        return empty_val;
+    }
+    char *val = malloc(len + 1);
+    if (!val) {
+        *err = ESP_ERR_NO_MEM;
+        return NULL;
+    }
+    *err = httpd_req_get_hdr_value_str(req, field, val, len + 1);
+    if (*err != ESP_OK) {
+        free(val);
+        return NULL;
+    }
+    return val;
+}
 
 /* httpd_req_recv() timeouts tolerated while reading one body.
  * Each timeout is one httpd recv_wait_timeout (5 s by default), so a client
@@ -97,6 +137,84 @@ static inline bool mcp_httpd_content_type_is_json(httpd_req_t *req)
     }
     char next = p[sizeof(json) - 1];
     return next == '\0' || next == ';' || next == ' ' || next == '\t';
+}
+
+/**
+ * @brief  Apply the Origin check and, when asked, the CORS headers
+ *
+ *         Origin and Host are read once. A missing Origin is allowed. A present
+ *         Origin must match Host, or match allowed_origins when that list is set.
+ *         Host may be an IP address or a name.
+ *
+ *         When the Origin is allowed and enable_cors is true, the request Origin
+ *         is echoed. The response never uses `*`. httpd_resp_set_hdr() stores
+ *         that pointer and does not copy it, so the returned buffer must stay
+ *         alive until the response is sent. Free it after httpd_resp_send() or
+ *         the first chunk.
+ *
+ * @param[out]  allowed  true when the request may be served
+ *
+ * @return
+ *       - Heap  Origin to keep until the response is sent, or NULL
+ */
+static inline char *mcp_httpd_accept_origin(httpd_req_t *req, const char *allowed_origins, bool enable_cors,
+                                            const char *allow_headers, bool *allowed)
+{
+    *allowed = false;
+    esp_err_t origin_ret = ESP_OK;
+    char *origin = mcp_httpd_hdr_dup(req, "Origin", &origin_ret);
+    if (origin_ret == ESP_ERR_NOT_FOUND) {
+        *allowed = mcp_origin_is_allowed(false, false, NULL, NULL, allowed_origins);
+        return NULL;
+    }
+    if (origin_ret != ESP_OK || !origin) {
+        ESP_LOGW("mcp_httpd", "Rejected request with unreadable Origin header (%s)", esp_err_to_name(origin_ret));
+        free(origin);
+        return NULL;
+    }
+
+    char *host = NULL;
+    if (!allowed_origins || allowed_origins[0] == '\0') {
+        esp_err_t host_ret = ESP_OK;
+        host = mcp_httpd_hdr_dup(req, "Host", &host_ret);
+        if (host_ret != ESP_OK) {
+            free(host);
+            host = NULL;
+        }
+    }
+
+    bool ok = mcp_origin_is_allowed(true, true, origin, host, allowed_origins);
+    free(host);
+    if (!ok) {
+        ESP_LOGW("mcp_httpd", "Rejected Origin %s", origin);
+        free(origin);
+        return NULL;
+    }
+
+    *allowed = true;
+    if (!enable_cors || !allow_headers) {
+        free(origin);
+        return NULL;
+    }
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", origin);
+    httpd_resp_set_hdr(req, "Vary", "Origin");
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Headers", allow_headers);
+    httpd_resp_set_hdr(req, "Access-Control-Max-Age", "86400");
+    return origin;
+}
+
+/**
+ * @brief  Check the request Origin against allowed_origins
+ *
+ * @return
+ *       - true  when the request may be served
+ */
+static inline bool mcp_httpd_origin_allowed(httpd_req_t *req, const char *allowed_origins)
+{
+    bool allowed = false;
+    free(mcp_httpd_accept_origin(req, allowed_origins, false, NULL, &allowed));
+    return allowed;
 }
 
 /**

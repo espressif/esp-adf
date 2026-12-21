@@ -217,16 +217,9 @@ static void sse_keepalive_task(void *arg)
     vTaskDelete(NULL);
 }
 
-static void set_cors_headers(httpd_req_t *req, const esp_service_mcp_sse_config_t *cfg)
+static const char *sse_cors_headers(void)
 {
-    if (!cfg->enable_cors) {
-        return;
-    }
-    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
-    httpd_resp_set_hdr(req, "Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-    httpd_resp_set_hdr(
-        req, "Access-Control-Allow-Headers", "Content-Type, Authorization, Last-Event-ID, Cache-Control");
-    httpd_resp_set_hdr(req, "Access-Control-Max-Age", "86400");
+    return "Content-Type, Authorization, Last-Event-ID, Cache-Control";
 }
 
 static void make_session_id(char *buf, size_t buf_size)
@@ -250,17 +243,25 @@ static esp_err_t handle_sse_get(httpd_req_t *req)
 {
     sse_impl_t *sse = (sse_impl_t *)req->user_ctx;
 
-    /* Set before any response so a browser can read the error statuses too */
-    set_cors_headers(req, &sse->config);
-
     /* Every reject below returns ESP_OK and reads nothing, so a body must be
      * refused first: httpd would otherwise purge it with no total deadline. */
     if (mcp_httpd_reject_body(req)) {
         return ESP_FAIL;
     }
 
+    bool allowed = false;
+    char *cors_origin = mcp_httpd_accept_origin(req, sse->config.allowed_origins, sse->config.enable_cors,
+                                                sse_cors_headers(), &allowed);
+    if (!allowed) {
+        httpd_resp_set_status(req, "403 Forbidden");
+        httpd_resp_send(req, NULL, 0);
+        return ESP_OK;
+    }
+
     if (!mcp_httpd_check_bearer(req, sse->config.auth_token)) {
-        return reject_unauthorized(req);
+        esp_err_t auth_ret = reject_unauthorized(req);
+        free(cors_origin);
+        return auth_ret;
     }
 
     xSemaphoreTake(sse->mutex, portMAX_DELAY);
@@ -271,6 +272,7 @@ static esp_err_t handle_sse_get(httpd_req_t *req)
                  sse->config.max_clients);
         httpd_resp_set_status(req, "503 Service Unavailable");
         httpd_resp_send(req, NULL, 0);
+        free(cors_origin);
         return ESP_OK;
     }
 
@@ -295,10 +297,13 @@ static esp_err_t handle_sse_get(httpd_req_t *req)
         ESP_LOGE(TAG, "Endpoint event buffer overflow");
         httpd_resp_set_status(req, "500 Internal Server Error");
         httpd_resp_send(req, NULL, 0);
+        free(cors_origin);
         return ESP_OK;
     }
 
     esp_err_t ret = httpd_resp_send_chunk(req, endpoint_event, (ssize_t)event_len);
+    /* Headers are on the wire after the first chunk, so the Origin copy can go. */
+    free(cors_origin);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Failed to send endpoint event: %s", esp_err_to_name(ret));
         return ret;
@@ -331,12 +336,20 @@ static esp_err_t handle_sse_get(httpd_req_t *req)
 static esp_err_t handle_messages_options(httpd_req_t *req)
 {
     sse_impl_t *sse = (sse_impl_t *)req->user_ctx;
-    set_cors_headers(req, &sse->config);
     if (mcp_httpd_reject_body(req)) {
         return ESP_FAIL;
     }
+    bool allowed = false;
+    char *cors_origin = mcp_httpd_accept_origin(req, sse->config.allowed_origins, sse->config.enable_cors,
+                                                sse_cors_headers(), &allowed);
+    if (!allowed) {
+        httpd_resp_set_status(req, "403 Forbidden");
+        httpd_resp_send(req, NULL, 0);
+        return ESP_OK;
+    }
     httpd_resp_set_status(req, "204 No Content");
     httpd_resp_send(req, NULL, 0);
+    free(cors_origin);
     return ESP_OK;
 }
 
@@ -344,21 +357,25 @@ static esp_err_t handle_messages_post(httpd_req_t *req)
 {
     sse_impl_t *sse = (sse_impl_t *)req->user_ctx;
 
-    /* Set before any response so a browser can read the error statuses too */
-    set_cors_headers(req, &sse->config);
+    /* Origin is checked first so an allowed page can read 413, 500, 408 and 400.
+     * The 403 itself waits until the body is drained. */
+    bool allowed = false;
+    char *cors_origin = mcp_httpd_accept_origin(req, sse->config.allowed_origins, sse->config.enable_cors,
+                                                sse_cors_headers(), &allowed);
 
-    /* The size cap is checked first and answered with ESP_FAIL: an error return
-     * makes httpd close the socket, so its purge loop (httpd_req_delete) never
-     * drains content_len bytes of a rejected body with no total deadline. */
+    /* The size cap is answered with ESP_FAIL: an error return makes httpd close
+     * the socket, so its purge loop never drains content_len bytes of a rejected
+     * body with no total deadline. */
     if ((size_t)req->content_len > sse->config.max_request_size) {
         ESP_LOGE(TAG, "Request too large: %zu bytes (max=%zu)", (size_t)req->content_len, sse->config.max_request_size);
         httpd_resp_set_status(req, "413 Payload Too Large");
         httpd_resp_set_hdr(req, "Connection", "close");
         httpd_resp_send(req, NULL, 0);
+        free(cors_origin);
         return ESP_FAIL;
     }
 
-    /* The body is read before the 401/400/404/415 decisions so that a rejected
+    /* The body is read before the 403/401/400/404/415 decisions so that a rejected
      * POST leaves httpd nothing to purge and the body deadline is the only
      * budget on every path. */
     char *request_buf = malloc((size_t)req->content_len + 1);
@@ -367,6 +384,7 @@ static esp_err_t handle_messages_post(httpd_req_t *req)
         httpd_resp_set_status(req, "500 Internal Server Error");
         httpd_resp_set_hdr(req, "Connection", "close");
         httpd_resp_send(req, NULL, 0);
+        free(cors_origin);
         return ESP_FAIL;
     }
 
@@ -382,13 +400,24 @@ static esp_err_t handle_messages_post(httpd_req_t *req)
             httpd_resp_set_status(req, "400 Bad Request");
         }
         httpd_resp_send(req, NULL, 0);
+        free(cors_origin);
         /* The body is incomplete; returning an error makes httpd close the socket */
         return ESP_FAIL;
     }
 
+    if (!allowed) {
+        free(request_buf);
+        httpd_resp_set_status(req, "403 Forbidden");
+        httpd_resp_send(req, NULL, 0);
+        free(cors_origin);
+        return ESP_OK;
+    }
+
     if (!mcp_httpd_check_bearer(req, sse->config.auth_token)) {
         free(request_buf);
-        return reject_unauthorized(req);
+        esp_err_t auth_ret = reject_unauthorized(req);
+        free(cors_origin);
+        return auth_ret;
     }
 
     /* Extract sessionId query parameter */
@@ -406,6 +435,7 @@ static esp_err_t handle_messages_post(httpd_req_t *req)
         const char *body = "{\"error\":\"Missing sessionId query parameter\"}";
         httpd_resp_set_type(req, "application/json");
         httpd_resp_send(req, body, (ssize_t)strlen(body));
+        free(cors_origin);
         return ESP_OK;
     }
 
@@ -420,6 +450,7 @@ static esp_err_t handle_messages_post(httpd_req_t *req)
         const char *body = "{\"error\":\"Unknown sessionId\"}";
         httpd_resp_set_type(req, "application/json");
         httpd_resp_send(req, body, (ssize_t)strlen(body));
+        free(cors_origin);
         return ESP_OK;
     }
 
@@ -430,6 +461,7 @@ static esp_err_t handle_messages_post(httpd_req_t *req)
         ESP_LOGW(TAG, "Rejected request: Content-Type is not application/json");
         httpd_resp_set_status(req, "415 Unsupported Media Type");
         httpd_resp_send(req, NULL, 0);
+        free(cors_origin);
         return ESP_OK;
     }
 
@@ -447,6 +479,7 @@ static esp_err_t handle_messages_post(httpd_req_t *req)
         free(response_str);
         httpd_resp_set_status(req, "500 Internal Server Error");
         httpd_resp_send(req, NULL, 0);
+        free(cors_origin);
         return ESP_OK;
     }
 
@@ -477,6 +510,7 @@ static esp_err_t handle_messages_post(httpd_req_t *req)
     /* Acknowledge the POST immediately – client listens on SSE for the result */
     httpd_resp_set_status(req, "202 Accepted");
     httpd_resp_send(req, NULL, 0);
+    free(cors_origin);
     return ESP_OK;
 }
 
@@ -643,6 +677,7 @@ static esp_err_t sse_destroy(esp_service_mcp_trans_t *transport)
     sse->clients = NULL;
 
     free((char *)sse->config.auth_token);
+    free((char *)sse->config.allowed_origins);
     free(sse);
     ESP_LOGI(TAG, "SSE transport destroyed");
     return ESP_OK;
@@ -720,9 +755,20 @@ esp_err_t esp_service_mcp_trans_sse_create(const esp_service_mcp_sse_config_t *c
     } else {
         sse->config.auth_token = NULL;
     }
+    if (sse->config.allowed_origins && sse->config.allowed_origins[0] != '\0') {
+        sse->config.allowed_origins = strdup(sse->config.allowed_origins);
+        if (!sse->config.allowed_origins) {
+            free((char *)sse->config.auth_token);
+            free(sse);
+            return ESP_ERR_NO_MEM;
+        }
+    } else {
+        sse->config.allowed_origins = NULL;
+    }
 
     sse->clients = calloc(sse->config.max_clients, sizeof(sse_client_t));
     if (!sse->clients) {
+        free((char *)sse->config.allowed_origins);
         free((char *)sse->config.auth_token);
         free(sse);
         return ESP_ERR_NO_MEM;
@@ -731,6 +777,7 @@ esp_err_t esp_service_mcp_trans_sse_create(const esp_service_mcp_sse_config_t *c
     sse->mutex = xSemaphoreCreateMutex();
     if (!sse->mutex) {
         free(sse->clients);
+        free((char *)sse->config.allowed_origins);
         free((char *)sse->config.auth_token);
         free(sse);
         return ESP_ERR_NO_MEM;
@@ -740,6 +787,7 @@ esp_err_t esp_service_mcp_trans_sse_create(const esp_service_mcp_sse_config_t *c
     if (!sse->keepalive_exit_sem) {
         vSemaphoreDelete(sse->mutex);
         free(sse->clients);
+        free((char *)sse->config.allowed_origins);
         free((char *)sse->config.auth_token);
         free(sse);
         return ESP_ERR_NO_MEM;

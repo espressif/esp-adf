@@ -260,11 +260,13 @@ esp_service_event_subscribe((esp_service_t *)svc, &sub);
 | STDIO | `CONFIG_ESP_MCP_TRANSPORT_STDIO` | `esp_service_mcp_trans_stdio.h` |
 | SDIO | `CONFIG_ESP_MCP_TRANSPORT_SDIO` | `esp_service_mcp_trans_sdio.h` |
 
+HTTP、SSE 与 WebSocket 接受不带 `Origin` 的请求，并拒绝与 `Host` 不一致的浏览器 `Origin`。`Host` 可以是 IP 地址或名称。除非浏览器页面来自另一个源，否则 `allowed_origins` 保持未设置。`enable_cors` 回显该已允许的 `Origin`，不会发送 `*`。客户端可以伪造 `Origin` 和 `Host`，因此这项检查只约束浏览器。严格部署时设置 `auth_token`，并发送 `Authorization: Bearer <token>`。
+
 ### 支持的 ESP-IDF 版本
 
 开发和测试时，在应用的 `main/idf_component.yml` 中直接用 `override_path` 指向仓库内的 `esp_service`，不附加版本约束，可参考 `test_apps`。已发布组件的依赖版本约束保持不变。
 
-WebSocket 握手行为取决于 ESP-IDF 提供的能力。同时提供两个握手回调（`CONFIG_HTTPD_WS_PRE_HANDSHAKE_CB_SUPPORT` 与 `CONFIG_HTTPD_WS_POST_HANDSHAKE_CB_SUPPORT`，v5.5.5+ 与 v6.0.1+）的版本应答升级时不再调用 URI handler：bearer 与 `Origin` 校验在 pre-handshake 回调中执行，供 `broadcast()` 使用的客户端登记在 post-handshake 回调中完成。只有 pre-handshake 回调的版本（v5.4.3、v5.5.2–v5.5.4、v6.0）仍会为握手 GET 调用 URI handler，客户端在那里登记。v5.5.0 与 v5.5.1 两个回调都没有，且只在 `101` 发出之后才调用 handler，校验无法拒绝升级；除非未设置 `auth_token` 且 `enable_cors` 为 true，否则 `esp_service_mcp_trans_ws_start()` 在这些版本上返回 `ESP_ERR_NOT_SUPPORTED`。UART 与 SDIO 传输依赖 `esp_driver_uart` 与 `esp_driver_sdio` 组件，二者自 v5.3 起存在。
+WebSocket 握手行为取决于 ESP-IDF 提供的能力。同时提供两个握手回调（`CONFIG_HTTPD_WS_PRE_HANDSHAKE_CB_SUPPORT` 与 `CONFIG_HTTPD_WS_POST_HANDSHAKE_CB_SUPPORT`，v5.5.5+ 与 v6.0.1+）的版本应答升级时不再调用 URI handler：bearer 与 `Origin` 校验在 pre-handshake 回调中执行，供 `broadcast()` 使用的客户端登记在 post-handshake 回调中完成。只有 pre-handshake 回调的版本（v5.4.3、v5.5.2–v5.5.4、v6.0）仍会为握手 GET 调用 URI handler，客户端在那里登记。v5.5.0 与 v5.5.1 两个回调都没有，且只在 `101` 发出之后才调用 handler，校验无法拒绝升级；这些版本上 `esp_service_mcp_trans_ws_start()` 返回 `ESP_ERR_NOT_SUPPORTED`。UART 与 SDIO 传输依赖 `esp_driver_uart` 与 `esp_driver_sdio` 组件，二者自 v5.3 起存在。
 
 公开 HTTP/SSE/WS 头文件暴露了 `httpd_handle_t`，所以 `esp_http_server` 必须为公开依赖。
 关闭 MCP 时完全裁剪 transport 依赖另行处理，当前 base 组件不承诺这项裁剪。

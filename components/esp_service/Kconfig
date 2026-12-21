@@ -44,8 +44,8 @@ menu "ESP Service"
             # v5.5.2-v5.5.4, v6.0) still call the handler for the GET, which
             # registers the client. Releases without either (v5.5.0, v5.5.1)
             # call the handler after the 101 is sent; the transport refuses
-            # to start there with a token or CORS disabled. Selecting an
-            # undefined symbol is a no-op.
+            # to start there because the Origin check cannot reject the
+            # upgrade. Selecting an undefined symbol is a no-op.
             select HTTPD_WS_PRE_HANDSHAKE_CB_SUPPORT
             select HTTPD_WS_POST_HANDSHAKE_CB_SUPPORT
             help

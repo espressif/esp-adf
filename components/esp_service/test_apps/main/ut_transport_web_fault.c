@@ -50,6 +50,7 @@ TEST_CASE("httpd - stop failure: transports retain state and release once after 
     section_t5_ws_broadcast();
     section_t6_sse();
     section_t7_reject_order();
+    section_t7b_origin_list();
     section_t8_sse_get_lifecycle();
     section_t10_stop_retry();
     section_t11_start_rollback_retry();
