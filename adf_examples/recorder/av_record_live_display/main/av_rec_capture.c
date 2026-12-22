@@ -93,6 +93,36 @@ static int av_rec_storage_slice_handler(esp_muxer_slice_info_t *info, void *ctx)
     return 0;
 }
 
+#if CONFIG_IDF_TARGET_ESP32S31
+static bool video_src_supports_codec(esp_capture_video_src_if_t *video_src, esp_capture_format_id_t codec)
+{
+    if (video_src == NULL || video_src->open == NULL || video_src->get_support_codecs == NULL) {
+        return false;
+    }
+    if (video_src->open(video_src) != ESP_CAPTURE_ERR_OK) {
+        ESP_LOGW(TAG, "Probe camera codec failed: unable to open video source");
+        return false;
+    }
+    bool supported = false;
+    const esp_capture_format_id_t *codecs = NULL;
+    uint8_t num = 0;
+    if (video_src->get_support_codecs(video_src, &codecs, &num) == ESP_CAPTURE_ERR_OK && codecs != NULL) {
+        for (uint8_t i = 0; i < num; i++) {
+            if (codecs[i] == codec) {
+                supported = true;
+                break;
+            }
+        }
+    } else {
+        ESP_LOGW(TAG, "Probe camera codec failed: get_support_codecs error");
+    }
+    if (video_src->close != NULL) {
+        video_src->close(video_src);
+    }
+    return supported;
+}
+#endif  /* CONFIG_IDF_TARGET_ESP32S31 */
+
 esp_err_t av_rec_build_capture(av_record_live_display_sys_t *sys)
 {
     esp_capture_set_thread_scheduler(record_display_scheduler);
@@ -107,13 +137,22 @@ esp_err_t av_rec_build_capture(av_record_live_display_sys_t *sys)
     }, "Failed to create video source");
 
 #if CONFIG_IDF_TARGET_ESP32S3 || CONFIG_IDF_TARGET_ESP32S31
-    esp_capture_video_info_t fixed_caps = {
-        .format_id = ESP_CAPTURE_FMT_ID_MJPEG,
-        .width = RECORD_WIDTH,
-        .height = RECORD_HEIGHT,
-        .fps = RECORD_FPS,
-    };
-    sys->video_src->set_fixed_caps(sys->video_src, &fixed_caps);
+    bool src_support_mjpeg = true;
+#if CONFIG_IDF_TARGET_ESP32S31
+    src_support_mjpeg = video_src_supports_codec(sys->video_src, ESP_CAPTURE_FMT_ID_MJPEG);
+    if (!src_support_mjpeg) {
+        ESP_LOGI(TAG, "Camera does not advertise MJPEG; falling back to auto-negotiation");
+    }
+#endif  /* CONFIG_IDF_TARGET_ESP32S31 */
+    if (src_support_mjpeg) {
+        esp_capture_video_info_t fixed_caps = {
+            .format_id = ESP_CAPTURE_FMT_ID_MJPEG,
+            .width = RECORD_WIDTH,
+            .height = RECORD_HEIGHT,
+            .fps = RECORD_FPS,
+        };
+        sys->video_src->set_fixed_caps(sys->video_src, &fixed_caps);
+    }
 #endif  /* CONFIG_IDF_TARGET_ESP32S3 || CONFIG_IDF_TARGET_ESP32S31 */
 
     esp_capture_cfg_t capture_cfg = {

@@ -2,6 +2,10 @@
 
 ## v1.0.0-beta2
 
+### Bug Fixes
+
+- Support SC101IOT camera on ESP32-S31 in `av_record_live_display` by probing `MJPEG` capability before calling `set_fixed_caps()`, closing the video source after probing, and falling back to auto-negotiation when `MJPEG` is not advertised
+
 ### Changes
 
 - Simplified the six `ai_agent` LLM examples (`esp_llm_baidu_agent_app`, `esp_llm_coze_agent_app`, `esp_llm_volc_agent_app`, `esp_llm_tongyi_agent_app`, `esp_llm_xiaozhi_agent_app`, and `esp_llm_xiaozhi_lite_app`), split Tongyi vision into `tongyi_vision`, and hardened media/network teardown
