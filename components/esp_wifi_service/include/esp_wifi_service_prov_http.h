@@ -17,6 +17,10 @@ extern "C" {
 /**
  * @brief  Callback used to register application-specific HTTP routes
  *
+ * @note  Handlers run on the HTTP server task, which a provisioning stop waits for, so they must not call the
+ *        service mode APIs (start or stop provisioning, request connect, request re-evaluation); defer the call
+ *        to another task as the built-in POST /prov/stop does.
+ *
  * @param[in]  httpd_handle  HTTP server handle
  * @param[in]  user_ctx      User context from ::esp_wifi_service_prov_http_config_t
  *

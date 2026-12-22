@@ -1,5 +1,14 @@
 menu "ESP Wi-Fi Service Test App"
 
+    config WIFI_SERVICE_TEST_FAST
+        bool "Use shorter timings for local Wi-Fi tests without an AP"
+        depends on SOC_WIFI_SUPPORTED && !WIFI_SERVICE_TEST_WITH_SSID
+        default y
+        help
+            Use short per-channel scans and selector timers for the direct
+            connection tests with nonexistent SSIDs. All cases still run.
+            Disable to exercise the default driver and selector timings.
+
     config WIFI_SERVICE_TEST_WITH_SSID
         bool "Run request_connect tests with configured SSIDs"
         default n
@@ -26,5 +35,15 @@ menu "ESP Wi-Fi Service Test App"
         string "Secondary Wi-Fi password for switch request_connect tests"
         default ""
         depends on WIFI_SERVICE_TEST_WITH_SSID
+
+    config WIFI_SERVICE_TEST_TCP_SINK
+        string "IPv4:port of a host TCP sink for the teardown FIN test"
+        default ""
+        depends on WIFI_SERVICE_TEST_WITH_SSID
+        help
+            The station connects to the primary AP, sends data to this sink,
+            closes the socket and destroys the service at once. The host must
+            report EOF for the connection (scripts/tcp_sink.py of the
+            esp-wifi-service-test skill). Empty skips the test.
 
 endmenu

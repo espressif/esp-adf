@@ -451,11 +451,6 @@ static void check_http_thread_priorities(http_ut_env_t *env, http_ut_sched_ctx_t
     TEST_ASSERT_GREATER_THAN(0, sched->queries[HTTP_UT_THREAD_HTTP_STOP]);
 }
 
-void tearDown(void)
-{
-    esp_service_scheduler_set_cb(NULL, NULL);
-}
-
 TEST_CASE("http provisioning - started and stopped by wifi service: running state follows each call",
           "[wifi_service][prov][http][timeout=60]")
 {
@@ -1153,6 +1148,7 @@ TEST_CASE("blufi provisioning - hub GAP table full: start rolls back with ESP_ER
 #if CONFIG_WIFI_SERVICE_PROV_NETWORK_ENABLE
 #include "esp_wifi_service_prov_network.h"
 #include "esp_event.h"
+#include "esp_idf_version.h"
 #include "esp_netif.h"
 #include "network_provisioning/manager.h"
 
@@ -1475,4 +1471,493 @@ TEST_CASE("network provisioning destroy - agent stopped by the manager: resource
     esp_wifi_service_profile_mgr_deinit(manager);
     esp_config_storage_deinit(storage);
 }
+
+#if CONFIG_WIFI_SERVICE_PROV_NETWORK_SCHEME_BLE
+#include <stdlib.h>
+
+#include "esp_heap_caps.h"
+
+#include "network_provisioning/scheme_ble.h"
+#if CONFIG_BT_NIMBLE_ENABLED
+#include "host/ble_gatt.h"
+#include "host/ble_uuid.h"
+#endif  /* CONFIG_BT_NIMBLE_ENABLED */
+
+#define BLE_UT_GATT_POLL_COUNT  30
+#define BLE_UT_GATT_POLL_MS     100
+#define BLE_UT_HEAP_CYCLES      4
+#define BLE_UT_HEAP_SAMPLES     5
+#define BLE_UT_HEAP_SAMPLE_MS   20
+
+static const uint8_t s_ble_custom_uuid[ESP_WIFI_SERVICE_PROV_NETWORK_BLE_UUID_LEN] = {
+    0xb4, 0xdf, 0x5a, 0x1c, 0x3f, 0x6b, 0xf4, 0xbf,
+    0xea, 0x4a, 0x82, 0x03, 0x04, 0x90, 0x1a, 0x02,
+};
+static const uint8_t s_ble_mfg_data[]       = {0xe5, 0x02, 'N', 'o', 'v', 'a', 0x00, 0x01, 0x01, 0x01, 0x01, 0x00};
+/* The scheme keeps the last data set for the whole run, so each of these is set by one case only */
+static const uint8_t s_ble_mfg_data_kept[]  = {0xe5, 0x02, 'K', 'e', 'p', 't', 0x00};
+static const uint8_t s_ble_mfg_data_first[] = {0xe5, 0x02, 'F', 'i', 'r', 's', 't', 0x00};
+static const uint8_t s_ble_mfg_data_retry[] = {0xe5, 0x02, 'R', 'e', 't', 'r', 'y', 0x00};
+
+static volatile bool s_fail_mfg_malloc;
+static volatile bool s_fail_set_service_uuid;
+static volatile bool s_fail_set_mfg_data;
+static TaskHandle_t s_fail_mfg_malloc_task;
+static volatile unsigned s_set_mfg_data_calls;
+
+void *__real_malloc(size_t size);
+esp_err_t __real_network_prov_scheme_ble_set_service_uuid(uint8_t *uuid128);
+esp_err_t __real_network_prov_scheme_ble_set_mfg_data(uint8_t *mfg_data, ssize_t mfg_data_len);
+
+void *__wrap_malloc(size_t size)
+{
+    if (s_fail_mfg_malloc && size == sizeof(s_ble_mfg_data)
+        && xTaskGetCurrentTaskHandle() == s_fail_mfg_malloc_task) {
+        s_fail_mfg_malloc = false;
+        return NULL;
+    }
+    return __real_malloc(size);
+}
+
+esp_err_t __wrap_network_prov_scheme_ble_set_service_uuid(uint8_t *uuid128)
+{
+    if (s_fail_set_service_uuid) {
+        s_fail_set_service_uuid = false;
+        return ESP_ERR_INVALID_ARG;
+    }
+    return __real_network_prov_scheme_ble_set_service_uuid(uuid128);
+}
+
+esp_err_t __wrap_network_prov_scheme_ble_set_mfg_data(uint8_t *mfg_data, ssize_t mfg_data_len)
+{
+    s_set_mfg_data_calls++;
+    if (s_fail_set_mfg_data) {
+        s_fail_set_mfg_data = false;
+        return ESP_ERR_NO_MEM;
+    }
+    return __real_network_prov_scheme_ble_set_mfg_data(mfg_data, mfg_data_len);
+}
+
+/* Peak of a few samples: other tasks hold short-lived allocations that a single snapshot may catch */
+static size_t network_free_heap(void)
+{
+    size_t peak = 0;
+    for (int i = 0; i < BLE_UT_HEAP_SAMPLES; ++i) {
+        size_t free_heap = heap_caps_get_free_size(MALLOC_CAP_DEFAULT);
+        if (free_heap > peak) {
+            peak = free_heap;
+        }
+        vTaskDelay(pdMS_TO_TICKS(BLE_UT_HEAP_SAMPLE_MS));
+    }
+    return peak;
+}
+
+/* A leak lowers the free heap every cycle; a background task may allocate once inside the window */
+static void assert_network_heap_not_dropping(const size_t *after)
+{
+    int drops = 0;
+    for (int k = 1; k < BLE_UT_HEAP_CYCLES; ++k) {
+        if (after[k] < after[k - 1]) {
+            drops++;
+        }
+    }
+    TEST_ASSERT_LESS_OR_EQUAL(1, drops);
+}
+
+static esp_wifi_service_prov_t create_network_ble_agent(esp_wifi_service_profile_mgr_t manager,
+                                                        const uint8_t *service_uuid,
+                                                        const uint8_t *mfg_data,
+                                                        size_t mfg_data_len)
+{
+    const esp_wifi_service_prov_network_config_t cfg = {
+        .scheme = ESP_WIFI_SERVICE_PROV_NETWORK_SCHEME_BLE,
+        .security = ESP_WIFI_SERVICE_PROV_NETWORK_SEC_2,
+        .sec2 = {.sec2_username = "wifiprov", .sec2_password = "abcd1234"},
+        .ble = {.service_uuid = service_uuid, .mfg_data = mfg_data, .mfg_data_len = mfg_data_len},
+        .profile_manager = manager,
+    };
+    esp_wifi_service_prov_t prov = NULL;
+    TEST_ASSERT_EQUAL(ESP_OK, esp_wifi_service_prov_network_create(&cfg, &prov));
+    TEST_ASSERT_NOT_NULL(prov);
+    return prov;
+}
+
+static esp_wifi_service_t *create_network_service(const char *name,
+                                                  esp_wifi_service_profile_mgr_t manager,
+                                                  esp_wifi_service_prov_t prov)
+{
+    esp_wifi_service_prov_t prov_list[] = {prov};
+    esp_wifi_service_t *service = NULL;
+    const esp_wifi_service_config_t service_cfg = {
+        .name = name,
+        .profile_manager = manager,
+        .prov_list = prov_list,
+        .prov_num = 1,
+    };
+    TEST_ASSERT_EQUAL(ESP_OK, esp_wifi_service_create(&service_cfg, &service));
+    TEST_ASSERT_NOT_NULL(service);
+    return service;
+}
+
+static void assert_network_provisioning_running(esp_wifi_service_t *service, bool expected)
+{
+    bool running = !expected;
+    TEST_ASSERT_EQUAL(ESP_OK, esp_wifi_service_is_provisioning_running(service, &running));
+    TEST_ASSERT_EQUAL(expected, running);
+}
+
+static void assert_network_ble_agent_balanced(esp_wifi_service_profile_mgr_t manager,
+                                              const uint8_t *service_uuid,
+                                              const uint8_t *mfg_data,
+                                              size_t mfg_data_len)
+{
+    size_t after[BLE_UT_HEAP_CYCLES] = {0};
+    for (int k = 0; k < BLE_UT_HEAP_CYCLES; ++k) {
+        size_t heap_before = network_free_heap();
+        esp_wifi_service_prov_t prov = create_network_ble_agent(manager, service_uuid, mfg_data, mfg_data_len);
+        TEST_ASSERT_LESS_THAN(heap_before, network_free_heap());
+        TEST_ASSERT_EQUAL(ESP_OK, esp_wifi_service_prov_network_destroy(prov));
+        after[k] = network_free_heap();
+    }
+    assert_network_heap_not_dropping(after);
+}
+
+static void arm_mfg_malloc_failure(void)
+{
+    s_fail_mfg_malloc_task = xTaskGetCurrentTaskHandle();
+    s_fail_mfg_malloc = true;
+}
+
+TEST_CASE("network provisioning - invalid BLE mfg_data: ESP_ERR_INVALID_ARG is returned",
+          "[wifi_service][prov][network][timeout=30]")
+{
+    wifi_service_test_storage_ctx_t ram;
+    esp_config_storage_t storage = NULL;
+    esp_wifi_service_profile_mgr_t manager = NULL;
+    create_network_env(&ram, &storage, &manager);
+
+    static const uint8_t mfg[] = {0xe5, 0x02};
+    esp_wifi_service_prov_t prov = NULL;
+    const esp_wifi_service_prov_network_config_t zero_len_cfg = {
+        .scheme = ESP_WIFI_SERVICE_PROV_NETWORK_SCHEME_BLE,
+        .security = ESP_WIFI_SERVICE_PROV_NETWORK_SEC_2,
+        .sec2 = {.sec2_username = "wifiprov", .sec2_password = "abcd1234"},
+        .ble = {.mfg_data = mfg, .mfg_data_len = 0},
+        .profile_manager = manager,
+    };
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, esp_wifi_service_prov_network_create(&zero_len_cfg, &prov));
+    TEST_ASSERT_NULL(prov);
+
+    const esp_wifi_service_prov_network_config_t null_data_cfg = {
+        .scheme = ESP_WIFI_SERVICE_PROV_NETWORK_SCHEME_BLE,
+        .security = ESP_WIFI_SERVICE_PROV_NETWORK_SEC_2,
+        .sec2 = {.sec2_username = "wifiprov", .sec2_password = "abcd1234"},
+        .ble = {.mfg_data = NULL, .mfg_data_len = 4},
+        .profile_manager = manager,
+    };
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, esp_wifi_service_prov_network_create(&null_data_cfg, &prov));
+    TEST_ASSERT_NULL(prov);
+
+    esp_wifi_service_profile_mgr_deinit(manager);
+    esp_config_storage_deinit(storage);
+}
+
+TEST_CASE("network provisioning - BLE options in every combination: create and destroy leave the heap unchanged",
+          "[wifi_service][prov][network][timeout=30]")
+{
+    wifi_service_test_storage_ctx_t ram;
+    esp_config_storage_t storage = NULL;
+    esp_wifi_service_profile_mgr_t manager = NULL;
+    create_network_env(&ram, &storage, &manager);
+
+    assert_network_ble_agent_balanced(manager, s_ble_custom_uuid, s_ble_mfg_data, sizeof(s_ble_mfg_data));
+    assert_network_ble_agent_balanced(manager, s_ble_custom_uuid, NULL, 0);
+    assert_network_ble_agent_balanced(manager, NULL, s_ble_mfg_data, sizeof(s_ble_mfg_data));
+    assert_network_ble_agent_balanced(manager, NULL, NULL, 0);
+
+    esp_wifi_service_profile_mgr_deinit(manager);
+    esp_config_storage_deinit(storage);
+}
+
+#if CONFIG_WIFI_SERVICE_PROV_NETWORK_SCHEME_SOFTAP
+TEST_CASE("network provisioning - SoftAP scheme with mfg_data and a zero length: create and destroy succeed",
+          "[wifi_service][prov][network][timeout=30]")
+{
+    wifi_service_test_storage_ctx_t ram;
+    esp_config_storage_t storage = NULL;
+    esp_wifi_service_profile_mgr_t manager = NULL;
+    create_network_env(&ram, &storage, &manager);
+
+    esp_wifi_service_prov_t prov = NULL;
+    const esp_wifi_service_prov_network_config_t cfg = {
+        .scheme = ESP_WIFI_SERVICE_PROV_NETWORK_SCHEME_SOFTAP,
+        .security = ESP_WIFI_SERVICE_PROV_NETWORK_SEC_2,
+        .sec2 = {.sec2_username = "wifiprov", .sec2_password = "abcd1234"},
+        .ble = {.mfg_data = s_ble_mfg_data, .mfg_data_len = 0},
+        .profile_manager = manager,
+    };
+    TEST_ASSERT_EQUAL(ESP_OK, esp_wifi_service_prov_network_create(&cfg, &prov));
+    TEST_ASSERT_NOT_NULL(prov);
+    TEST_ASSERT_EQUAL(ESP_OK, esp_wifi_service_prov_network_destroy(prov));
+    esp_wifi_service_profile_mgr_deinit(manager);
+    esp_config_storage_deinit(storage);
+}
+#endif  /* CONFIG_WIFI_SERVICE_PROV_NETWORK_SCHEME_SOFTAP */
+
+TEST_CASE("network provisioning - BLE mfg_data allocation fails: ESP_ERR_NO_MEM is returned and the heap is unchanged",
+          "[wifi_service][prov][network][timeout=30]")
+{
+    wifi_service_test_storage_ctx_t ram;
+    esp_config_storage_t storage = NULL;
+    esp_wifi_service_profile_mgr_t manager = NULL;
+    create_network_env(&ram, &storage, &manager);
+
+    size_t after[BLE_UT_HEAP_CYCLES] = {0};
+    esp_wifi_service_prov_t prov = NULL;
+    const esp_wifi_service_prov_network_config_t cfg = {
+        .scheme = ESP_WIFI_SERVICE_PROV_NETWORK_SCHEME_BLE,
+        .security = ESP_WIFI_SERVICE_PROV_NETWORK_SEC_2,
+        .sec2 = {.sec2_username = "wifiprov", .sec2_password = "abcd1234"},
+        .ble = {.service_uuid = s_ble_custom_uuid, .mfg_data = s_ble_mfg_data, .mfg_data_len = sizeof(s_ble_mfg_data)},
+        .profile_manager = manager,
+    };
+    for (int k = 0; k < BLE_UT_HEAP_CYCLES; ++k) {
+        arm_mfg_malloc_failure();
+        esp_err_t err = esp_wifi_service_prov_network_create(&cfg, &prov);
+        bool injected = !s_fail_mfg_malloc;
+        s_fail_mfg_malloc = false;
+        TEST_ASSERT_TRUE(injected);
+        TEST_ASSERT_EQUAL(ESP_ERR_NO_MEM, err);
+        TEST_ASSERT_NULL(prov);
+        after[k] = network_free_heap();
+    }
+    assert_network_heap_not_dropping(after);
+
+    prov = create_network_ble_agent(manager, s_ble_custom_uuid, s_ble_mfg_data, sizeof(s_ble_mfg_data));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_wifi_service_prov_network_destroy(prov));
+    esp_wifi_service_profile_mgr_deinit(manager);
+    esp_config_storage_deinit(storage);
+}
+
+#if CONFIG_BT_NIMBLE_ENABLED
+/* The network_provisioning default GATT service UUID in little-endian byte order */
+static const uint8_t s_ble_default_uuid[ESP_WIFI_SERVICE_PROV_NETWORK_BLE_UUID_LEN] = {
+    0x07, 0xed, 0x9b, 0x2d, 0x0f, 0x06, 0x7c, 0x87,
+    0x9b, 0x43, 0x43, 0x6b, 0x4d, 0x24, 0x75, 0x17,
+};
+
+static bool ble_gatt_service_registered(const uint8_t *uuid_bytes)
+{
+    ble_uuid128_t uuid = {.u.type = BLE_UUID_TYPE_128};
+    memcpy(uuid.value, uuid_bytes, sizeof(uuid.value));
+    return ble_gatts_find_svc(&uuid.u, NULL) == 0;
+}
+
+static void wait_ble_gatt_service_registered(const uint8_t *uuid_bytes)
+{
+    for (int i = 0; i < BLE_UT_GATT_POLL_COUNT && !ble_gatt_service_registered(uuid_bytes); ++i) {
+        vTaskDelay(pdMS_TO_TICKS(BLE_UT_GATT_POLL_MS));
+    }
+    TEST_ASSERT_TRUE(ble_gatt_service_registered(uuid_bytes));
+}
+
+TEST_CASE("network provisioning - BLE scheme GATT service: follows the configured service_uuid",
+          "[wifi_service][prov][network][timeout=60]")
+{
+    wifi_service_test_storage_ctx_t ram;
+    esp_config_storage_t storage = NULL;
+    esp_wifi_service_profile_mgr_t manager = NULL;
+    create_network_env(&ram, &storage, &manager);
+
+    esp_wifi_service_prov_t prov = create_network_ble_agent(manager, NULL, NULL, 0);
+    esp_wifi_service_t *service = create_network_service("wifi-service-network-ble-default-ut", manager, prov);
+    TEST_ASSERT_EQUAL(ESP_OK, esp_wifi_service_start_provisioning(service));
+    wait_ble_gatt_service_registered(s_ble_default_uuid);
+    TEST_ASSERT_FALSE(ble_gatt_service_registered(s_ble_custom_uuid));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_wifi_service_stop_provisioning(service));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_wifi_service_destroy(service));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_wifi_service_prov_network_destroy(prov));
+
+    prov = create_network_ble_agent(manager, s_ble_custom_uuid, s_ble_mfg_data, sizeof(s_ble_mfg_data));
+    service = create_network_service("wifi-service-network-ble-uuid-ut", manager, prov);
+    TEST_ASSERT_EQUAL(ESP_OK, esp_wifi_service_start_provisioning(service));
+    wait_ble_gatt_service_registered(s_ble_custom_uuid);
+    TEST_ASSERT_FALSE(ble_gatt_service_registered(s_ble_default_uuid));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_wifi_service_stop_provisioning(service));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_wifi_service_destroy(service));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_wifi_service_prov_network_destroy(prov));
+
+    prov = create_network_ble_agent(manager, NULL, NULL, 0);
+    service = create_network_service("wifi-service-network-ble-default-again-ut", manager, prov);
+    TEST_ASSERT_EQUAL(ESP_OK, esp_wifi_service_start_provisioning(service));
+    wait_ble_gatt_service_registered(s_ble_default_uuid);
+    TEST_ASSERT_FALSE(ble_gatt_service_registered(s_ble_custom_uuid));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_wifi_service_stop_provisioning(service));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_wifi_service_destroy(service));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_wifi_service_prov_network_destroy(prov));
+
+    esp_wifi_service_profile_mgr_deinit(manager);
+    esp_config_storage_deinit(storage);
+}
+#endif  /* CONFIG_BT_NIMBLE_ENABLED */
+
+TEST_CASE("network provisioning - BLE scheme with custom service_uuid and mfg_data: starts and stops",
+          "[wifi_service][prov][network][timeout=60]")
+{
+    wifi_service_test_storage_ctx_t ram;
+    esp_config_storage_t storage = NULL;
+    esp_wifi_service_profile_mgr_t manager = NULL;
+    create_network_env(&ram, &storage, &manager);
+
+    esp_wifi_service_prov_t prov = create_network_ble_agent(manager, s_ble_custom_uuid, s_ble_mfg_data,
+                                                            sizeof(s_ble_mfg_data));
+    esp_wifi_service_t *service = create_network_service("wifi-service-network-ble-ut", manager, prov);
+    TEST_ASSERT_EQUAL(ESP_OK, esp_wifi_service_start_provisioning(service));
+    assert_network_provisioning_running(service, true);
+    TEST_ASSERT_EQUAL(ESP_OK, esp_wifi_service_stop_provisioning(service));
+    assert_network_provisioning_running(service, false);
+
+    TEST_ASSERT_EQUAL(ESP_OK, esp_wifi_service_destroy(service));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_wifi_service_prov_network_destroy(prov));
+    esp_wifi_service_profile_mgr_deinit(manager);
+    esp_config_storage_deinit(storage);
+}
+
+TEST_CASE("network provisioning - BLE mfg_data unchanged across starts: the scheme setter runs once",
+          "[wifi_service][prov][network][timeout=60]")
+{
+    wifi_service_test_storage_ctx_t ram;
+    esp_config_storage_t storage = NULL;
+    esp_wifi_service_profile_mgr_t manager = NULL;
+    create_network_env(&ram, &storage, &manager);
+
+    s_set_mfg_data_calls = 0;
+    esp_wifi_service_prov_t prov = create_network_ble_agent(manager, s_ble_custom_uuid, s_ble_mfg_data_kept,
+                                                            sizeof(s_ble_mfg_data_kept));
+    esp_wifi_service_t *service = create_network_service("wifi-service-network-ble-mfg-kept-ut", manager, prov);
+
+    TEST_ASSERT_EQUAL(ESP_OK, esp_wifi_service_start_provisioning(service));
+    assert_network_provisioning_running(service, true);
+    TEST_ASSERT_EQUAL(ESP_OK, esp_wifi_service_stop_provisioning(service));
+    assert_network_provisioning_running(service, false);
+
+    TEST_ASSERT_EQUAL(ESP_OK, esp_wifi_service_start_provisioning(service));
+    assert_network_provisioning_running(service, true);
+    TEST_ASSERT_EQUAL(ESP_OK, esp_wifi_service_stop_provisioning(service));
+    assert_network_provisioning_running(service, false);
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0)
+    TEST_ASSERT_EQUAL(1, s_set_mfg_data_calls);
+#else
+    TEST_ASSERT_EQUAL(2, s_set_mfg_data_calls);
+#endif  /* ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0) */
+
+    TEST_ASSERT_EQUAL(ESP_OK, esp_wifi_service_destroy(service));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_wifi_service_prov_network_destroy(prov));
+    esp_wifi_service_profile_mgr_deinit(manager);
+    esp_config_storage_deinit(storage);
+}
+
+TEST_CASE("network provisioning - BLE mfg_data changed by a second agent: the scheme setter runs again",
+          "[wifi_service][prov][network][timeout=60]")
+{
+    wifi_service_test_storage_ctx_t ram;
+    esp_config_storage_t storage = NULL;
+    esp_wifi_service_profile_mgr_t manager = NULL;
+    create_network_env(&ram, &storage, &manager);
+
+    s_set_mfg_data_calls = 0;
+    esp_wifi_service_prov_t prov = create_network_ble_agent(manager, s_ble_custom_uuid, s_ble_mfg_data_first,
+                                                            sizeof(s_ble_mfg_data_first));
+    esp_wifi_service_t *service = create_network_service("wifi-service-network-ble-mfg-first-ut", manager, prov);
+    TEST_ASSERT_EQUAL(ESP_OK, esp_wifi_service_start_provisioning(service));
+    assert_network_provisioning_running(service, true);
+    TEST_ASSERT_EQUAL(ESP_OK, esp_wifi_service_stop_provisioning(service));
+    assert_network_provisioning_running(service, false);
+    TEST_ASSERT_EQUAL(ESP_OK, esp_wifi_service_destroy(service));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_wifi_service_prov_network_destroy(prov));
+
+    prov = create_network_ble_agent(manager, s_ble_custom_uuid, s_ble_mfg_data, sizeof(s_ble_mfg_data));
+    service = create_network_service("wifi-service-network-ble-mfg-second-ut", manager, prov);
+    TEST_ASSERT_EQUAL(ESP_OK, esp_wifi_service_start_provisioning(service));
+    assert_network_provisioning_running(service, true);
+    TEST_ASSERT_EQUAL(2, s_set_mfg_data_calls);
+    TEST_ASSERT_EQUAL(ESP_OK, esp_wifi_service_stop_provisioning(service));
+    assert_network_provisioning_running(service, false);
+
+    TEST_ASSERT_EQUAL(ESP_OK, esp_wifi_service_destroy(service));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_wifi_service_prov_network_destroy(prov));
+    esp_wifi_service_profile_mgr_deinit(manager);
+    esp_config_storage_deinit(storage);
+}
+
+TEST_CASE("network provisioning - BLE service_uuid setter fails at start: ESP_ERR_INVALID_ARG and a retry succeeds",
+          "[wifi_service][prov][network][timeout=60]")
+{
+    wifi_service_test_storage_ctx_t ram;
+    esp_config_storage_t storage = NULL;
+    esp_wifi_service_profile_mgr_t manager = NULL;
+    create_network_env(&ram, &storage, &manager);
+
+    esp_wifi_service_prov_t prov = create_network_ble_agent(manager, s_ble_custom_uuid, s_ble_mfg_data,
+                                                            sizeof(s_ble_mfg_data));
+    esp_wifi_service_t *service = create_network_service("wifi-service-network-ble-uuid-fail-ut", manager, prov);
+    s_fail_set_service_uuid = true;
+    esp_err_t err = esp_wifi_service_start_provisioning(service);
+    bool injected = !s_fail_set_service_uuid;
+    s_fail_set_service_uuid = false;
+    TEST_ASSERT_TRUE(injected);
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, err);
+    assert_network_provisioning_running(service, false);
+
+    TEST_ASSERT_EQUAL(ESP_OK, esp_wifi_service_start_provisioning(service));
+    assert_network_provisioning_running(service, true);
+    TEST_ASSERT_EQUAL(ESP_OK, esp_wifi_service_stop_provisioning(service));
+    assert_network_provisioning_running(service, false);
+
+    TEST_ASSERT_EQUAL(ESP_OK, esp_wifi_service_destroy(service));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_wifi_service_prov_network_destroy(prov));
+    esp_wifi_service_profile_mgr_deinit(manager);
+    esp_config_storage_deinit(storage);
+}
+
+TEST_CASE("network provisioning - BLE mfg_data setter fails at start: ESP_ERR_NO_MEM and a retry succeeds",
+          "[wifi_service][prov][network][timeout=60]")
+{
+    wifi_service_test_storage_ctx_t ram;
+    esp_config_storage_t storage = NULL;
+    esp_wifi_service_profile_mgr_t manager = NULL;
+    create_network_env(&ram, &storage, &manager);
+
+    esp_wifi_service_prov_t prov = create_network_ble_agent(manager, s_ble_custom_uuid, s_ble_mfg_data_retry,
+                                                            sizeof(s_ble_mfg_data_retry));
+    esp_wifi_service_t *service = create_network_service("wifi-service-network-ble-mfg-fail-ut", manager, prov);
+    s_fail_set_mfg_data = true;
+    esp_err_t err = esp_wifi_service_start_provisioning(service);
+    bool injected = !s_fail_set_mfg_data;
+    s_fail_set_mfg_data = false;
+    TEST_ASSERT_TRUE(injected);
+    TEST_ASSERT_EQUAL(ESP_ERR_NO_MEM, err);
+    assert_network_provisioning_running(service, false);
+
+    TEST_ASSERT_EQUAL(ESP_OK, esp_wifi_service_start_provisioning(service));
+    assert_network_provisioning_running(service, true);
+    TEST_ASSERT_EQUAL(ESP_OK, esp_wifi_service_stop_provisioning(service));
+    assert_network_provisioning_running(service, false);
+
+    TEST_ASSERT_EQUAL(ESP_OK, esp_wifi_service_destroy(service));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_wifi_service_prov_network_destroy(prov));
+    esp_wifi_service_profile_mgr_deinit(manager);
+    esp_config_storage_deinit(storage);
+}
+#endif  /* CONFIG_WIFI_SERVICE_PROV_NETWORK_SCHEME_BLE */
 #endif  /* CONFIG_WIFI_SERVICE_PROV_NETWORK_ENABLE */
+
+void wifi_service_test_release_direct(void);
+
+void tearDown(void)
+{
+    wifi_service_test_release_direct();
+#if CONFIG_WIFI_SERVICE_PROV_HTTP_ENABLE
+    esp_service_scheduler_set_cb(NULL, NULL);
+#endif  /* CONFIG_WIFI_SERVICE_PROV_HTTP_ENABLE */
+}

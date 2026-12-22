@@ -96,8 +96,9 @@ typedef struct {
  *
  *         @c max_connect_retry limits consecutive selector-driven connection failures.
  *         A value of 0 keeps retrying indefinitely. The counter is cleared after
- *         @c IP_EVENT_STA_GOT_IP, explicit @c request_connect, explicit re-evaluation,
- *         or selector stop.
+ *         @c IP_EVENT_STA_GOT_IP, when a direct request reaches the selector even if it is
+ *         then refused, by explicit re-evaluation, when the drain bound of a cancelled direct
+ *         request expires, or when the selector stops or its start fails.
  */
 typedef struct {
     const uint32_t *scan_retry_ms;      /*!< Scan retry backoff table copied during init;
@@ -137,6 +138,14 @@ typedef struct {
     uint8_t  from_bssid[ESP_WIFI_SERVICE_SELECTOR_BSSID_LEN];  /*!< Previous BSSID; all-zero if not connected */
     uint8_t  to_bssid[ESP_WIFI_SERVICE_SELECTOR_BSSID_LEN];    /*!< Target BSSID */
 } esp_wifi_service_selector_switch_t;
+
+/**
+ * @brief  Payload for the terminal result of one direct connect request
+ */
+typedef struct {
+    esp_err_t  result;                  /*!< Value a blocking esp_wifi_service_request_connect_ex() call returns */
+    char       ssid[MAX_SSID_LEN + 1];  /*!< Target SSID of the finished request */
+} esp_wifi_service_direct_connect_result_t;
 
 /**
  * @brief  Payload for selector blacklist events

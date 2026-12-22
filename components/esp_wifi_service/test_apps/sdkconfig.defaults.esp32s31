@@ -1,0 +1,7 @@
+# SPDX-FileCopyrightText: 2026 Espressif Systems (Shanghai) CO., LTD
+# SPDX-License-Identifier: LicenseRef-Espressif-Modified-MIT
+
+# Keep Wi-Fi off the Unity worker's core during repeated driver teardown.
+# Remove once supported IDF branches include the fix for esp-idf#19480.
+CONFIG_UNITY_FREERTOS_CPU=0
+CONFIG_ESP_WIFI_TASK_PINNED_TO_CORE_1=y

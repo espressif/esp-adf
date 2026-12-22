@@ -37,6 +37,16 @@ static esp_err_t ram_storage_write(void *ctx, esp_config_slot_t slot, const uint
 {
     wifi_service_test_storage_ctx_t *ram = (wifi_service_test_storage_ctx_t *)ctx;
     const int idx = (slot == ESP_CONFIG_SLOT_PRIMARY) ? 0 : 1;
+    if (idx == 0 && ram->on_primary_write) {
+        wifi_service_test_storage_write_fn_t hook = ram->on_primary_write;
+        void *hook_ctx = ram->on_primary_write_ctx;
+        ram->on_primary_write = NULL;
+        ram->on_primary_write_ctx = NULL;
+        const esp_err_t hooked = hook(hook_ctx);
+        if (hooked != ESP_OK) {
+            return hooked;
+        }
+    }
     if ((idx == 0 && ram->fail_write_primary) || (idx == 1 && ram->fail_write_backup)) {
         return ESP_FAIL;
     }

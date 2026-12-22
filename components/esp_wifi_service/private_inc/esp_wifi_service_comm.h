@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -41,6 +42,23 @@ extern "C" {
 #else
 #define ESP_WIFI_SERVICE_TASK_STACK_CAPS  ESP_WIFI_SERVICE_INTERNAL_CAPS
 #endif  /* CONFIG_SPIRAM && CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM */
+
+struct netif;
+struct tcp_pcb;
+
+/**
+ * @brief  Tell whether a TCP connection of the station still owes the peer its FIN
+ *
+ * @note  Inspect the PCB list in the TCP/IP context only. A connection in TIME-WAIT or FIN-WAIT-2
+ *         has delivered its FIN and does not count.
+ *
+ * @param[in]  sta  Station netif of the lwIP stack
+ * @param[in]  pcb  Connection to inspect
+ *
+ * @return
+ *       - True  if the station owns @p pcb and its FIN is not acknowledged yet
+ */
+bool esp_wifi_service_tcp_fin_pending(struct netif *sta, const struct tcp_pcb *pcb);
 
 /**
  * @brief  Copy a C string into a fixed-length wifi_sta_config_t field (ssid or password)
