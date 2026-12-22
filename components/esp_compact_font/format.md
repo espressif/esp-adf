@@ -1,13 +1,15 @@
-# GFH and GFZ atlas formats
+# GFH, GFT, and GFZ atlas formats
 
 This note describes the on-disk layouts and encode/decode algorithms for the
 built-in compact-font atlases. Multi-byte integers are little-endian.
-Tools: [tools/mk_gfh.py](tools/mk_gfh.py), [tools/mk_gfz.py](tools/mk_gfz.py).
-Device codecs: [src/esp_cf_gfh.c](src/esp_cf_gfh.c), [src/esp_cf_gfz.c](src/esp_cf_gfz.c),
+Tools: [tools/mk_gfh.py](tools/mk_gfh.py), [tools/mk_gft.py](tools/mk_gft.py),
+[tools/mk_gfz.py](tools/mk_gfz.py).
+Device codecs: [src/esp_cf_gfh.c](src/esp_cf_gfh.c), [src/esp_cf_gft.c](src/esp_cf_gft.c),
+[src/esp_cf_gft_pie.S](src/esp_cf_gft_pie.S), [src/esp_cf_gfz.c](src/esp_cf_gfz.c),
 [src/gfh_dec.c](src/gfh_dec.c).
 
-Both formats share the same 28-byte header shape and the same glyph index.
-They differ only in how each glyph body is stored.
+GFH and GFZ share the same 28-byte header shape and the same glyph index.
+GFT uses its own block-delta index and shared tile codebook.
 
 ---
 
@@ -192,19 +194,73 @@ zstd `DCtx` workspace (via `retain`). For each glyph:
 
 ---
 
+## GFT1 — Tile-codebook atlas
+
+Magic `'GFT1'` (`0x31544647`). Supports **1 / 2 / 4 bpp** with `4×4` (or `2×4`
+when `GFT_FLAG_2X4` is set in 4 bpp) tile quantization, zero/above-row tile RLE,
+optional horizontal `8×4` tile-pair super-symbols (`GFT_FLAG_PAIRS`), and a
+15-bit canonical LSB-first Huffman bitstream. Enabled by default via
+`CONFIG_ESP_COMPACT_FONT_GFT`.
+
+### File layout
+
+```
+[ header 28 B ]
+[ blocks: num_blocks × 16 B ]
+[ entries: num_glyphs × 8 B ]
+[ Huffman lengths: ceil(num_syms / 2) B (4-bit nibbles) ]
+[ codebook: K × cb_unit B (1bpp=2B, 2bpp=4B, 4bpp 4×4=8B, 2×4=4B) ]
+[ pair_lut: num_pairs × 4 B (optional) ]
+[ bitstream: stream_len B (includes 8 B trailing zero guard) ]
+```
+
+### Block-delta index
+
+Glyphs are grouped into blocks of up to 32 entries so each entry takes 8 bytes
+instead of 16 bytes:
+- **Block (16 B)**: `base_cp` (u32), `base_off` (u32), `first_gi` (u32),
+  `count` (u16), `pad` (u16, stores signed `int8_t` base left bearing when
+  `GFT_FLAG_BLK_LEFT` = `0x0008` is set).
+- **Entry (8 B)**: `cp_delta` (u16), `rel_off` (u16, `0xFFFF` for blank glyphs),
+  `m32` (u32 packed `w:7 | h:7 | adv:7 | left_d:5 | top_d:6`).
+
+On memory-mapped or Flash XIP sources, GFT performs lookup directly on the
+file image with zero per-glyph RAM index allocation. On ESP32-P4, the hot
+`4×4` decode path uses 128-bit PIE SIMD (`src/esp_cf_gft_pie.S`) in IRAM.
+
+### Runtime decode RAM (`direct_index = true`)
+
+The `.gft` file stores only 4-bit Huffman code lengths (`ceil(num_syms / 2)` B),
+not the lookup table. At bind time, GFT allocates:
+- **`cb_a8_aligned`**: `K × 16 + 16` B expanded A8 tile codebook (`8,208 B` at `K=512`, `5,520 B` at `K=344`).
+- **`pair_lut` & `sym_sorted`**: exact-sized in a single 4-byte-aligned trailing array (`num_pairs × 4 + num_syms × 2` B; `0 B` for `pair_lut` when `GFT_FLAG_PAIRS` is unset). Saves ~4 KB vs fixed worst-case arrays.
+- **`lut`**: Huffman fast lookup table controlled by Kconfig choice `ESP_COMPACT_FONT_GFT_LUT_MODE` (no font regeneration needed):
+
+| Kconfig Profile | LUT Size | Decode (1/2/4 bpp, 95 gl @ 36 px) | vs Fast | vs GFH |
+| --- | ---: | --- | --- | --- |
+| `ESP_COMPACT_FONT_GFT_LUT_FAST` *(default, 12-bit)* | **8,192 B** | `0.16 / 0.16 / 0.16 µs/gl` | 1.0× | 4.9×–8.8× faster |
+| `ESP_COMPACT_FONT_GFT_LUT_BALANCED` *(10-bit, non-PIE)* | **2,048 B** (-6 KB) | `0.20 / 0.22 / 0.17 µs/gl` | ~1.06×–1.38× | 4.0×–9.1× faster |
+| `ESP_COMPACT_FONT_GFT_LUT_LOW_RAM` *(8-bit, non-PIE)* | **512 B** (-7.5 KB) | `0.31 / 0.41 / 0.48 µs/gl` | ~1.9×–3.0× | 2.4×–3.1× faster |
+
+Codes longer than the LUT width fall back to the canonical loop (`l = 1..15`).
+ESP32-P4 PIE SIMD (`src/esp_cf_gft_pie.S`) requires `ESP_COMPACT_FONT_GFT_LUT_FAST` (12-bit).
+
+---
+
 ## Side-by-side
 
-| | GFH1 | GFZ1 |
-| --- | --- | --- |
-| Magic | `GFH1` | `GFZ1` |
-| bpp | 1 / 2 / 4 | 2 only |
-| Shared table | Huffman lengths (256 B) | zstd dictionary |
-| Per-glyph body | Huffman bitstream | zstd frame |
-| Prediction | Vertical XOR | None |
-| Kconfig | always linked | `ESP_COMPACT_FONT_GFZ` |
-| Typical use | Default atlas | Optional denser 2 bpp store |
+| | GFH1 | GFT1 | GFZ1 |
+| --- | --- | --- | --- |
+| Magic | `GFH1` | `GFT1` | `GFZ1` |
+| bpp | 1 / 2 / 4 | 1 / 2 / 4 | 2 only |
+| Shared table | Huffman lengths (256 B) | Tile codebook + Huffman + pairs | zstd dictionary |
+| Index entry | 16 B (or `direct_index`) | 8 B block-delta + 16 B/block | 16 B (or `direct_index`) |
+| Per-glyph body | Huffman bitstream | Tile-RLE Huffman bitstream | zstd frame |
+| Prediction | Vertical XOR | Zero / above-row tile RLE | None |
+| Kconfig | always linked | `ESP_COMPACT_FONT_GFT` (default `y`) | `ESP_COMPACT_FONT_GFZ` |
+| Typical use | Lossless baseline | Smallest & fastest 1/2/4 bpp | Optional zstd store |
 
-Both expose the same public metrics and A8 output through
+All codecs expose the same public metrics and A8 output through
 `esp_compact_font_*`. Runtime pixel scaling (`esp_compact_font_set_pixel`)
 is outside the file format: the atlas stays at `px`, and the library
 resamples the decoded mask.

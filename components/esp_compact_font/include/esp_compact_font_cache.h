@@ -238,6 +238,11 @@ esp_compact_font_err_t esp_compact_font_cache_add(esp_compact_font_handle_t font
  * @param[in]      cp     Unicode codepoint
  * @param[in]      px     Pixel size
  * @param[in,out]  glyph  Mask to transfer; alpha becomes NULL on success
+ *
+ * @return
+ *       - ESP_COMPACT_FONT_OK               The slot is resident
+ *       - ESP_COMPACT_FONT_ERR_INVALID_ARG  font, px, glyph, or the metrics are invalid
+ *       - ESP_COMPACT_FONT_ERR_NO_MEM       A slot could not be stored
  */
 esp_compact_font_err_t esp_compact_font_cache_add_owned(esp_compact_font_handle_t font,
                                                         uint32_t cp, int px,
@@ -248,6 +253,15 @@ esp_compact_font_err_t esp_compact_font_cache_add_owned(esp_compact_font_handle_
  *
  *         Compact fonts use esp_compact_font_cache_find. This is the wider
  *         key used by PDF and synthetic oblique.
+ *
+ * @param[in]   cache  Cache handle
+ * @param[in]   key    External face identity
+ * @param[out]  out    Metrics and mask. Unchanged when the slot is absent
+ *
+ * @return
+ *       - ESP_COMPACT_FONT_OK               out was filled
+ *       - ESP_COMPACT_FONT_ERR_INVALID_ARG  cache, key, out, or key->kind is invalid
+ *       - ESP_COMPACT_FONT_ERR_NOT_FOUND    No slot matches
  */
 esp_compact_font_err_t esp_compact_font_cache_find_ext(esp_compact_font_cache_handle_t cache,
                                                        const esp_compact_font_cache_key_t *key,
@@ -259,9 +273,14 @@ esp_compact_font_err_t esp_compact_font_cache_find_ext(esp_compact_font_cache_ha
  *         Same bitmap rules as esp_compact_font_cache_add. The key is the
  *         caller's face identity, not a compact-font codepoint pair.
  *
- * @param[in]  cache  Cache
+ * @param[in]  cache  Cache handle
  * @param[in]  key    External face identity
  * @param[in]  glyph  Mask and metrics to store
+ *
+ * @return
+ *       - ESP_COMPACT_FONT_OK               The slot is resident
+ *       - ESP_COMPACT_FONT_ERR_INVALID_ARG  cache, key, glyph, or key->kind is invalid
+ *       - ESP_COMPACT_FONT_ERR_NO_MEM       The bitmap or a slot could not be stored
  */
 esp_compact_font_err_t esp_compact_font_cache_add_ext(esp_compact_font_cache_handle_t cache,
                                                       const esp_compact_font_cache_key_t *key,
@@ -274,13 +293,37 @@ esp_compact_font_err_t esp_compact_font_cache_add_ext(esp_compact_font_cache_han
  *         esp_compact_font_cache_add_owned. On success glyph->alpha becomes
  *         NULL. On failure it is unchanged.
  *
- * @param[in]      cache  Cache
+ * @param[in]      cache  Cache handle
  * @param[in]      key    External face identity
  * @param[in,out]  glyph  Mask to transfer; alpha becomes NULL on success
+ *
+ * @return
+ *       - ESP_COMPACT_FONT_OK               The slot is resident
+ *       - ESP_COMPACT_FONT_ERR_INVALID_ARG  cache, key, glyph, or key->kind is invalid
+ *       - ESP_COMPACT_FONT_ERR_NO_MEM       A slot could not be stored
  */
 esp_compact_font_err_t esp_compact_font_cache_add_ext_owned(esp_compact_font_cache_handle_t cache,
                                                             const esp_compact_font_cache_key_t *key,
                                                             esp_compact_font_glyph_t *glyph);
+
+/**
+ * @brief  Query cumulative profiling counters and occupancy of a glyph cache
+ *
+ *         Any output pointer may be NULL. On host builds without esp_timer,
+ *         decode_us and scale_us remain 0.
+ *
+ * @param[in]   cache      Cache handle (NULL outputs all zeros)
+ * @param[out]  hits       Cache lookup hits
+ * @param[out]  misses     Cache lookup misses
+ * @param[out]  decode_us  Cumulative codec decode time in microseconds
+ * @param[out]  scale_us   Cumulative resample time in microseconds
+ * @param[out]  slots      Total cache slot capacity
+ * @param[out]  resident   Currently occupied slots
+ */
+void esp_compact_font_cache_stats(esp_compact_font_cache_handle_t cache,
+                                  uint32_t *hits, uint32_t *misses,
+                                  uint64_t *decode_us, uint64_t *scale_us,
+                                  int *slots, int *resident);
 
 #ifdef __cplusplus
 }

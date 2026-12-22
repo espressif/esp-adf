@@ -16,4 +16,7 @@ idf_component_register(
         "../fonts/gfh_1bpp.gfh"
         "../fonts/gfh_2bpp.gfh"
         "../fonts/gfh_4bpp.gfh"
+        "../fonts/gft_1bpp.gft"
+        "../fonts/gft_2bpp.gft"
+        "../fonts/gft_4bpp.gft"
 )

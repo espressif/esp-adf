@@ -15,12 +15,14 @@
 #include <limits.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #if defined(ESP_PLATFORM)
+#include "esp_heap_caps.h"
 #include "esp_memory_utils.h"
 #endif  /* defined(ESP_PLATFORM) */
 
@@ -180,6 +182,13 @@ const uint8_t *esp_cf_read(esp_cf_t *font, size_t off, void *dst, size_t n)
         memcpy(out, font->file + off, n);
         return out;
     }
+    if (font->src_fp) {
+        FILE *fp = (FILE *)font->src_fp;
+        if (fseek(fp, (long)off, SEEK_SET) != 0) {
+            return NULL;
+        }
+        return fread(out, 1, n, fp) == n ? out : NULL;
+    }
     if (font->src_fd < 0 || lseek(font->src_fd, (off_t)off, SEEK_SET) < 0) {
         return NULL;
     }
@@ -226,6 +235,72 @@ static const esp_cf_codec_t *codec_for_magic(uint32_t magic)
     return NULL;
 }
 
+static int parse_raw_entry(const uint8_t *fe, int entry, uint32_t data_off,
+                           size_t file_len, esp_cf_glyph_t *out)
+{
+    int adv;
+    int left;
+    int top;
+    int w;
+    int h;
+
+    memcpy(&out->cp, fe, 4);
+    if (entry == 16) {
+        int8_t sadv;
+        int8_t sleft;
+        int8_t stop;
+        int8_t sw;
+        int8_t sh;
+
+        memcpy(&out->data_off, fe + 4, 4);
+        memcpy(&out->frame_len, fe + 8, 2);
+        memcpy(&sadv, fe + 10, 1);
+        memcpy(&sleft, fe + 11, 1);
+        memcpy(&stop, fe + 12, 1);
+        memcpy(&sw, fe + 13, 1);
+        memcpy(&sh, fe + 14, 1);
+        adv = sadv;
+        left = sleft;
+        top = stop;
+        w = sw;
+        h = sh;
+    } else if (entry == 20) {
+        int16_t sadv;
+        int16_t sleft;
+        int16_t stop;
+        uint16_t sw;
+        uint16_t sh;
+
+        memcpy(&sadv, fe + 4, 2);
+        memcpy(&sleft, fe + 6, 2);
+        memcpy(&stop, fe + 8, 2);
+        memcpy(&sw, fe + 10, 2);
+        memcpy(&sh, fe + 12, 2);
+        memcpy(&out->data_off, fe + 14, 4);
+        memcpy(&out->frame_len, fe + 18, 2);
+        adv = sadv;
+        left = sleft;
+        top = stop;
+        w = (int)sw;
+        h = (int)sh;
+    } else {
+        return -1;
+    }
+    if (esp_cf_store_px(adv, &out->advance) != 0 ||
+        esp_cf_store_i8(left, &out->left) != 0 ||
+        esp_cf_store_i8(top, &out->top) != 0 ||
+        esp_cf_store_px(w, &out->w) != 0 ||
+        esp_cf_store_px(h, &out->h) != 0 ||
+        (w == 0) != (h == 0) ||
+        ((w != 0 || h != 0) && out->frame_len == 0) ||
+        (out->frame_len != 0 &&
+         ((size_t)out->data_off > file_len - (size_t)data_off ||
+          (size_t)out->frame_len > file_len - (size_t)data_off - (size_t)out->data_off))) {
+        return -1;
+    }
+    return 0;
+}
+
 static int glyph_cmp(const void *a, const void *b)
 {
     uint32_t ca = ((const esp_cf_glyph_t *)a)->cp;
@@ -233,23 +308,89 @@ static int glyph_cmp(const void *a, const void *b)
     return (ca > cb) - (ca < cb);
 }
 
-const esp_cf_glyph_t *esp_cf_glyph(const esp_cf_t *font, uint32_t cp)
+static const esp_cf_glyph_t *direct_glyph_at(const esp_cf_t *font, uint32_t index,
+                                             esp_cf_glyph_t *out)
+{
+    uint8_t raw[20];
+    const uint8_t *fe;
+
+    if (!font || !out || index >= font->count ||
+        (font->index_entry != 16 && font->index_entry != 20)) {
+        return NULL;
+    }
+    if (font->index_mem) {
+        fe = font->index_mem + (size_t)index * (size_t)font->index_entry;
+        if (font->index_entry == 16 && (((uintptr_t)font->index_mem & 3u) == 0)) {
+            return (const esp_cf_glyph_t *)(const void *)fe;
+        }
+    } else {
+        size_t off = font->index_off + (size_t)index * (size_t)font->index_entry;
+        if (!esp_cf_read((esp_cf_t *)font, off, raw, (size_t)font->index_entry)) {
+            return NULL;
+        }
+        fe = raw;
+    }
+    if (parse_raw_entry(fe, font->index_entry, (uint32_t)font->payload_off,
+                        font->file_len, out) != 0) {
+        return NULL;
+    }
+    return out;
+}
+
+const esp_cf_glyph_t *esp_cf_glyph(const esp_cf_t *font, uint32_t cp, esp_cf_glyph_t *out)
 {
     esp_cf_glyph_t key;
 
-    if (!font || !font->glyphs || font->count == 0) {
+    if (!font || !out || font->count == 0) {
         return NULL;
     }
-    key.cp = cp;
-    return bsearch(&key, font->glyphs, font->count, sizeof(key), glyph_cmp);
+    if (font->lookup_cp) {
+        return font->lookup_cp(font, cp, out) == 0 ? out : NULL;
+    }
+    if (font->glyphs) {
+        key.cp = cp;
+        return bsearch(&key, font->glyphs, font->count, sizeof(key), glyph_cmp);
+    }
+    if (!font->index_mem && font->src_fd < 0) {
+        return NULL;
+    }
+    if (font->index_mem && font->index_entry == 16 &&
+        (((uintptr_t)font->index_mem & 3u) == 0)) {
+        key.cp = cp;
+        return bsearch(&key, font->index_mem, font->count, 16, glyph_cmp);
+    }
+    uint32_t lo = 0;
+    uint32_t hi = font->count;
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo) / 2u;
+        const esp_cf_glyph_t *g = direct_glyph_at(font, mid, out);
+        if (!g) {
+            return NULL;
+        }
+        if (g->cp == cp) {
+            return g;
+        }
+        if (g->cp < cp) {
+            lo = mid + 1u;
+        } else {
+            hi = mid;
+        }
+    }
+    return NULL;
 }
 
-const esp_cf_glyph_t *esp_cf_glyph_at(const esp_cf_t *font, uint32_t index)
+const esp_cf_glyph_t *esp_cf_glyph_at(const esp_cf_t *font, uint32_t index, esp_cf_glyph_t *out)
 {
-    if (!font || !font->glyphs || index >= font->count) {
+    if (!font || !out || index >= font->count) {
         return NULL;
     }
-    return &font->glyphs[index];
+    if (font->lookup_at) {
+        return font->lookup_at(font, index, out) == 0 ? out : NULL;
+    }
+    if (font->glyphs) {
+        return &font->glyphs[index];
+    }
+    return direct_glyph_at(font, index, out);
 }
 
 static void fill_metrics(esp_compact_font_glyph_t *out, const uint8_t *alpha,
@@ -300,6 +441,7 @@ esp_compact_font_err_t esp_compact_font_decode(esp_compact_font_handle_t font, u
                                                uint8_t *dst, size_t dst_cap,
                                                esp_compact_font_glyph_t *out)
 {
+    esp_cf_glyph_t rec;
     const esp_cf_glyph_t *g;
     esp_compact_font_err_t err;
 
@@ -308,7 +450,7 @@ esp_compact_font_err_t esp_compact_font_decode(esp_compact_font_handle_t font, u
         return ESP_COMPACT_FONT_ERR_INVALID_ARG;
     }
     /* A missing codepoint is normal while drawing a page. Do not log it. */
-    g = esp_cf_glyph(font, cp);
+    g = esp_cf_glyph(font, cp, &rec);
     if (!g) {
         return ESP_COMPACT_FONT_ERR_NOT_FOUND;
     }
@@ -323,6 +465,7 @@ esp_compact_font_err_t esp_compact_font_decode_at(esp_compact_font_handle_t font
                                                   uint8_t *dst, size_t dst_cap,
                                                   esp_compact_font_glyph_t *out)
 {
+    esp_cf_glyph_t rec;
     esp_compact_font_err_t err;
 
     if (!font) {
@@ -334,7 +477,7 @@ esp_compact_font_err_t esp_compact_font_decode_at(esp_compact_font_handle_t font
                  (unsigned)index, (unsigned)font->count);
         return ESP_COMPACT_FONT_ERR_INVALID_ARG;
     }
-    err = decode_glyph(font, esp_cf_glyph_at(font, index), dst, dst_cap, out);
+    err = decode_glyph(font, esp_cf_glyph_at(font, index, &rec), dst, dst_cap, out);
     if (err == ESP_COMPACT_FONT_ERR_FAIL) {
         ESP_LOGE(TAG, "Decode failed: index %u frame is bad", (unsigned)index);
     }
@@ -349,10 +492,14 @@ int esp_cf_probe_first(esp_cf_t *font)
         return -1;
     }
     for (i = 0; i < font->count; ++i) {
-        const esp_cf_glyph_t *g = &font->glyphs[i];
+        esp_cf_glyph_t rec;
+        const esp_cf_glyph_t *g = esp_cf_glyph_at(font, i, &rec);
         uint8_t *px;
         size_t need;
 
+        if (!g) {
+            return -1;
+        }
         if (g->w <= 0 || g->h <= 0) {
             continue;
         }
@@ -377,13 +524,14 @@ int esp_cf_probe_first(esp_cf_t *font)
 esp_compact_font_err_t esp_compact_font_codepoint(const esp_compact_font_handle_t font,
                                                   uint32_t index, uint32_t *cp)
 {
+    esp_cf_glyph_t rec;
     const esp_cf_glyph_t *g;
 
     if (!font || !cp) {
         ESP_LOGE(TAG, "Codepoint failed: font or output is NULL");
         return ESP_COMPACT_FONT_ERR_INVALID_ARG;
     }
-    g = esp_cf_glyph_at(font, index);
+    g = esp_cf_glyph_at(font, index, &rec);
     if (!g) {
         ESP_LOGE(TAG, "Codepoint failed: index %u is past %u glyphs",
                  (unsigned)index, (unsigned)font->count);
@@ -425,62 +573,7 @@ int esp_cf_index_load(esp_cf_t *font, const uint8_t *index, uint32_t count,
     }
     for (uint32_t i = 0; i < count; ++i) {
         const uint8_t *fe = index + (size_t)i * (size_t)entry;
-        int adv;
-        int left;
-        int top;
-        int w;
-        int h;
-
-        memcpy(&g[i].cp, fe, 4);
-        if (entry == 16) {
-            int8_t sadv;
-            int8_t sleft;
-            int8_t stop;
-            int8_t sw;
-            int8_t sh;
-
-            memcpy(&g[i].data_off, fe + 4, 4);
-            memcpy(&g[i].frame_len, fe + 8, 2);
-            memcpy(&sadv, fe + 10, 1);
-            memcpy(&sleft, fe + 11, 1);
-            memcpy(&stop, fe + 12, 1);
-            memcpy(&sw, fe + 13, 1);
-            memcpy(&sh, fe + 14, 1);
-            adv = sadv;
-            left = sleft;
-            top = stop;
-            w = sw;
-            h = sh;
-        } else {
-            int16_t sadv;
-            int16_t sleft;
-            int16_t stop;
-            uint16_t sw;
-            uint16_t sh;
-
-            memcpy(&sadv, fe + 4, 2);
-            memcpy(&sleft, fe + 6, 2);
-            memcpy(&stop, fe + 8, 2);
-            memcpy(&sw, fe + 10, 2);
-            memcpy(&sh, fe + 12, 2);
-            memcpy(&g[i].data_off, fe + 14, 4);
-            memcpy(&g[i].frame_len, fe + 18, 2);
-            adv = sadv;
-            left = sleft;
-            top = stop;
-            w = (int)sw;
-            h = (int)sh;
-        }
-        if (esp_cf_store_px(adv, &g[i].advance) != 0 ||
-            esp_cf_store_i8(left, &g[i].left) != 0 ||
-            esp_cf_store_i8(top, &g[i].top) != 0 ||
-            esp_cf_store_px(w, &g[i].w) != 0 ||
-            esp_cf_store_px(h, &g[i].h) != 0 ||
-            (w == 0) != (h == 0) ||
-            ((w != 0 || h != 0) && g[i].frame_len == 0) ||
-            (g[i].frame_len != 0 &&
-             ((size_t)g[i].data_off > file_len - (size_t)data_off ||
-              (size_t)g[i].frame_len > file_len - (size_t)data_off - (size_t)g[i].data_off))) {
+        if (parse_raw_entry(fe, entry, data_off, file_len, &g[i]) != 0) {
             esp_cf_release(font, g);
             return -1;
         }
@@ -493,6 +586,55 @@ int esp_cf_index_load(esp_cf_t *font, const uint8_t *index, uint32_t count,
         esp_cf_release(font, font->glyphs);
     }
     font->glyphs = g;
+    font->index_mem = NULL;
+    font->index_off = 0;
+    font->index_entry = 0;
+    font->count = count;
+    font->base_px = base_px;
+    font->payload_off = data_off;
+    font->payload = font->file ? font->file + data_off : NULL;
+    return 0;
+}
+
+int esp_cf_index_bind_direct(esp_cf_t *font, uint32_t index_off, uint32_t count,
+                             uint32_t data_off, size_t file_len, int base_px,
+                             int entry)
+{
+    size_t index_n;
+    uint32_t prev_cp = 0;
+
+    if (!font || count == 0 || base_px <= 0 || (entry != 16 && entry != 20)) {
+        return -1;
+    }
+    if (count > file_len / (size_t)entry || (size_t)index_off > file_len ||
+        (size_t)data_off > file_len) {
+        return -1;
+    }
+    index_n = (size_t)count * (size_t)entry;
+    if (index_n > file_len - (size_t)index_off) {
+        return -1;
+    }
+    if (font->file) {
+        const uint8_t *base = font->file + index_off;
+        for (uint32_t i = 0; i < count; ++i) {
+            esp_cf_glyph_t tmp;
+            if (parse_raw_entry(base + (size_t)i * (size_t)entry, entry,
+                                data_off, file_len, &tmp) != 0) {
+                return -1;
+            }
+            if (i > 0 && prev_cp >= tmp.cp) {
+                return -1;
+            }
+            prev_cp = tmp.cp;
+        }
+    }
+    if (font->glyphs) {
+        esp_cf_release(font, font->glyphs);
+        font->glyphs = NULL;
+    }
+    font->index_mem = font->file ? font->file + index_off : NULL;
+    font->index_off = index_off;
+    font->index_entry = entry;
     font->count = count;
     font->base_px = base_px;
     font->payload_off = data_off;
@@ -524,14 +666,23 @@ int esp_cf_glyphs_adopt(esp_cf_t *font, esp_cf_glyph_t *glyphs, uint32_t count,
 }
 
 static void src_free(esp_cf_t *font, const uint8_t *file, size_t len,
-                     int owned, int fd)
+                     int owned, int fd, void *fp, void *vbuf)
 {
     (void)len;
     if (owned && file && font->alloc.free) {
         font->alloc.free((void *)file, font->alloc.ctx);
     }
-    if (fd >= 0) {
+    if (fp) {
+        fclose((FILE *)fp);
+    } else if (fd >= 0) {
         close(fd);
+    }
+    if (vbuf) {
+#if defined(ESP_PLATFORM)
+        heap_caps_free(vbuf);
+#else
+        free(vbuf);
+#endif  /* defined(ESP_PLATFORM) */
     }
 }
 
@@ -541,6 +692,8 @@ static void src_clear(esp_cf_t *font)
     font->file_len = 0;
     font->src_owned = 0;
     font->src_fd = -1;
+    font->src_fp = NULL;
+    font->src_vbuf = NULL;
     font->payload_off = 0;
 }
 
@@ -555,8 +708,13 @@ static void face_unbind(esp_cf_t *font)
     }
     esp_cf_release(font, font->glyphs);
     font->glyphs = NULL;
+    font->index_mem = NULL;
+    font->index_off = 0;
+    font->index_entry = 0;
     font->count = 0;
     font->codec = NULL;
+    font->lookup_cp = NULL;
+    font->lookup_at = NULL;
     font->payload_off = 0;
     font->payload = NULL;
     font->base_px = 0;
@@ -573,17 +731,55 @@ static void metrics_load(esp_cf_t *font)
     int descent = 0;
     int any = 0;
 
-    for (i = 0; i < font->count; ++i) {
-        int top = font->glyphs[i].top;
-        int bot = top - font->glyphs[i].h;
-
-        if (!any || top > ascent) {
-            ascent = top;
+    if (font->lookup_at && (font->ascent != 0 || font->descent != 0)) {
+        return;
+    }
+    if (font->glyphs) {
+        for (i = 0; i < font->count; ++i) {
+            int top = font->glyphs[i].top;
+            int bot = top - font->glyphs[i].h;
+            if (!any || top > ascent) {
+                ascent = top;
+            }
+            if (!any || bot < descent) {
+                descent = bot;
+            }
+            any = 1;
         }
-        if (!any || bot < descent) {
-            descent = bot;
+    } else if (font->index_entry == 16 || font->index_entry == 20) {
+        uint8_t chunk[320]; /* 16 * 20 bytes */
+        uint32_t done = 0;
+        while (done < font->count) {
+            uint32_t batch = font->count - done;
+            if (batch > 16u) {
+                batch = 16u;
+            }
+            const uint8_t *base = font->index_mem
+                ? font->index_mem + (size_t)done * (size_t)font->index_entry
+                : esp_cf_read(font, font->index_off + (size_t)done * (size_t)font->index_entry,
+                              chunk, (size_t)batch * (size_t)font->index_entry);
+            if (!base) {
+                break;
+            }
+            for (uint32_t k = 0; k < batch; ++k) {
+                esp_cf_glyph_t g;
+                if (parse_raw_entry(base + (size_t)k * (size_t)font->index_entry,
+                                    font->index_entry, (uint32_t)font->payload_off,
+                                    font->file_len, &g) != 0) {
+                    continue;
+                }
+                int top = g.top;
+                int bot = top - g.h;
+                if (!any || top > ascent) {
+                    ascent = top;
+                }
+                if (!any || bot < descent) {
+                    descent = bot;
+                }
+                any = 1;
+            }
+            done += batch;
         }
-        any = 1;
     }
     font->ascent = any ? ascent : 0;
     font->descent = any ? descent : 0;
@@ -622,32 +818,57 @@ static esp_compact_font_err_t src_install(esp_cf_t *font, const uint8_t *file, s
     size_t old_len = font->file_len;
     int old_owned = font->src_owned;
     int old_fd = font->src_fd;
+    void *old_fp = font->src_fp;
+    void *old_vbuf = font->src_vbuf;
+    void *new_fp = NULL;
+    void *new_vbuf = NULL;
     esp_compact_font_err_t err;
 
     face_unbind(font);
     if (!file && fd < 0) {
-        src_free(font, old_file, old_len, old_owned, old_fd);
+        src_free(font, old_file, old_len, old_owned, old_fd, old_fp, old_vbuf);
         src_clear(font);
         return ESP_COMPACT_FONT_OK;
+    }
+    if (!file && fd >= 0) {
+        FILE *fp = fdopen(fd, "rb");
+        if (fp) {
+            new_fp = fp;
+#if defined(ESP_PLATFORM)
+            new_vbuf = heap_caps_aligned_alloc(64, 1024, MALLOC_CAP_SPIRAM | MALLOC_CAP_DMA);
+            if (!new_vbuf) {
+                new_vbuf = heap_caps_aligned_alloc(64, 1024, MALLOC_CAP_DMA);
+            }
+#else
+            new_vbuf = malloc(1024);
+#endif  /* defined(ESP_PLATFORM) */
+            if (new_vbuf) {
+                setvbuf(fp, (char *)new_vbuf, _IOFBF, 1024);
+            }
+        }
     }
     font->file = file;
     font->file_len = len;
     font->src_owned = owned;
     font->src_fd = fd;
+    font->src_fp = new_fp;
+    font->src_vbuf = new_vbuf;
     err = face_bind(font);
     if (err != ESP_COMPACT_FONT_OK) {
-        src_free(font, file, len, owned, fd);
+        src_free(font, file, len, owned, fd, new_fp, new_vbuf);
         font->file = old_file;
         font->file_len = old_len;
         font->src_owned = old_owned;
         font->src_fd = old_fd;
+        font->src_fp = old_fp;
+        font->src_vbuf = old_vbuf;
         if ((!old_file && old_fd < 0) || face_bind(font) != ESP_COMPACT_FONT_OK) {
-            src_free(font, old_file, old_len, old_owned, old_fd);
+            src_free(font, old_file, old_len, old_owned, old_fd, old_fp, old_vbuf);
             src_clear(font);
         }
         return err;
     }
-    src_free(font, old_file, old_len, old_owned, old_fd);
+    src_free(font, old_file, old_len, old_owned, old_fd, old_fp, old_vbuf);
     return ESP_COMPACT_FONT_OK;
 }
 
@@ -799,7 +1020,18 @@ esp_compact_font_err_t esp_compact_font_open(const esp_compact_font_cfg_t *cfg,
     font->alloc = alloc;
     font->src_fd = -1;
     font->prefer_ram = cfg->prefer_ram ? 1 : 0;
+    font->direct_index = cfg->direct_index ? 1 : 0;
     *handle = font;
+    return ESP_COMPACT_FONT_OK;
+}
+
+esp_compact_font_err_t esp_compact_font_set_direct_index(esp_compact_font_handle_t font,
+                                                         bool enable)
+{
+    if (!font) {
+        return ESP_COMPACT_FONT_ERR_INVALID_ARG;
+    }
+    font->direct_index = enable ? 1 : 0;
     return ESP_COMPACT_FONT_OK;
 }
 
@@ -816,7 +1048,8 @@ esp_compact_font_err_t esp_compact_font_close(esp_compact_font_handle_t font)
     esp_cf_free(font, font->work);
     font->work = NULL;
     font->work_cap = 0;
-    src_free(font, font->file, font->file_len, font->src_owned, font->src_fd);
+    src_free(font, font->file, font->file_len, font->src_owned, font->src_fd,
+             font->src_fp, font->src_vbuf);
     alloc = font->alloc;
     alloc.free(font, alloc.ctx);
     ESP_LOGI(TAG, "Close '%s': released", name);
@@ -873,17 +1106,20 @@ esp_compact_font_err_t esp_compact_font_set_file_src(esp_compact_font_handle_t f
 esp_compact_font_err_t esp_compact_font_exists(const esp_compact_font_handle_t font,
                                                uint32_t cp, bool *existed)
 {
+    esp_cf_glyph_t rec;
+
     if (!font || !existed) {
         ESP_LOGE(TAG, "Exists failed: font or output is NULL");
         return ESP_COMPACT_FONT_ERR_INVALID_ARG;
     }
-    *existed = esp_cf_glyph(font, cp) != NULL;
+    *existed = esp_cf_glyph(font, cp, &rec) != NULL;
     return ESP_COMPACT_FONT_OK;
 }
 
 esp_compact_font_err_t esp_compact_font_advance(const esp_compact_font_handle_t font,
                                                 uint32_t cp, int *adv)
 {
+    esp_cf_glyph_t rec;
     const esp_cf_glyph_t *g;
     int pixel;
 
@@ -896,7 +1132,7 @@ esp_compact_font_err_t esp_compact_font_advance(const esp_compact_font_handle_t 
         ESP_LOGE(TAG, "Advance failed: pixel size is not set");
         return ESP_COMPACT_FONT_ERR_INVALID_ARG;
     }
-    g = esp_cf_glyph(font, cp);
+    g = esp_cf_glyph(font, cp, &rec);
     if (!g) {
         return ESP_COMPACT_FONT_ERR_NOT_FOUND;
     }

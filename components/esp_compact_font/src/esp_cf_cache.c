@@ -21,6 +21,7 @@
 #if defined(ESP_PLATFORM)
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#include "esp_timer.h"
 #endif  /* defined(ESP_PLATFORM) */
 
 #include "esp_compact_font_priv.h"
@@ -62,10 +63,23 @@ struct esp_compact_font_cache {
     int             resident;
     uint16_t        seq;
     cf_slot_t      *tab;
+    uint32_t        prof_hits;
+    uint32_t        prof_misses;
+    uint64_t        prof_decode_us;
+    uint64_t        prof_scale_us;
 #if defined(ESP_PLATFORM)
     SemaphoreHandle_t  mu;
 #endif  /* defined(ESP_PLATFORM) */
 };
+
+static inline uint64_t cf_now_us(void)
+{
+#if defined(ESP_PLATFORM)
+    return (uint64_t)esp_timer_get_time();
+#else
+    return 0;
+#endif  /* defined(ESP_PLATFORM) */
+}
 
 static void *libc_malloc(size_t n, void *ctx)
 {
@@ -1001,7 +1015,19 @@ esp_compact_font_err_t esp_compact_font_get(esp_compact_font_handle_t font, uint
         ESP_LOGE(TAG, "Get failed: font has no cache");
         return ESP_COMPACT_FONT_ERR_INVALID_ARG;
     }
-    g = esp_cf_glyph(font, cp);
+    cache = font->cache;
+    cache_lock(cache);
+    slot = lookup_cp(cache, font, cp, render_px);
+    if (slot) {
+        cache->prof_hits++;
+        slot_touch(cache, slot);
+        slot_export(slot, out);
+        cache_unlock(cache);
+        return ESP_COMPACT_FONT_OK;
+    }
+    cache_unlock(cache);
+
+    g = esp_cf_glyph(font, cp, &rec);
     if (!g) {
         return ESP_COMPACT_FONT_ERR_NOT_FOUND;
     }
@@ -1021,27 +1047,27 @@ esp_compact_font_err_t esp_compact_font_get(esp_compact_font_handle_t font, uint
         ESP_LOGE(TAG, "Get failed: U+%04X is larger than the glyph limit", (unsigned)cp);
         return ESP_COMPACT_FONT_ERR_FAIL;
     }
-    rec = *g;
-    cache = font->cache;
-    cache_lock(cache);
-    slot = lookup_cp(cache, font, cp, render_px);
-    if (slot) {
-        slot_touch(cache, slot);
-        slot_export(slot, out);
-        cache_unlock(cache);
-        return ESP_COMPACT_FONT_OK;
+    if (g != &rec) {
+        rec = *g;
     }
-    cache_unlock(cache);
 
     native_n = (size_t)rec.w * (size_t)rec.h;
     native = cache->alloc.malloc(native_n, cache->alloc.ctx);
     if (!native) {
         return ESP_COMPACT_FONT_ERR_NO_MEM;
     }
-    if (font->codec->decode(font, &rec, native, native_n) != 0) {
-        cache->alloc.free(native, cache->alloc.ctx);
-        ESP_LOGE(TAG, "Get failed: U+%04X frame is bad", (unsigned)cp);
-        return ESP_COMPACT_FONT_ERR_FAIL;
+    {
+        uint64_t td0 = cf_now_us();
+        if (font->codec->decode(font, &rec, native, native_n) != 0) {
+            cache->alloc.free(native, cache->alloc.ctx);
+            ESP_LOGE(TAG, "Get failed: U+%04X frame is bad", (unsigned)cp);
+            return ESP_COMPACT_FONT_ERR_FAIL;
+        }
+        uint64_t td1 = cf_now_us();
+        cache_lock(cache);
+        cache->prof_misses++;
+        cache->prof_decode_us += td1 - td0;
+        cache_unlock(cache);
     }
     out_w = rec.w;
     out_h = rec.h;
@@ -1070,12 +1096,19 @@ esp_compact_font_err_t esp_compact_font_get(esp_compact_font_handle_t font, uint
             cache->alloc.free(native, cache->alloc.ctx);
             return ESP_COMPACT_FONT_ERR_NO_MEM;
         }
-        if (esp_cf_resample(native, rec.w, rec.h, render_px, base,
-                            scaled, out_w, out_h) != 0) {
-            cache->alloc.free(native, cache->alloc.ctx);
-            cache->alloc.free(scaled, cache->alloc.ctx);
-            ESP_LOGE(TAG, "Get failed: U+%04X scale to %d px failed", (unsigned)cp, render_px);
-            return ESP_COMPACT_FONT_ERR_FAIL;
+        {
+            uint64_t ts0 = cf_now_us();
+            if (esp_cf_resample(native, rec.w, rec.h, render_px, base,
+                                scaled, out_w, out_h) != 0) {
+                cache->alloc.free(native, cache->alloc.ctx);
+                cache->alloc.free(scaled, cache->alloc.ctx);
+                ESP_LOGE(TAG, "Get failed: U+%04X scale to %d px failed", (unsigned)cp, render_px);
+                return ESP_COMPACT_FONT_ERR_FAIL;
+            }
+            uint64_t ts1 = cf_now_us();
+            cache_lock(cache);
+            cache->prof_scale_us += ts1 - ts0;
+            cache_unlock(cache);
         }
         cache->alloc.free(native, cache->alloc.ctx);
         native = NULL;
@@ -1130,4 +1163,52 @@ esp_compact_font_err_t esp_compact_font_warm_load(esp_compact_font_handle_t font
         return ESP_COMPACT_FONT_ERR_INVALID_ARG;
     }
     return esp_compact_font_get(font, cp, &a);
+}
+
+void esp_compact_font_cache_stats(esp_compact_font_cache_handle_t cache,
+                                  uint32_t *hits, uint32_t *misses,
+                                  uint64_t *decode_us, uint64_t *scale_us,
+                                  int *slots, int *resident)
+{
+    if (!cache) {
+        if (hits) {
+            *hits = 0;
+        }
+        if (misses) {
+            *misses = 0;
+        }
+        if (decode_us) {
+            *decode_us = 0;
+        }
+        if (scale_us) {
+            *scale_us = 0;
+        }
+        if (slots) {
+            *slots = 0;
+        }
+        if (resident) {
+            *resident = 0;
+        }
+        return;
+    }
+    cache_lock(cache);
+    if (hits) {
+        *hits = cache->prof_hits;
+    }
+    if (misses) {
+        *misses = cache->prof_misses;
+    }
+    if (decode_us) {
+        *decode_us = cache->prof_decode_us;
+    }
+    if (scale_us) {
+        *scale_us = cache->prof_scale_us;
+    }
+    if (slots) {
+        *slots = cache->slots;
+    }
+    if (resident) {
+        *resident = cache->resident;
+    }
+    cache_unlock(cache);
 }

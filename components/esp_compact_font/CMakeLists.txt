@@ -20,6 +20,8 @@ idf_component_register(
         esp_hw_support
         freertos
         log
+    PRIV_REQUIRES
+        esp_timer
     WHOLE_ARCHIVE
 )
 
@@ -38,4 +40,11 @@ endif()
 # build leaves it off unless that firmware should open .bin fonts.
 if(CONFIG_ESP_COMPACT_FONT_LVGL)
     target_sources(${COMPONENT_LIB} PRIVATE "src/esp_cf_lvgl.c")
+endif()
+
+if(CONFIG_ESP_COMPACT_FONT_GFT)
+    target_sources(${COMPONENT_LIB} PRIVATE "src/esp_cf_gft.c")
+    if(CONFIG_ESP_COMPACT_FONT_GFT_LUT_FAST)
+        target_sources(${COMPONENT_LIB} PRIVATE "src/esp_cf_gft_pie.S")
+    endif()
 endif()

@@ -20,6 +20,8 @@ void test_heap_tolerance(size_t bytes);
 
 extern const uint8_t ascii_16_2bpp_gfh_start[] asm("_binary_ascii_16_2bpp_gfh_start");
 extern const uint8_t ascii_16_2bpp_gfh_end[] asm("_binary_ascii_16_2bpp_gfh_end");
+extern const uint8_t ascii_16_2bpp_gft_start[] asm("_binary_ascii_16_2bpp_gft_start");
+extern const uint8_t ascii_16_2bpp_gft_end[] asm("_binary_ascii_16_2bpp_gft_end");
 extern const uint8_t ascii_16_2bpp_gfz_start[] asm("_binary_ascii_16_2bpp_gfz_start");
 extern const uint8_t ascii_16_2bpp_gfz_end[] asm("_binary_ascii_16_2bpp_gfz_end");
 extern const uint8_t ascii_16_2bpp_bin_start[] asm("_binary_ascii_16_2bpp_bin_start");
@@ -33,6 +35,16 @@ static inline size_t test_font_len(void)
 static inline const uint8_t *test_font_mem(void)
 {
     return ascii_16_2bpp_gfh_start;
+}
+
+static inline size_t test_gft_len(void)
+{
+    return (size_t)(ascii_16_2bpp_gft_end - ascii_16_2bpp_gft_start);
+}
+
+static inline const uint8_t *test_gft_mem(void)
+{
+    return ascii_16_2bpp_gft_start;
 }
 
 static inline size_t test_gfz_len(void)

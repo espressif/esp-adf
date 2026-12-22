@@ -198,6 +198,7 @@ static esp_compact_font_err_t render_uncached(esp_cf_t *font, uint32_t cp,
                                               esp_compact_font_glyph_t *out,
                                               uint8_t **owned)
 {
+    esp_cf_glyph_t rec;
     const esp_cf_glyph_t *g;
     int px;
     int base;
@@ -211,7 +212,7 @@ static esp_compact_font_err_t render_uncached(esp_cf_t *font, uint32_t cp,
     if (px <= 0 || base <= 0) {
         return ESP_COMPACT_FONT_ERR_INVALID_ARG;
     }
-    g = esp_cf_glyph(font, cp);
+    g = esp_cf_glyph(font, cp, &rec);
     if (!g) {
         return ESP_COMPACT_FONT_ERR_NOT_FOUND;
     }
@@ -424,5 +425,63 @@ esp_compact_font_err_t esp_compact_font_draw_utf8(esp_compact_font_handle_t font
             *pen = cursor;
         }
     }
+    return ESP_COMPACT_FONT_OK;
+}
+
+esp_compact_font_err_t esp_compact_font_draw_rgb565_rect(esp_compact_font_handle_t font,
+                                                         uint16_t *fb, int fb_stride_px,
+                                                         int clip_x0, int clip_y0,
+                                                         int clip_x1, int clip_y1,
+                                                         int x, int y, uint32_t cp,
+                                                         uint16_t color, int *advance)
+{
+    esp_compact_font_glyph_t g;
+    uint8_t *owned = NULL;
+    esp_compact_font_err_t err;
+
+    if (advance) {
+        *advance = 0;
+    }
+    if (!font || !fb || fb_stride_px <= 0 || clip_x0 < 0 || clip_y0 < 0 ||
+        clip_x1 > fb_stride_px || clip_x0 >= clip_x1 || clip_y0 >= clip_y1) {
+        return ESP_COMPACT_FONT_ERR_INVALID_ARG;
+    }
+
+    err = font->cache ? esp_compact_font_get(font, cp, &g)
+                      : render_uncached(font, cp, &g, &owned);
+    if (err != ESP_COMPACT_FONT_OK) {
+        esp_cf_free(font, owned);
+        return err;
+    }
+    if (advance) {
+        *advance = g.advance;
+    }
+    if (g.alpha && g.w > 0 && g.h > 0) {
+        int gx = x + g.left;
+        int gy = y - g.top;
+        int sx = 0;
+        int vis_w = g.w;
+        int dx = gx;
+
+        if (dx < clip_x0) {
+            int skip = clip_x0 - dx;
+            sx += skip;
+            vis_w -= skip;
+            dx = clip_x0;
+        }
+        if (dx + vis_w > clip_x1) {
+            vis_w = clip_x1 - dx;
+        }
+        if (vis_w > 0) {
+            int row0 = (gy < clip_y0) ? (clip_y0 - gy) : 0;
+            int row1 = (gy + g.h > clip_y1) ? (clip_y1 - gy) : g.h;
+            for (int r = row0; r < row1; ++r) {
+                const uint8_t *arow = g.alpha + (size_t)r * (size_t)g.w + (size_t)sx;
+                uint16_t *fb_row = fb + (size_t)(gy + r) * (size_t)fb_stride_px;
+                esp_compact_font_blend_rgb565(fb_row, dx, arow, vis_w, color);
+            }
+        }
+    }
+    esp_cf_free(font, owned);
     return ESP_COMPACT_FONT_OK;
 }

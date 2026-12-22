@@ -56,6 +56,8 @@ struct esp_compact_font {
     size_t                file_len;     /*!< File size in bytes */
     int                   src_owned;    /*!< 1 when this object frees file */
     int                   src_fd;       /*!< Open file for glyph reads, or -1 */
+    void                 *src_fp;       /*!< Buffered FILE* wrapping src_fd for streaming */
+    void                 *src_vbuf;     /*!< 1 KB DMA-capable setvbuf buffer for src_fp */
     int                   prefer_ram;   /*!< Copy a slow source into RAM or PSRAM */
     size_t                payload_off;  /*!< File offset added to each glyph data_off */
     const uint8_t        *payload;      /*!< file + payload_off, or NULL when streaming */
@@ -63,9 +65,17 @@ struct esp_compact_font {
     int                   render_px;    /*!< Pixel size selected by esp_compact_font_set_pixel */
     int                   ascent;       /*!< Max top bearing at base_px */
     int                   descent;      /*!< Min top-h at base_px. Negative sits below the baseline */
-    esp_cf_glyph_t       *glyphs;       /*!< Sorted glyph table */
+    esp_cf_glyph_t       *glyphs;       /*!< Sorted glyph table (RAM cache mode) */
     uint32_t              count;        /*!< Glyph count */
+    int                   direct_index; /*!< 1 => read index directly from mmap/file */
+    const uint8_t        *index_mem;    /*!< Direct pointer to raw index table in font->file */
+    size_t                index_off;    /*!< File offset of raw index table */
+    int                   index_entry;  /*!< Raw entry size (16 or 20 bytes) */
     const esp_cf_codec_t *codec;        /*!< Codec that opened this file */
+    int (*lookup_cp)(const esp_cf_t *font, uint32_t cp,
+                     esp_cf_glyph_t *out); /*!< Optional custom cp lookup */
+    int (*lookup_at)(const esp_cf_t *font, uint32_t index,
+                     esp_cf_glyph_t *out); /*!< Optional custom index lookup */
     void                 *priv;         /*!< Codec-private decode state */
     size_t                extra;        /*!< Bytes retained for decode tables */
     void                 *work;         /*!< Scratch for a NULL esp_cf_read, freed on close */
@@ -101,8 +111,8 @@ const uint8_t *esp_cf_payload(const esp_cf_t *font);
  *       - The  bytes, or NULL when the range is outside the file or the read fails
  */
 const uint8_t *esp_cf_read(esp_cf_t *font, size_t off, void *dst, size_t n);
-const esp_cf_glyph_t *esp_cf_glyph(const esp_cf_t *font, uint32_t cp);
-const esp_cf_glyph_t *esp_cf_glyph_at(const esp_cf_t *font, uint32_t index);
+const esp_cf_glyph_t *esp_cf_glyph(const esp_cf_t *font, uint32_t cp, esp_cf_glyph_t *out);
+const esp_cf_glyph_t *esp_cf_glyph_at(const esp_cf_t *font, uint32_t index, esp_cf_glyph_t *out);
 
 /**
  * Decode the first inked glyph to prove the codec tables work.
@@ -121,6 +131,17 @@ int esp_cf_probe_first(esp_cf_t *font);
  */
 int esp_cf_index_load(esp_cf_t *font, const uint8_t *index, uint32_t count,
                       uint32_t data_off, size_t file_len, int base_px, int entry);
+
+/**
+ * @brief  Bind a GFH or GFZ glyph index directly without allocating a RAM table
+ *
+ *         When font->file is set (mmap/memory source), index lookups read
+ *         directly from font->file + index_off; otherwise they read per-entry
+ *         from font->src_fd.
+ */
+int esp_cf_index_bind_direct(esp_cf_t *font, uint32_t index_off, uint32_t count,
+                             uint32_t data_off, size_t file_len, int base_px,
+                             int entry);
 
 /**
  * @brief  Install a glyph table a codec built itself
