@@ -19,21 +19,11 @@
 
 static const char *TAG = "TONGYI_TX";
 
-static bool size_add(size_t a, size_t b, size_t *out)
-{
-    if (a > SIZE_MAX - b) {
-        return false;
-    }
-    *out = a + b;
-    return true;
-}
-
 void esp_tongyi_rx_reset(esp_tongyi_rx_assembler_t *rx)
 {
     if (rx == NULL) {
         return;
     }
-    rx->expected = 0;
     rx->received = 0;
     rx->frame_expected = 0;
     rx->frame_received = 0;
@@ -99,20 +89,21 @@ esp_err_t esp_tongyi_rx_feed(esp_tongyi_rx_assembler_t *rx,
         ESP_LOGE(TAG, "RX feed failed: assembler or complete flag is NULL");
         return ESP_ERR_INVALID_ARG;
     }
-    /* RFC 6455 section 5.4: control frames (opcode >= 0x08, e.g. PING/PONG/CLOSE)
-       may be injected in the middle of a fragmented message and must not disturb it */
+    /* RFC 6455 section 5.4: control frames may interleave without disturbing fragmented messages */
     if (opcode >= ESP_TONGYI_WS_OPCODE_CONTROL_MIN) {
         return ESP_ERR_NOT_SUPPORTED;
     }
+
+    esp_err_t ret = ESP_ERR_INVALID_STATE;
     if (payload_len < 0 || payload_offset < 0 || data_len < 0) {
         ESP_LOGE(TAG, "RX feed failed: negative fragment field");
-        esp_tongyi_rx_reset(rx);
-        return ESP_ERR_INVALID_SIZE;
+        ret = ESP_ERR_INVALID_SIZE;
+        goto fail;
     }
     if (data_len > 0 && data_ptr == NULL) {
         ESP_LOGE(TAG, "RX feed failed: data pointer is NULL");
-        esp_tongyi_rx_reset(rx);
-        return ESP_ERR_INVALID_ARG;
+        ret = ESP_ERR_INVALID_ARG;
+        goto fail;
     }
 
     size_t total = (size_t)payload_len;
@@ -120,118 +111,67 @@ esp_err_t esp_tongyi_rx_feed(esp_tongyi_rx_assembler_t *rx,
     size_t chunk = (size_t)data_len;
 
     if (offset == 0) {
+        uint8_t msg_opcode = rx->opcode;
+        size_t base_received = rx->received;
         if (opcode == ESP_TONGYI_WS_OPCODE_CONT) {
             if (!rx->in_progress || rx->frame_in_progress) {
                 ESP_LOGE(TAG, "RX feed failed: unexpected continuation frame");
-                esp_tongyi_rx_reset(rx);
-                return ESP_ERR_INVALID_STATE;
+                goto fail;
             }
-            size_t new_total = 0;
-            if (!size_add(rx->received, total, &new_total)) {
-                ESP_LOGE(TAG, "RX feed failed: continuation length overflow");
-                esp_tongyi_rx_reset(rx);
-                return ESP_ERR_INVALID_SIZE;
-            }
-            size_t max_allowed = (rx->opcode == ESP_TONGYI_WS_OPCODE_TEXT) ? rx->max_json_bytes : rx->max_binary_bytes;
-            if (new_total > max_allowed) {
-                ESP_LOGE(TAG, "RX feed failed: assembled payload %zu exceeds limit %zu",
-                         new_total, max_allowed);
-                esp_tongyi_rx_reset(rx);
-                return ESP_ERR_INVALID_SIZE;
-            }
-            size_t need = 0;
-            if (!size_add(new_total, 1U, &need)) {
-                ESP_LOGE(TAG, "RX feed failed: payload length overflow, total=%zu", new_total);
-                esp_tongyi_rx_reset(rx);
-                return ESP_ERR_INVALID_SIZE;
-            }
-            esp_err_t ret = rx_grow(rx, need);
-            if (ret != ESP_OK) {
-                return ret;  /* rx_grow already logged */
-            }
-            rx->frame_opcode = ESP_TONGYI_WS_OPCODE_CONT;
-            rx->frame_expected = total;
-            rx->frame_received = 0;
-            rx->frame_fin = fin;
-            rx->frame_in_progress = true;
-            rx->expected = new_total;
         } else if (opcode == ESP_TONGYI_WS_OPCODE_TEXT || opcode == ESP_TONGYI_WS_OPCODE_BIN) {
             if (rx->in_progress) {
                 ESP_LOGE(TAG, "RX feed failed: new data frame while fragmented message is open");
-                esp_tongyi_rx_reset(rx);
-                return ESP_ERR_INVALID_STATE;
+                goto fail;
             }
-            size_t max_allowed = (opcode == ESP_TONGYI_WS_OPCODE_TEXT) ? rx->max_json_bytes : rx->max_binary_bytes;
-            if (total > max_allowed) {
-                ESP_LOGE(TAG, "RX feed failed: payload %zu exceeds limit %zu", total, max_allowed);
-                esp_tongyi_rx_reset(rx);
-                return ESP_ERR_INVALID_SIZE;
-            }
-            size_t need = 0;
-            if (!size_add(total, 1U, &need)) {
-                ESP_LOGE(TAG, "RX feed failed: payload length overflow, total=%zu", total);
-                esp_tongyi_rx_reset(rx);
-                return ESP_ERR_INVALID_SIZE;
-            }
-            esp_err_t ret = rx_grow(rx, need);
-            if (ret != ESP_OK) {
-                return ret;  /* rx_grow already logged */
-            }
-            rx->opcode = opcode;
-            rx->frame_opcode = opcode;
-            rx->frame_expected = total;
-            rx->frame_received = 0;
-            rx->frame_fin = fin;
-            rx->frame_in_progress = true;
-            rx->expected = total;
-            rx->received = 0;
-            rx->in_progress = true;
+            msg_opcode = opcode;
+            base_received = 0;
         } else {
-            esp_tongyi_rx_reset(rx);
-            return ESP_ERR_NOT_SUPPORTED;
+            ret = ESP_ERR_NOT_SUPPORTED;
+            goto fail;
         }
+
+        size_t max_allowed = (msg_opcode == ESP_TONGYI_WS_OPCODE_TEXT) ? rx->max_json_bytes : rx->max_binary_bytes;
+        if (total > max_allowed || base_received > max_allowed - total ||
+            base_received + total > SIZE_MAX - 1U) {
+            ESP_LOGE(TAG, "RX feed failed: payload exceeds limit %zu", max_allowed);
+            ret = ESP_ERR_INVALID_SIZE;
+            goto fail;
+        }
+        ret = rx_grow(rx, base_received + total + 1U);
+        if (ret != ESP_OK) {
+            return ret;
+        }
+        rx->opcode = msg_opcode;
+        rx->received = base_received;
+        rx->in_progress = true;
+        rx->frame_opcode = opcode;
+        rx->frame_expected = total;
+        rx->frame_received = 0;
+        rx->frame_fin = fin;
+        rx->frame_in_progress = true;
     } else {
-        if (!rx->in_progress || !rx->frame_in_progress) {
-            ESP_LOGE(TAG, "RX feed failed: fragment without start");
-            esp_tongyi_rx_reset(rx);
-            return ESP_ERR_INVALID_STATE;
-        }
-        if (rx->frame_opcode != opcode) {
-            ESP_LOGE(TAG, "RX feed failed: opcode changed mid-frame");
-            esp_tongyi_rx_reset(rx);
-            return ESP_ERR_INVALID_STATE;
-        }
-        if (rx->frame_fin != fin) {
-            ESP_LOGE(TAG, "RX feed failed: FIN flag changed mid-frame");
-            esp_tongyi_rx_reset(rx);
-            return ESP_ERR_INVALID_STATE;
+        if (!rx->in_progress || !rx->frame_in_progress ||
+            rx->frame_opcode != opcode || rx->frame_fin != fin ||
+            offset != rx->frame_received) {
+            ESP_LOGE(TAG, "RX feed failed: inconsistent continuation chunk");
+            goto fail;
         }
         if (rx->frame_expected != total) {
             ESP_LOGE(TAG, "RX feed failed: total length changed (%zu -> %zu)", rx->frame_expected, total);
-            esp_tongyi_rx_reset(rx);
-            return ESP_ERR_INVALID_SIZE;
-        }
-        if (offset != rx->frame_received) {
-            ESP_LOGE(TAG, "RX feed failed: unexpected offset %zu, expected %zu", offset, rx->frame_received);
-            esp_tongyi_rx_reset(rx);
-            return ESP_ERR_INVALID_STATE;
+            ret = ESP_ERR_INVALID_SIZE;
+            goto fail;
         }
     }
 
-    size_t frame_end = 0;
-    if (!size_add(offset, chunk, &frame_end)) {
-        esp_tongyi_rx_reset(rx);
-        return ESP_ERR_INVALID_SIZE;
-    }
-    if (frame_end > rx->frame_expected) {
+    if (chunk > rx->frame_expected - offset) {
         ESP_LOGE(TAG, "RX feed failed: fragment overruns payload");
-        esp_tongyi_rx_reset(rx);
-        return ESP_ERR_INVALID_SIZE;
+        ret = ESP_ERR_INVALID_SIZE;
+        goto fail;
     }
     if (chunk > 0) {
         memcpy(rx->buf + rx->received, data_ptr, chunk);
     }
-    rx->frame_received = frame_end;
+    rx->frame_received = offset + chunk;
     rx->received += chunk;
     if (rx->frame_received == rx->frame_expected) {
         rx->frame_in_progress = false;
@@ -242,6 +182,10 @@ esp_err_t esp_tongyi_rx_feed(esp_tongyi_rx_assembler_t *rx,
         }
     }
     return ESP_OK;
+
+fail:
+    esp_tongyi_rx_reset(rx);
+    return ret;
 }
 
 bool esp_tongyi_transport_len_ok(size_t len)
@@ -255,71 +199,50 @@ esp_err_t esp_tongyi_transport_check_sent(size_t requested, int sent)
         ESP_LOGE(TAG, "Send failed: payload length %zu is invalid", requested);
         return ESP_ERR_INVALID_SIZE;
     }
-    if (sent < 0) {
-        ESP_LOGE(TAG, "Send failed: websocket send returned %d", sent);
-        return ESP_FAIL;
-    }
-    if ((size_t)sent != requested) {
-        ESP_LOGE(TAG, "Send failed: partial send %d / %zu", sent, requested);
+    if (sent < 0 || (size_t)sent != requested) {
+        ESP_LOGE(TAG, "Send failed: sent %d / %zu", sent, requested);
         return ESP_FAIL;
     }
     return ESP_OK;
 }
 
-static TickType_t send_ticks(const esp_tongyi_transport_t *t)
+static esp_err_t transport_send(esp_tongyi_transport_t *t, const void *data, size_t len, bool is_bin)
 {
+    if (t == NULL || t->client == NULL || data == NULL) {
+        ESP_LOGE(TAG, "Send failed: transport, client, or data is NULL");
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!esp_tongyi_transport_len_ok(len)) {
+        ESP_LOGE(TAG, "Send failed: payload length %zu is invalid", len);
+        return ESP_ERR_INVALID_SIZE;
+    }
+    if (t->send_lock == NULL) {
+        ESP_LOGE(TAG, "Send failed: transport is not initialized");
+        return ESP_ERR_INVALID_STATE;
+    }
+    xSemaphoreTake(t->send_lock, portMAX_DELAY);
+    if (t->client == NULL || !esp_websocket_client_is_connected(t->client)) {
+        xSemaphoreGive(t->send_lock);
+        ESP_LOGE(TAG, "Send failed: websocket is disconnected");
+        return ESP_ERR_INVALID_STATE;
+    }
     int ms = t->send_timeout_ms > 0 ? t->send_timeout_ms : CONFIG_ESP_TONGYI_WS_SEND_TIMEOUT_MS;
-    return pdMS_TO_TICKS(ms);
+    TickType_t ticks = pdMS_TO_TICKS(ms);
+    int sent = is_bin ?
+               esp_websocket_client_send_bin(t->client, (const char *)data, (int)len, ticks) :
+               esp_websocket_client_send_text(t->client, (const char *)data, (int)len, ticks);
+    xSemaphoreGive(t->send_lock);
+    return esp_tongyi_transport_check_sent(len, sent);
 }
 
 esp_err_t esp_tongyi_transport_send_text(esp_tongyi_transport_t *t, const char *data, size_t len)
 {
-    if (t == NULL || t->client == NULL || data == NULL) {
-        ESP_LOGE(TAG, "Send text failed: transport, client, or data is NULL");
-        return ESP_ERR_INVALID_ARG;
-    }
-    if (!esp_tongyi_transport_len_ok(len)) {
-        ESP_LOGE(TAG, "Send text failed: payload length %zu is invalid", len);
-        return ESP_ERR_INVALID_SIZE;
-    }
-    if (t->send_lock == NULL) {
-        ESP_LOGE(TAG, "Send text failed: transport is not initialized");
-        return ESP_ERR_INVALID_STATE;
-    }
-    xSemaphoreTake(t->send_lock, portMAX_DELAY);
-    if (t->client == NULL || !esp_websocket_client_is_connected(t->client)) {
-        xSemaphoreGive(t->send_lock);
-        ESP_LOGE(TAG, "Send text failed: websocket is disconnected");
-        return ESP_ERR_INVALID_STATE;
-    }
-    int sent = esp_websocket_client_send_text(t->client, data, (int)len, send_ticks(t));
-    xSemaphoreGive(t->send_lock);
-    return esp_tongyi_transport_check_sent(len, sent);
+    return transport_send(t, data, len, false);
 }
 
 esp_err_t esp_tongyi_transport_send_bin(esp_tongyi_transport_t *t, const uint8_t *data, size_t len)
 {
-    if (t == NULL || t->client == NULL || data == NULL) {
-        ESP_LOGE(TAG, "Send binary failed: transport, client, or data is NULL");
-        return ESP_ERR_INVALID_ARG;
-    }
-    if (!esp_tongyi_transport_len_ok(len)) {
-        ESP_LOGE(TAG, "Send binary failed: payload length %zu is invalid", len);
-        return ESP_ERR_INVALID_SIZE;
-    }
-    if (t->send_lock == NULL) {
-        ESP_LOGE(TAG, "Send binary failed: transport is not initialized");
-        return ESP_ERR_INVALID_STATE;
-    }
-    xSemaphoreTake(t->send_lock, portMAX_DELAY);
-    if (t->client == NULL || !esp_websocket_client_is_connected(t->client)) {
-        xSemaphoreGive(t->send_lock);
-        ESP_LOGE(TAG, "Send binary failed: websocket is disconnected");
-        return ESP_ERR_INVALID_STATE;
-    }
-    int sent = esp_websocket_client_send_bin(t->client, (const char *)data, (int)len, send_ticks(t));
-    xSemaphoreGive(t->send_lock);
-    return esp_tongyi_transport_check_sent(len, sent);
+    return transport_send(t, data, len, true);
 }
 
 esp_err_t esp_tongyi_transport_is_connected(const esp_tongyi_transport_t *t, bool *out_connected)
@@ -339,7 +262,6 @@ static void ws_event_handler(void *handler_args, esp_event_base_t base, int32_t 
     if (inst == NULL || atomic_load(&inst->closing)) {
         return;
     }
-    atomic_fetch_add(&inst->in_callback, 1);
 
     switch (event_id) {
         case WEBSOCKET_EVENT_CONNECTED:
@@ -404,8 +326,6 @@ static void ws_event_handler(void *handler_args, esp_event_base_t base, int32_t 
         default:
             break;
     }
-
-    atomic_fetch_sub(&inst->in_callback, 1);
 }
 
 esp_err_t esp_tongyi_transport_open(esp_tongyi_t *inst)
@@ -424,29 +344,19 @@ esp_err_t esp_tongyi_transport_open(esp_tongyi_t *inst)
         return ESP_ERR_NO_MEM;
     }
 
-    inst->transport.owner = inst;
     inst->transport.send_timeout_ms = inst->cfg.send_timeout_ms;
     inst->transport.rx.max_json_bytes = inst->cfg.limits.max_json_bytes;
     inst->transport.rx.max_binary_bytes = inst->cfg.limits.max_binary_bytes;
     atomic_init(&inst->transport.disconnect_reported, false);
 
-    size_t auth_len = strlen("Bearer ") + strlen(inst->cfg.api_key) + 1U;
+    size_t auth_len = sizeof("Bearer ") + strlen(inst->cfg.api_key);
     char *authorization = (char *)malloc(auth_len);
+    esp_err_t ret = ESP_ERR_NO_MEM;
     if (authorization == NULL) {
         ESP_LOGE(TAG, "Init failed: Authorization buffer allocation failed");
-        vSemaphoreDelete(inst->transport.send_lock);
-        inst->transport.send_lock = NULL;
-        return ESP_ERR_NO_MEM;
+        goto fail;
     }
-    int n = snprintf(authorization, auth_len, "Bearer %s", inst->cfg.api_key);
-    if (n < 0 || (size_t)n >= auth_len) {
-        ESP_LOGE(TAG, "Init failed: Authorization header formatting failed");
-        esp_tongyi_secure_zero(authorization, auth_len);
-        free(authorization);
-        vSemaphoreDelete(inst->transport.send_lock);
-        inst->transport.send_lock = NULL;
-        return ESP_FAIL;
-    }
+    snprintf(authorization, auth_len, "Bearer %s", inst->cfg.api_key);
 
     esp_websocket_client_config_t ws_config = {
         .uri = inst->cfg.uri,
@@ -466,37 +376,39 @@ esp_err_t esp_tongyi_transport_open(esp_tongyi_t *inst)
     inst->transport.client = esp_websocket_client_init(&ws_config);
     if (inst->transport.client == NULL) {
         ESP_LOGE(TAG, "Init failed: WebSocket client initialization failed");
-        esp_tongyi_secure_zero(authorization, auth_len);
-        free(authorization);
-        vSemaphoreDelete(inst->transport.send_lock);
-        inst->transport.send_lock = NULL;
-        return ESP_FAIL;
+        ret = ESP_FAIL;
+        goto fail;
     }
 
-    esp_err_t ret = esp_websocket_register_events(inst->transport.client, WEBSOCKET_EVENT_ANY,
-                                                  ws_event_handler, inst);
+    ret = esp_websocket_register_events(inst->transport.client, WEBSOCKET_EVENT_ANY,
+                                        ws_event_handler, inst);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Init failed: register events failed, err=%s", esp_err_to_name(ret));
-        esp_tongyi_secure_zero(authorization, auth_len);
-        free(authorization);
-        esp_websocket_client_destroy(inst->transport.client);
-        inst->transport.client = NULL;
-        vSemaphoreDelete(inst->transport.send_lock);
-        inst->transport.send_lock = NULL;
-        return ret;
+        goto fail;
     }
+
     ret = esp_websocket_client_append_header(inst->transport.client, "Authorization", authorization);
-    esp_tongyi_secure_zero(authorization, auth_len);
-    free(authorization);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Init failed: append Authorization failed, err=%s", esp_err_to_name(ret));
+        goto fail;
+    }
+
+    esp_tongyi_secure_zero(authorization, auth_len);
+    free(authorization);
+    return ESP_OK;
+
+fail:
+    if (authorization != NULL) {
+        esp_tongyi_secure_zero(authorization, auth_len);
+        free(authorization);
+    }
+    if (inst->transport.client != NULL) {
         esp_websocket_client_destroy(inst->transport.client);
         inst->transport.client = NULL;
-        vSemaphoreDelete(inst->transport.send_lock);
-        inst->transport.send_lock = NULL;
-        return ret;
     }
-    return ESP_OK;
+    vSemaphoreDelete(inst->transport.send_lock);
+    inst->transport.send_lock = NULL;
+    return ret;
 }
 
 void esp_tongyi_transport_abort_ws(esp_tongyi_t *inst)
@@ -507,21 +419,10 @@ void esp_tongyi_transport_abort_ws(esp_tongyi_t *inst)
     if (inst->transport.send_lock != NULL) {
         xSemaphoreTake(inst->transport.send_lock, portMAX_DELAY);
     }
-    /* Avoid esp_websocket_client_close() on abort/destroy paths: it internally
-       sends a close frame with portMAX_DELAY and can hang if the remote stalls */
     (void)esp_websocket_client_stop(inst->transport.client);
     if (inst->transport.send_lock != NULL) {
         xSemaphoreGive(inst->transport.send_lock);
     }
-}
-
-void esp_tongyi_transport_stop_ws(esp_tongyi_t *inst)
-{
-    /* esp_websocket_client_close() writes the close frame and acquires its
-       client lock with portMAX_DELAY (its timeout argument only bounds the
-       subsequent STOPPED_BIT wait), so a stalled peer can hang stop(). Use
-       esp_websocket_client_stop() directly so the WS task always exits and joins. */
-    esp_tongyi_transport_abort_ws(inst);
 }
 
 void esp_tongyi_transport_destroy(esp_tongyi_t *inst)

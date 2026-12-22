@@ -4,6 +4,7 @@
 
 ### Changes
 
+- Simplified the six `ai_agent` LLM examples (`esp_llm_baidu_agent_app`, `esp_llm_coze_agent_app`, `esp_llm_volc_agent_app`, `esp_llm_tongyi_agent_app`, `esp_llm_xiaozhi_agent_app`, and `esp_llm_xiaozhi_lite_app`), split Tongyi vision into `tongyi_vision`, and hardened media/network teardown
 - Add ESP32-P4 and ESP32-S31 support and board configurations across `ai_agent`, `checks`, `player`, `protocols`, `recorder`, `services_hub`, `system`, and `vision` examples
 - Add Wi-Fi connection retries in `esp_llm_baidu_agent_app`, `esp_llm_coze_agent_app`, `esp_llm_tongyi_agent_app`, and `esp_llm_volc_agent_app`
 - Use RAM Wi-Fi storage, enlarge the NVS partition, and add ESP32-P4 hosted Wi-Fi dependencies in `services_hub`

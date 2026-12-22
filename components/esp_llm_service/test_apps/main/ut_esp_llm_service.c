@@ -15,6 +15,7 @@
 #include "unity_test_utils.h"
 
 #include "esp_fourcc.h"
+#include "esp_llm_adapter_utils.h"
 #include "esp_llm_mock.h"
 #include "esp_media_provider.h"
 
@@ -562,6 +563,46 @@ TEST_CASE("downlink cache size rejects running service", "[esp_llm_service]")
     destroy_llm(&llm);
 }
 
+TEST_CASE("downlink cache size can be configured at create", "[esp_llm_service]")
+{
+    fake_llm_adapter_ctl_t ctl;
+    fake_llm_adapter_ctl_init(&ctl);
+    ctl.emit_downlink_on_start = true;
+    ctl.emit_video_on_start = true;
+    esp_llm_adapter_desc_t desc;
+    fake_llm_adapter_desc_init(&desc, FAKE_LLM_DEFAULT_CAPS);
+
+    esp_llm_service_cfg_t cfg = ESP_LLM_SERVICE_CFG_DEFAULT();
+    cfg.disable_shared_downlink_cache = true;
+    cfg.audio_downlink_cache_size = 8 * 1024;
+    cfg.video_downlink_cache_size = 16 * 1024;
+    esp_llm_service_t *llm = NULL;
+    TEST_ESP_OK(create_fake_service(&desc, &cfg, &ctl, &llm));
+
+    esp_media_provider_t audio_prov = {0};
+    esp_media_provider_t video_prov = {0};
+    TEST_ESP_OK(esp_media_service_get_provider(ESP_SERVICE_BASE(llm),
+                                               ESP_LLM_MEDIA_STREAM_AUDIO_DN, &audio_prov));
+    TEST_ESP_OK(esp_media_service_get_provider(ESP_SERVICE_BASE(llm),
+                                               ESP_LLM_MEDIA_STREAM_VIDEO_DN, &video_prov));
+    TEST_ESP_OK(esp_service_start(ESP_SERVICE_BASE(llm)));
+
+    esp_media_frame_t aframe = {.type = ESP_MEDIA_TRACK_TYPE_AUDIO};
+    TEST_ESP_OK(esp_media_provider_acquire_frame(&audio_prov, &aframe, 100));
+    TEST_ASSERT_EQUAL(ESP_MEDIA_TRACK_TYPE_AUDIO, aframe.type);
+    TEST_ASSERT_GREATER_THAN(0, aframe.size);
+    TEST_ESP_OK(esp_media_provider_release_frame(&audio_prov, &aframe));
+
+    esp_media_frame_t vframe = {.type = ESP_MEDIA_TRACK_TYPE_VIDEO};
+    TEST_ESP_OK(esp_media_provider_acquire_frame(&video_prov, &vframe, 100));
+    TEST_ASSERT_EQUAL(ESP_MEDIA_TRACK_TYPE_VIDEO, vframe.type);
+    TEST_ASSERT_GREATER_THAN(0, vframe.size);
+    TEST_ESP_OK(esp_media_provider_release_frame(&video_prov, &vframe));
+
+    TEST_ESP_OK(esp_service_stop(ESP_SERVICE_BASE(llm)));
+    destroy_llm(&llm);
+}
+
 TEST_CASE("downlink callback error does not fail linked player", "[esp_llm_service]")
 {
     fake_llm_adapter_ctl_t ctl;
@@ -608,6 +649,163 @@ TEST_CASE("shared downlink provider is exported on AUDIO_DN", "[esp_llm_service]
                       esp_media_service_get_provider(ESP_SERVICE_BASE(llm),
                                                      ESP_LLM_MEDIA_STREAM_VIDEO_DN, &provider));
     destroy_llm(&llm);
+}
+
+TEST_CASE("split downlink providers export AUDIO_DN and VIDEO_DN separately", "[esp_llm_service]")
+{
+    fake_llm_adapter_ctl_t ctl;
+    fake_llm_adapter_ctl_init(&ctl);
+    esp_llm_adapter_desc_t desc;
+    fake_llm_adapter_desc_init(&desc, FAKE_LLM_DEFAULT_CAPS);
+
+    esp_llm_service_cfg_t cfg = ESP_LLM_SERVICE_CFG_DEFAULT();
+    cfg.disable_shared_downlink_cache = true;
+    esp_llm_service_t *llm = NULL;
+    TEST_ESP_OK(create_fake_service(&desc, &cfg, &ctl, &llm));
+
+    esp_media_provider_t audio_provider = {0};
+    esp_media_provider_t video_provider = {0};
+    TEST_ESP_OK(esp_media_service_get_provider(ESP_SERVICE_BASE(llm),
+                                               ESP_LLM_MEDIA_STREAM_AUDIO_DN, &audio_provider));
+    TEST_ESP_OK(esp_media_service_get_provider(ESP_SERVICE_BASE(llm),
+                                               ESP_LLM_MEDIA_STREAM_VIDEO_DN, &video_provider));
+    TEST_ASSERT_NOT_NULL(audio_provider.ops);
+    TEST_ASSERT_NOT_NULL(video_provider.ops);
+    TEST_ASSERT_NOT_EQUAL(audio_provider.ctx, video_provider.ctx);
+
+    uint16_t audio_tracks = 0;
+    uint16_t video_tracks = 0;
+    TEST_ESP_OK(esp_media_provider_get_track_num(&audio_provider, &audio_tracks));
+    TEST_ESP_OK(esp_media_provider_get_track_num(&video_provider, &video_tracks));
+    TEST_ASSERT_EQUAL(1, audio_tracks);
+    TEST_ASSERT_EQUAL(1, video_tracks);
+
+    esp_media_track_info_t audio_info = {0};
+    esp_media_track_info_t video_info = {0};
+    TEST_ESP_OK(esp_media_provider_get_track_info(&audio_provider, 0, &audio_info));
+    TEST_ESP_OK(esp_media_provider_get_track_info(&video_provider, 0, &video_info));
+    TEST_ASSERT_EQUAL(ESP_MEDIA_TRACK_TYPE_AUDIO, audio_info.type);
+    TEST_ASSERT_EQUAL(ESP_MEDIA_TRACK_TYPE_VIDEO, video_info.type);
+
+    ctl.emit_downlink_on_start = true;
+    TEST_ESP_OK(esp_service_start(ESP_SERVICE_BASE(llm)));
+    esp_media_frame_t got = {0};
+    TEST_ESP_OK(esp_media_provider_acquire_frame(&audio_provider, &got, 100));
+    TEST_ASSERT_EQUAL(ESP_MEDIA_TRACK_TYPE_AUDIO, got.type);
+    TEST_ASSERT_GREATER_THAN(0, got.size);
+    TEST_ESP_OK(esp_media_provider_release_frame(&audio_provider, &got));
+
+    memset(&got, 0, sizeof(got));
+    TEST_ASSERT_EQUAL(ESP_ERR_TIMEOUT, esp_media_provider_acquire_frame(&video_provider, &got, 0));
+    TEST_ESP_OK(esp_service_stop(ESP_SERVICE_BASE(llm)));
+
+    ctl.emit_downlink_on_start = false;
+    ctl.emit_video_on_start = true;
+    TEST_ESP_OK(esp_service_start(ESP_SERVICE_BASE(llm)));
+    memset(&got, 0, sizeof(got));
+    TEST_ESP_OK(esp_media_provider_acquire_frame(&video_provider, &got, 100));
+    TEST_ASSERT_EQUAL(ESP_MEDIA_TRACK_TYPE_VIDEO, got.type);
+    TEST_ASSERT_GREATER_THAN(0, got.size);
+    TEST_ESP_OK(esp_media_provider_release_frame(&video_provider, &got));
+
+    memset(&got, 0, sizeof(got));
+    TEST_ASSERT_EQUAL(ESP_ERR_TIMEOUT, esp_media_provider_acquire_frame(&audio_provider, &got, 0));
+    TEST_ESP_OK(esp_service_stop(ESP_SERVICE_BASE(llm)));
+    destroy_llm(&llm);
+}
+
+TEST_CASE("relinked player can poll downlink before LLM restart", "[esp_llm_service]")
+{
+    fake_llm_adapter_ctl_t ctl;
+    fake_llm_adapter_ctl_init(&ctl);
+    esp_llm_adapter_desc_t desc;
+    fake_llm_adapter_desc_init(&desc, FAKE_LLM_DEFAULT_CAPS);
+
+    const struct {
+        bool                    split;
+        esp_llm_media_stream_t  stream;
+        esp_media_track_type_t  type;
+    } cases[] = {
+        {false, ESP_LLM_MEDIA_STREAM_AUDIO_DN, ESP_MEDIA_TRACK_TYPE_AUDIO},
+        {false, ESP_LLM_MEDIA_STREAM_AUDIO_DN, ESP_MEDIA_TRACK_TYPE_VIDEO},
+        {true,  ESP_LLM_MEDIA_STREAM_AUDIO_DN, ESP_MEDIA_TRACK_TYPE_AUDIO},
+        {true,  ESP_LLM_MEDIA_STREAM_VIDEO_DN, ESP_MEDIA_TRACK_TYPE_VIDEO},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        esp_llm_service_cfg_t cfg = ESP_LLM_SERVICE_CFG_DEFAULT();
+        cfg.disable_shared_downlink_cache = cases[i].split;
+        esp_llm_service_t *llm = NULL;
+        TEST_ESP_OK(create_fake_service(&desc, &cfg, &ctl, &llm));
+        esp_media_provider_t provider = {0};
+        TEST_ESP_OK(esp_media_service_get_provider(ESP_SERVICE_BASE(llm), cases[i].stream, &provider));
+        TEST_ESP_OK(esp_service_start(ESP_SERVICE_BASE(llm)));
+        TEST_ESP_OK(esp_media_provider_abort(&provider));
+        TEST_ESP_OK(esp_service_stop(ESP_SERVICE_BASE(llm)));
+
+        /* An aborted provider terminates the player reader. An empty one lets it wait. */
+        esp_media_frame_t frame = {.type = cases[i].type};
+        TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, esp_media_provider_acquire_frame(&provider, &frame, 0));
+        TEST_ESP_OK(esp_media_service_get_provider(ESP_SERVICE_BASE(llm), cases[i].stream, &provider));
+        TEST_ASSERT_EQUAL(ESP_ERR_TIMEOUT, esp_media_provider_acquire_frame(&provider, &frame, 0));
+
+        ctl.emit_downlink_on_start = cases[i].type == ESP_MEDIA_TRACK_TYPE_AUDIO;
+        ctl.emit_video_on_start = cases[i].type == ESP_MEDIA_TRACK_TYPE_VIDEO;
+        TEST_ESP_OK(esp_service_start(ESP_SERVICE_BASE(llm)));
+        TEST_ESP_OK(esp_media_provider_acquire_frame(&provider, &frame, 100));
+        TEST_ASSERT_EQUAL(cases[i].type, frame.type);
+        TEST_ESP_OK(esp_media_provider_release_frame(&provider, &frame));
+        TEST_ESP_OK(esp_service_stop(ESP_SERVICE_BASE(llm)));
+        destroy_llm(&llm);
+        ctl.emit_downlink_on_start = false;
+        ctl.emit_video_on_start = false;
+    }
+}
+
+TEST_CASE("video downlink keeps its track index across cache rebuilds", "[esp_llm_service]")
+{
+    fake_llm_adapter_ctl_t ctl;
+    fake_llm_adapter_ctl_init(&ctl);
+    esp_llm_adapter_desc_t desc;
+    fake_llm_adapter_desc_init(&desc, FAKE_LLM_DEFAULT_CAPS);
+
+    const struct {
+        bool                    split;
+        bool                    audio;
+        esp_llm_media_stream_t  exported;
+        uint16_t                video_index;
+    } cases[] = {
+        {false, true,  ESP_LLM_MEDIA_STREAM_AUDIO_DN, 1},
+        {false, false, ESP_LLM_MEDIA_STREAM_VIDEO_DN, 0},
+        {true,  true,  ESP_LLM_MEDIA_STREAM_VIDEO_DN, 0},
+        {true,  false, ESP_LLM_MEDIA_STREAM_VIDEO_DN, 0},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        esp_llm_service_cfg_t cfg = ESP_LLM_SERVICE_CFG_DEFAULT();
+        cfg.disable_shared_downlink_cache = cases[i].split;
+        fake_llm_cfg_enable_streams(&cfg, 1U << ESP_LLM_MEDIA_STREAM_VIDEO_DN);
+        if (cases[i].audio) {
+            fake_llm_cfg_enable_streams(&cfg, 1U << ESP_LLM_MEDIA_STREAM_AUDIO_DN);
+        }
+        ctl.emit_video_on_start = true;
+        esp_llm_service_t *llm = NULL;
+        TEST_ESP_OK(create_fake_service(&desc, &cfg, &ctl, &llm));
+        TEST_ESP_OK(esp_llm_service_set_downlink_cache_size(llm, ESP_MEDIA_TRACK_TYPE_VIDEO, 8192));
+        esp_media_provider_t provider = {0};
+        TEST_ESP_OK(esp_media_service_get_provider(ESP_SERVICE_BASE(llm), cases[i].exported, &provider));
+        esp_media_track_info_t info = {0};
+        TEST_ESP_OK(esp_media_provider_get_track_info(&provider, cases[i].video_index, &info));
+        TEST_ASSERT_EQUAL(ESP_MEDIA_TRACK_TYPE_VIDEO, info.type);
+        TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE,
+                          esp_llm_service_set_downlink_cache_size(llm, ESP_MEDIA_TRACK_TYPE_VIDEO, 4096));
+        TEST_ESP_OK(esp_service_start(ESP_SERVICE_BASE(llm)));
+        esp_media_frame_t frame = {.type = ESP_MEDIA_TRACK_TYPE_VIDEO};
+        TEST_ESP_OK(esp_media_provider_acquire_frame(&provider, &frame, 100));
+        TEST_ASSERT_EQUAL(ESP_MEDIA_TRACK_TYPE_VIDEO, frame.type);
+        TEST_ASSERT_GREATER_THAN(0, frame.size);
+        TEST_ESP_OK(esp_media_provider_release_frame(&provider, &frame));
+        TEST_ESP_OK(esp_service_stop(ESP_SERVICE_BASE(llm)));
+        destroy_llm(&llm);
+    }
 }
 
 TEST_CASE("uplink gate persists across stop start and manual send", "[esp_llm_service]")
@@ -795,6 +993,37 @@ TEST_CASE("cache size rejects exported downlink provider", "[esp_llm_service]")
     destroy_llm(&llm);
 }
 
+TEST_CASE("adapter utils validate stream bounds and opus packet duration", "[esp_llm_service]")
+{
+    esp_llm_service_cfg_t cfg = ESP_LLM_SERVICE_CFG_DEFAULT();
+    cfg.streams[ESP_LLM_MEDIA_STREAM_AUDIO_UP].enabled = true;
+    cfg.streams[ESP_LLM_MEDIA_STREAM_AUDIO_UP].info.type = ESP_MEDIA_TRACK_TYPE_AUDIO;
+
+    TEST_ASSERT_NULL(esp_llm_stream_info(NULL, ESP_LLM_MEDIA_STREAM_AUDIO_UP));
+    TEST_ASSERT_NULL(esp_llm_stream_info(&cfg, ESP_LLM_MEDIA_STREAM_COUNT));
+    TEST_ASSERT_NULL(esp_llm_stream_info(&cfg, (esp_llm_media_stream_t)-1));
+    TEST_ASSERT_EQUAL_PTR(&cfg.streams[ESP_LLM_MEDIA_STREAM_AUDIO_UP].info,
+                          esp_llm_stream_info(&cfg, ESP_LLM_MEDIA_STREAM_AUDIO_UP));
+    TEST_ASSERT_NULL(esp_llm_stream_info(&cfg, ESP_LLM_MEDIA_STREAM_VIDEO_UP));
+
+    TEST_ASSERT_EQUAL_UINT32(0, esp_llm_opus_packet_duration_us(NULL, 1));
+    uint8_t pkt_silk_20ms_1f[1] = {(uint8_t)((1U << 3) | 0U)};
+    TEST_ASSERT_EQUAL_UINT32(20000U, esp_llm_opus_packet_duration_us(pkt_silk_20ms_1f, sizeof(pkt_silk_20ms_1f)));
+    uint8_t pkt_hybrid_10ms_2f[1] = {(uint8_t)((12U << 3) | 1U)};
+    TEST_ASSERT_EQUAL_UINT32(20000U, esp_llm_opus_packet_duration_us(pkt_hybrid_10ms_2f, sizeof(pkt_hybrid_10ms_2f)));
+    uint8_t pkt_celt_20ms_2f[1] = {(uint8_t)((19U << 3) | 2U)};
+    TEST_ASSERT_EQUAL_UINT32(40000U, esp_llm_opus_packet_duration_us(pkt_celt_20ms_2f, sizeof(pkt_celt_20ms_2f)));
+    uint8_t pkt_code3_valid[2] = {(uint8_t)((1U << 3) | 3U), 3U};
+    TEST_ASSERT_EQUAL_UINT32(60000U, esp_llm_opus_packet_duration_us(pkt_code3_valid, sizeof(pkt_code3_valid)));
+    /* Code 3 truncated, zero-frame, or exceeding RFC 6716 120 ms max must return 0. */
+    uint8_t pkt_code3_short[1] = {(uint8_t)((1U << 3) | 3U)};
+    TEST_ASSERT_EQUAL_UINT32(0, esp_llm_opus_packet_duration_us(pkt_code3_short, sizeof(pkt_code3_short)));
+    uint8_t pkt_code3_zero[2] = {(uint8_t)((1U << 3) | 3U), 0U};
+    TEST_ASSERT_EQUAL_UINT32(0, esp_llm_opus_packet_duration_us(pkt_code3_zero, sizeof(pkt_code3_zero)));
+    uint8_t pkt_code3_over_max[2] = {(uint8_t)((3U << 3) | 3U), 3U};  /* 3 * 60 ms = 180 ms */
+    TEST_ASSERT_EQUAL_UINT32(0, esp_llm_opus_packet_duration_us(pkt_code3_over_max, sizeof(pkt_code3_over_max)));
+}
+
 TEST_CASE("create rejects callback when output stream is disabled", "[esp_llm_service]")
 {
     fake_llm_adapter_ctl_t ctl;
@@ -862,49 +1091,6 @@ TEST_CASE("raw event payload is aligned after odd-length name", "[esp_llm_servic
 }
 
 #if CONFIG_ESP_LLM_SERVICE_TEST_HOOKS
-TEST_CASE("destroy detach failure keeps handle for retry", "[esp_llm_service]")
-{
-    fake_llm_adapter_ctl_t ctl;
-    fake_llm_adapter_ctl_init(&ctl);
-    esp_llm_adapter_desc_t desc;
-    fake_llm_adapter_desc_init(&desc, ESP_LLM_CAP_TEXT_INPUT | ESP_LLM_CAP_TEXT_OUTPUT);
-
-    esp_llm_service_cfg_t cfg = ESP_LLM_SERVICE_CFG_DEFAULT();
-    esp_llm_service_t *llm = NULL;
-    TEST_ESP_OK(create_fake_service(&desc, &cfg, &ctl, &llm));
-
-    esp_llm_audio_ai_test_fail_next_detach(1);
-    TEST_ASSERT_EQUAL(ESP_FAIL, esp_llm_service_destroy(&llm));
-    TEST_ASSERT_NOT_NULL(llm);
-    TEST_ASSERT_EQUAL(0, atomic_load(&ctl.destroy_count));
-
-    TEST_ESP_OK(esp_llm_service_destroy(&llm));
-    TEST_ASSERT_NULL(llm);
-    TEST_ASSERT_EQUAL(1, atomic_load(&ctl.destroy_count));
-}
-
-TEST_CASE("stop detach failure skips adapter stop and retries", "[esp_llm_service]")
-{
-    fake_llm_adapter_ctl_t ctl;
-    fake_llm_adapter_ctl_init(&ctl);
-    esp_llm_adapter_desc_t desc;
-    fake_llm_adapter_desc_init(&desc, ESP_LLM_CAP_TEXT_INPUT | ESP_LLM_CAP_TEXT_OUTPUT);
-
-    esp_llm_service_cfg_t cfg = ESP_LLM_SERVICE_CFG_DEFAULT();
-    esp_llm_service_t *llm = NULL;
-    TEST_ESP_OK(create_fake_service(&desc, &cfg, &ctl, &llm));
-    TEST_ESP_OK(esp_service_start(ESP_SERVICE_BASE(llm)));
-
-    esp_llm_audio_ai_test_fail_next_detach(1);
-    TEST_ASSERT_EQUAL(ESP_FAIL, esp_service_stop(ESP_SERVICE_BASE(llm)));
-    TEST_ASSERT_EQUAL(0, atomic_load(&ctl.stop_count));
-    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, esp_llm_service_send_text(llm, "blocked"));
-
-    TEST_ESP_OK(esp_service_stop(ESP_SERVICE_BASE(llm)));
-    TEST_ASSERT_EQUAL(1, atomic_load(&ctl.stop_count));
-    destroy_llm(&llm);
-}
-
 TEST_CASE("start uplink failure rolls back adapter when consume is idle", "[esp_llm_service]")
 {
     fake_llm_adapter_ctl_t ctl;

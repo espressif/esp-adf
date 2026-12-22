@@ -5,6 +5,9 @@
  * See LICENSE file for details.
  */
 
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+
 #include "esp_log.h"
 #include "esp_timer.h"
 
@@ -14,6 +17,7 @@
 static const char *TAG = "ESP_LLM_XIAOZHI";
 
 #define XZ_DOWNLINK_EOS_ATTEMPTS  (5)
+#define XZ_DOWNLINK_EOS_RETRY_MS  (10)
 
 static void clear_stream_locked(esp_llm_xiaozhi_ctx_t *ctx)
 {
@@ -24,14 +28,47 @@ static void clear_stream_locked(esp_llm_xiaozhi_ctx_t *ctx)
     atomic_store(&ctx->downlink_eos_pending, false);
 }
 
-static int64_t next_pts_locked(const esp_llm_xiaozhi_ctx_t *ctx)
+static void log_downlink_err_once(esp_llm_xiaozhi_ctx_t *ctx, esp_err_t ret)
 {
-    int64_t now_us = esp_timer_get_time();
+    if (!atomic_exchange(&ctx->downlink_error_logged, true)) {
+        ESP_LOGW(TAG, "Write downlink frame failed: %s", esp_err_to_name(ret));
+    }
+}
+
+static int64_t next_pts_locked(const esp_llm_xiaozhi_ctx_t *ctx, int64_t now_us)
+{
     int64_t pts = (now_us - ctx->downlink_start_time_us) / 1000;
     if (ctx->downlink_last_pts >= 0 && pts <= ctx->downlink_last_pts) {
         pts = ctx->downlink_last_pts + 1;
     }
     return pts;
+}
+
+static esp_err_t write_eos_track_locked(esp_llm_xiaozhi_ctx_t *ctx, int attempts)
+{
+    esp_media_frame_t frame = {
+        .type = ESP_MEDIA_TRACK_TYPE_AUDIO,
+        .flags = ESP_MEDIA_FRAME_FLAG_EOS,
+        .dts = ESP_LLM_PTS_ABSENT,
+    };
+    esp_err_t ret = ESP_ERR_TIMEOUT;
+    for (int i = 0; i < attempts; i++) {
+        if (i > 0) {
+            if (atomic_load(&ctx->stopping)) {
+                break;
+            }
+            vTaskDelay(pdMS_TO_TICKS(XZ_DOWNLINK_EOS_RETRY_MS));
+            if (atomic_load(&ctx->stopping)) {
+                break;
+            }
+        }
+        frame.pts = next_pts_locked(ctx, esp_timer_get_time());
+        ret = esp_llm_media_write_track(ctx->downlink_frame_ctx, &frame);
+        if (ret != ESP_ERR_TIMEOUT) {
+            break;
+        }
+    }
+    return ret;
 }
 
 static esp_err_t flush_pending_eos_locked(esp_llm_xiaozhi_ctx_t *ctx, int attempts)
@@ -43,25 +80,8 @@ static esp_err_t flush_pending_eos_locked(esp_llm_xiaozhi_ctx_t *ctx, int attemp
         atomic_store(&ctx->downlink_eos_pending, false);
         return ESP_OK;
     }
-    int64_t pts = next_pts_locked(ctx);
-    esp_media_frame_t frame = {
-        .type = ESP_MEDIA_TRACK_TYPE_AUDIO,
-        .data = NULL,
-        .size = 0,
-        .flags = ESP_MEDIA_FRAME_FLAG_EOS,
-        .dts = ESP_LLM_PTS_ABSENT,
-        .pts = pts,
-    };
-    /* A pending EOS was already delivered to downlink_cb on the initial attempt;
-       only retry the linked player track so downlink_cb is never notified twice. */
-    esp_err_t ret = ESP_ERR_TIMEOUT;
-    for (int attempt = 0; attempt < attempts; attempt++) {
-        ret = esp_llm_media_write_track(ctx->downlink_frame_ctx, &frame);
-        if (ret != ESP_ERR_TIMEOUT || atomic_load(&ctx->stopping)) {
-            break;
-        }
-    }
-    if (ret == ESP_OK || ret != ESP_ERR_TIMEOUT) {
+    esp_err_t ret = write_eos_track_locked(ctx, attempts);
+    if (ret != ESP_ERR_TIMEOUT) {
         clear_stream_locked(ctx);
     }
     return ret;
@@ -69,9 +89,6 @@ static esp_err_t flush_pending_eos_locked(esp_llm_xiaozhi_ctx_t *ctx, int attemp
 
 esp_err_t xz_adapter_audio_init(esp_llm_xiaozhi_ctx_t *ctx)
 {
-    if (ctx == NULL) {
-        return ESP_ERR_INVALID_ARG;
-    }
     ctx->downlink_mutex = xSemaphoreCreateMutex();
     if (ctx->downlink_mutex == NULL) {
         ESP_LOGE(TAG, "Audio init failed: no memory for downlink mutex");
@@ -95,9 +112,7 @@ void xz_adapter_audio_reset(esp_llm_xiaozhi_ctx_t *ctx)
         return;
     }
     xSemaphoreTake(ctx->downlink_mutex, portMAX_DELAY);
-    if (atomic_load(&ctx->downlink_eos_pending)) {
-        (void)flush_pending_eos_locked(ctx, 1);
-    }
+    (void)flush_pending_eos_locked(ctx, 1);
     ctx->tts_stream_start = true;
     if (!atomic_load(&ctx->downlink_eos_pending)) {
         ctx->downlink_start_time_us = esp_timer_get_time();
@@ -133,47 +148,43 @@ esp_err_t xz_adapter_feed_downlink(esp_llm_xiaozhi_ctx_t *ctx, const void *data,
             xSemaphoreGive(ctx->downlink_mutex);
             return ESP_OK;
         }
+        esp_err_t ret;
         if (atomic_load(&ctx->downlink_eos_pending)) {
-            esp_err_t ret = flush_pending_eos_locked(ctx, XZ_DOWNLINK_EOS_ATTEMPTS);
-            xSemaphoreGive(ctx->downlink_mutex);
-            return ret;
-        }
-        int64_t pts = next_pts_locked(ctx);
-        esp_media_frame_t frame = {
-            .type = ESP_MEDIA_TRACK_TYPE_AUDIO,
-            .data = NULL,
-            .size = 0,
-            .flags = ESP_MEDIA_FRAME_FLAG_EOS,
-            .dts = ESP_LLM_PTS_ABSENT,
-            .pts = pts,
-        };
-        esp_err_t ret = ctx->downlink_frame(ctx->downlink_frame_ctx, &frame);
-        bool track_pending = false;
-        if (ret == ESP_ERR_TIMEOUT) {
-            track_pending = true;
-            for (int attempt = 1;
-                 ret == ESP_ERR_TIMEOUT && !atomic_load(&ctx->stopping) && attempt < XZ_DOWNLINK_EOS_ATTEMPTS;
-                 attempt++) {
-                /* downlink_cb already saw EOS on attempt 0; retry the player track only. */
-                esp_err_t trk_ret = esp_llm_media_write_track(ctx->downlink_frame_ctx, &frame);
-                if (trk_ret == ESP_ERR_NOT_FOUND) {
-                    /* No player track exported; timeout came from downlink_cb itself. */
-                    track_pending = false;
-                    break;
+            int attempts = atomic_load(&ctx->stopping) ? 1 : XZ_DOWNLINK_EOS_ATTEMPTS;
+            ret = flush_pending_eos_locked(ctx, attempts);
+        } else {
+            esp_media_frame_t frame = {
+                .type = ESP_MEDIA_TRACK_TYPE_AUDIO,
+                .flags = ESP_MEDIA_FRAME_FLAG_EOS,
+                .dts = ESP_LLM_PTS_ABSENT,
+                .pts = next_pts_locked(ctx, esp_timer_get_time()),
+            };
+            ret = ctx->downlink_frame(ctx->downlink_frame_ctx, &frame);
+            if (ret == ESP_ERR_TIMEOUT) {
+                if (atomic_load(&ctx->stopping)) {
+                    atomic_store(&ctx->downlink_eos_pending, true);
+                } else {
+                    /* Retry only the player track (callback was already notified). */
+                    esp_err_t track_ret = write_eos_track_locked(ctx, XZ_DOWNLINK_EOS_ATTEMPTS);
+                    if (track_ret == ESP_OK) {
+                        ret = ESP_OK;
+                        clear_stream_locked(ctx);
+                    } else if (track_ret == ESP_ERR_NOT_FOUND) {
+                        /* Callback-only mode with no exported player track; keep original timeout. */
+                        clear_stream_locked(ctx);
+                    } else if (track_ret == ESP_ERR_TIMEOUT) {
+                        atomic_store(&ctx->downlink_eos_pending, true);
+                    } else {
+                        ret = track_ret;
+                        clear_stream_locked(ctx);
+                    }
                 }
-                ret = trk_ret;
+            } else {
+                clear_stream_locked(ctx);
             }
         }
         if (ret != ESP_OK) {
-            bool expected = false;
-            if (atomic_compare_exchange_strong(&ctx->downlink_error_logged, &expected, true)) {
-                ESP_LOGW(TAG, "Write downlink frame failed: %s", esp_err_to_name(ret));
-            }
-        }
-        if (ret == ESP_ERR_TIMEOUT && track_pending) {
-            atomic_store(&ctx->downlink_eos_pending, true);
-        } else {
-            clear_stream_locked(ctx);
+            log_downlink_err_once(ctx, ret);
         }
         xSemaphoreGive(ctx->downlink_mutex);
         return ret;
@@ -183,12 +194,10 @@ esp_err_t xz_adapter_feed_downlink(esp_llm_xiaozhi_ctx_t *ctx, const void *data,
         xSemaphoreGive(ctx->downlink_mutex);
         return ESP_ERR_INVALID_STATE;
     }
-    if (atomic_load(&ctx->downlink_eos_pending)) {
-        esp_err_t eos_ret = flush_pending_eos_locked(ctx, 1);
-        if (eos_ret == ESP_ERR_TIMEOUT) {
-            xSemaphoreGive(ctx->downlink_mutex);
-            return ESP_ERR_TIMEOUT;
-        }
+    if (atomic_load(&ctx->downlink_eos_pending) &&
+        flush_pending_eos_locked(ctx, 1) == ESP_ERR_TIMEOUT) {
+        xSemaphoreGive(ctx->downlink_mutex);
+        return ESP_ERR_TIMEOUT;
     }
 
     int64_t now_us = esp_timer_get_time();
@@ -196,7 +205,7 @@ esp_err_t xz_adapter_feed_downlink(esp_llm_xiaozhi_ctx_t *ctx, const void *data,
         ctx->downlink_start_time_us = now_us;
         ctx->downlink_last_pts = -1;
     }
-    int64_t pts = next_pts_locked(ctx);
+    int64_t pts = next_pts_locked(ctx, now_us);
 
     esp_media_frame_t frame = {
         .type = ESP_MEDIA_TRACK_TYPE_AUDIO,
@@ -209,10 +218,7 @@ esp_err_t xz_adapter_feed_downlink(esp_llm_xiaozhi_ctx_t *ctx, const void *data,
 
     esp_err_t ret = ctx->downlink_frame(ctx->downlink_frame_ctx, &frame);
     if (ret != ESP_OK) {
-        bool expected = false;
-        if (atomic_compare_exchange_strong(&ctx->downlink_error_logged, &expected, true)) {
-            ESP_LOGW(TAG, "Write downlink frame failed: %s", esp_err_to_name(ret));
-        }
+        log_downlink_err_once(ctx, ret);
     } else {
         ctx->downlink_stream_active = true;
         ctx->downlink_last_pts = pts;

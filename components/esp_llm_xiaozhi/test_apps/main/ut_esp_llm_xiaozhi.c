@@ -7,12 +7,9 @@
 
 #include "unity.h"
 
-#include "esp_event.h"
 #include "esp_llm_xiaozhi.h"
 #include "esp_media_provider.h"
 #include "esp_media_service.h"
-#include "esp_netif.h"
-#include "nvs_flash.h"
 
 TEST_CASE("esp_llm_xiaozhi create - invalid args and streams", "[esp_llm_xiaozhi]")
 {

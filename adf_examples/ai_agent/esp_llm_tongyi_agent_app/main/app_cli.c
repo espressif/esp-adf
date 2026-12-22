@@ -154,13 +154,19 @@ esp_err_t app_cli_start(tongyi_app_media_t *media, esp_llm_service_t *llm)
     return ESP_OK;
 }
 
-void app_cli_stop(void)
+esp_err_t app_cli_stop(void)
 {
     if (s_cli == NULL) {
-        return;
+        return ESP_OK;
     }
-    (void)esp_cli_service_destroy(s_cli);
+    (void)esp_service_stop(ESP_SERVICE_BASE(s_cli));
+    esp_err_t ret = esp_cli_service_destroy(s_cli);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Destroy CLI failed: %s", esp_err_to_name(ret));
+        return ret;
+    }
     s_cli = NULL;
     s_media = NULL;
     s_llm = NULL;
+    return ESP_OK;
 }

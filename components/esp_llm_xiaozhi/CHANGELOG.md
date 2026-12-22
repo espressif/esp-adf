@@ -4,6 +4,8 @@
 
 ### Changes
 
+- Simplified adapter, audio, and event handling
+- Accepted server-negotiated Opus downlink sample rates across 8–48 kHz and aligned `esp_llm_service` dependency to `~1.0.0-beta3`
 - Add ESP32-S31 support for the `xiaozhi_voice_chat` example
 
 ## v1.0.0-beta1

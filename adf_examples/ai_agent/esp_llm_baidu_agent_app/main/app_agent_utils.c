@@ -24,6 +24,18 @@ static const char *TAG = "APP_AGENT_UTILS";
 #define VOLUME_MIN   0
 #define VOLUME_MAX   100
 
+typedef enum {
+    VOLUME_OP_NONE = 0,
+    VOLUME_OP_UP,
+    VOLUME_OP_DOWN,
+    VOLUME_OP_SET,
+} volume_op_t;
+
+typedef struct {
+    volume_op_t op;
+    int         value;
+} volume_cmd_t;
+
 static bool parse_json_volume(const cJSON *value, int *out_volume)
 {
     if (out_volume == NULL) {
@@ -45,70 +57,20 @@ static bool parse_json_volume(const cJSON *value, int *out_volume)
     return true;
 }
 
-static int current_volume(esp_player_service_t *player, int *volume)
+static bool parse_volume_command(const char *json_str, size_t json_len, volume_cmd_t *out_cmd)
 {
-    if (volume != NULL && *volume >= VOLUME_MIN) {
-        return *volume;
+    if (json_str == NULL || json_len == 0 || out_cmd == NULL) {
+        return false;
     }
-    uint8_t vol = 0;
-    if (player != NULL &&
-        esp_player_service_get_output_volume(player, &vol) == ESP_OK) {
-        if (volume != NULL) {
-            *volume = vol;
-        }
-        return vol;
-    }
-    return CONFIG_BAIDU_OUTPUT_VOLUME;
-}
+    *out_cmd = (volume_cmd_t) {.op = VOLUME_OP_NONE, .value = -1};
 
-static void apply_volume(esp_llm_service_t *llm, esp_player_service_t *player,
-                         int *volume, int new_vol, const char *tts_fmt)
-{
-    if (new_vol < VOLUME_MIN) {
-        new_vol = VOLUME_MIN;
-    } else if (new_vol > VOLUME_MAX) {
-        new_vol = VOLUME_MAX;
-    }
-    if (volume != NULL) {
-        *volume = new_vol;
-    }
-
-    if (player != NULL) {
-        esp_err_t ret = esp_player_service_set_output_volume(player, (uint8_t)new_vol);
-        if (ret != ESP_OK) {
-            ESP_LOGW(TAG, "Set output volume failed: %s", esp_err_to_name(ret));
-        }
-    }
-    ESP_LOGI(TAG, "Set volume: %d", new_vol);
-
-    char buf[24] = {0};
-    snprintf(buf, sizeof(buf), tts_fmt, new_vol);
-    esp_err_t ret = esp_llm_baidu_send_text_to_tts(llm, buf);
-    if (ret != ESP_OK) {
-        ESP_LOGW(TAG, "Speak volume prompt failed: %s", esp_err_to_name(ret));
-    }
-}
-
-void app_agent_parse_fc_volume_adjust(esp_llm_service_t *llm,
-                                      esp_player_service_t *player,
-                                      int *volume,
-                                      const char *json_str)
-{
-    if (llm == NULL || player == NULL || volume == NULL) {
-        ESP_LOGW(TAG, "Parse volume adjust: LLM, player, or volume is NULL");
-        return;
-    }
-    if (json_str == NULL) {
-        ESP_LOGW(TAG, "Parse volume adjust: json_str is NULL");
-        return;
-    }
-
-    cJSON *root = cJSON_Parse(json_str);
+    cJSON *root = cJSON_ParseWithLength(json_str, json_len);
     if (root == NULL) {
         ESP_LOGW(TAG, "Parse volume adjust: invalid JSON");
-        return;
+        return false;
     }
 
+    bool ok = false;
     do {
         cJSON *content = cJSON_GetObjectItem(root, "content");
         if (!cJSON_IsObject(content)) {
@@ -137,17 +99,20 @@ void app_agent_parse_fc_volume_adjust(esp_llm_service_t *llm,
                 volume_value = parsed_volume;
             }
         }
-
         if (mode_str == NULL) {
             break;
         }
         if (strcmp(mode_str, "up") == 0) {
-            apply_volume(llm, player, volume, current_volume(player, volume) + VOLUME_STEP, "音量已调大到%d");
+            out_cmd->op = VOLUME_OP_UP;
+            ok = true;
         } else if (strcmp(mode_str, "down") == 0) {
-            apply_volume(llm, player, volume, current_volume(player, volume) - VOLUME_STEP, "音量已调小到%d");
+            out_cmd->op = VOLUME_OP_DOWN;
+            ok = true;
         } else if (strcmp(mode_str, "set") == 0) {
             if (volume_value >= VOLUME_MIN && volume_value <= VOLUME_MAX) {
-                apply_volume(llm, player, volume, volume_value, "音量已调到%d");
+                out_cmd->op = VOLUME_OP_SET;
+                out_cmd->value = volume_value;
+                ok = true;
             } else {
                 ESP_LOGW(TAG, "Adjust volume: invalid set value %d", volume_value);
             }
@@ -155,4 +120,75 @@ void app_agent_parse_fc_volume_adjust(esp_llm_service_t *llm,
     } while (0);
 
     cJSON_Delete(root);
+    return ok;
+}
+
+static int read_player_volume(esp_player_service_t *player)
+{
+    uint8_t vol = 0;
+    esp_err_t ret = esp_player_service_get_output_volume(player, &vol);
+    if (ret == ESP_OK) {
+        return vol;
+    }
+    ESP_LOGW(TAG, "Get output volume failed: %s; fallback to %d",
+             esp_err_to_name(ret), CONFIG_BAIDU_OUTPUT_VOLUME);
+    return CONFIG_BAIDU_OUTPUT_VOLUME;
+}
+
+static void apply_volume(esp_llm_service_t *llm, esp_player_service_t *player,
+                         int new_vol, const char *tts_fmt)
+{
+    if (new_vol < VOLUME_MIN) {
+        new_vol = VOLUME_MIN;
+    } else if (new_vol > VOLUME_MAX) {
+        new_vol = VOLUME_MAX;
+    }
+
+    esp_err_t ret = esp_player_service_set_output_volume(player, (uint8_t)new_vol);
+    if (ret != ESP_OK) {
+        ESP_LOGW(TAG, "Set output volume %d failed: %s", new_vol, esp_err_to_name(ret));
+        return;
+    }
+    ESP_LOGI(TAG, "Set volume: %d", new_vol);
+
+    char buf[24] = {0};
+    snprintf(buf, sizeof(buf), tts_fmt, new_vol);
+    ret = esp_llm_baidu_send_text_to_tts(llm, buf);
+    if (ret != ESP_OK) {
+        ESP_LOGW(TAG, "Speak volume prompt failed: %s", esp_err_to_name(ret));
+    }
+}
+
+void app_agent_parse_fc_volume_adjust(esp_llm_service_t *llm,
+                                      esp_player_service_t *player,
+                                      const char *json_str,
+                                      size_t json_len)
+{
+    if (llm == NULL || player == NULL) {
+        ESP_LOGW(TAG, "Parse volume adjust: LLM or player is NULL");
+        return;
+    }
+    if (json_str == NULL || json_len == 0) {
+        ESP_LOGW(TAG, "Parse volume adjust: json_str is empty");
+        return;
+    }
+
+    volume_cmd_t cmd = {0};
+    if (!parse_volume_command(json_str, json_len, &cmd)) {
+        return;
+    }
+
+    switch (cmd.op) {
+        case VOLUME_OP_UP:
+            apply_volume(llm, player, read_player_volume(player) + VOLUME_STEP, "音量已调大到%d");
+            break;
+        case VOLUME_OP_DOWN:
+            apply_volume(llm, player, read_player_volume(player) - VOLUME_STEP, "音量已调小到%d");
+            break;
+        case VOLUME_OP_SET:
+            apply_volume(llm, player, cmd.value, "音量已调到%d");
+            break;
+        default:
+            break;
+    }
 }

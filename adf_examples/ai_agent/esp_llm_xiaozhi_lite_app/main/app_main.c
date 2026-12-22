@@ -63,21 +63,21 @@ static void register_codecs(void)
 
 static void cleanup_app(app_t *app, esp_err_t result)
 {
-    esp_err_t stopped = app_agent_stop(app);
-    if (stopped != ESP_OK) {
-        ESP_LOGE(TAG, "Stop agent failed: %s", esp_err_to_name(stopped));
-    }
-    stopped = app_network_stop(app);
-    if (stopped != ESP_OK) {
-        ESP_LOGE(TAG, "Stop network failed: %s", esp_err_to_name(stopped));
-    }
-    stopped = app_ui_stop(app);
-    if (stopped != ESP_OK) {
-        ESP_LOGE(TAG, "Stop UI failed: %s", esp_err_to_name(stopped));
-    }
-
-    if (app->llm != NULL || app->audio != NULL || app->network.service != NULL || app->mcp != NULL) {
-        ESP_LOGE(TAG, "Cleanup incomplete: retaining app context while services remain active");
+    esp_err_t stop_ret = app_agent_stop(app);
+    esp_err_t net_ret = app_network_stop(app);
+    esp_err_t ui_ret = app_ui_stop(app);
+    bool retained = (stop_ret != ESP_OK || net_ret != ESP_OK || ui_ret != ESP_OK ||
+                     app->llm != NULL || app->audio != NULL ||
+                     app->network.service != NULL || app->mcp != NULL ||
+                     app->boot_button != NULL);
+#ifdef CONFIG_XIAOZHI_LITE_DISPLAY
+    retained = retained || (app->screen != NULL);
+#endif  /* CONFIG_XIAOZHI_LITE_DISPLAY */
+    if (retained) {
+        esp_err_t err = stop_ret != ESP_OK ? stop_ret :
+                        (net_ret != ESP_OK ? net_ret :
+                         (ui_ret != ESP_OK ? ui_ret : ESP_ERR_INVALID_STATE));
+        ESP_LOGE(TAG, "Stop application failed (%s), keeping application state", esp_err_to_name(err));
         if (result != ESP_OK) {
             ESP_LOGE(TAG, "Run application failed: %s", esp_err_to_name(result));
         }
@@ -92,18 +92,9 @@ static void cleanup_app(app_t *app, esp_err_t result)
     esp_audio_simple_dec_unregister_default();
     esp_audio_dec_unregister_default();
     esp_audio_enc_unregister_default();
-    esp_err_t ret = esp_vfs_spiffs_unregister("prompts");
-    if (ret != ESP_OK) {
-        ESP_LOGW(TAG, "Unregister SPIFFS failed: %s", esp_err_to_name(ret));
-    }
-    ret = esp_board_manager_deinit();
-    if (ret != ESP_OK) {
-        ESP_LOGW(TAG, "Deinit board manager failed: %s", esp_err_to_name(ret));
-    }
-    ret = esp_service_scheduler_set_cb(NULL, NULL);
-    if (ret != ESP_OK) {
-        ESP_LOGW(TAG, "Clear scheduler callback failed: %s", esp_err_to_name(ret));
-    }
+    (void)esp_vfs_spiffs_unregister("prompts");
+    (void)esp_board_manager_deinit();
+    (void)esp_service_scheduler_set_cb(NULL, NULL);
     vEventGroupDelete(app->events);
     vQueueDelete(app->commands);
     free(app);

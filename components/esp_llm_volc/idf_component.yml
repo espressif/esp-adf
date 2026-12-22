@@ -1,4 +1,4 @@
-version: "1.0.0-beta1"
+version: "1.0.0-beta2"
 description: Volc adapter for esp_llm_service
 url: https://github.com/espressif/esp-adf/tree/master/components/esp_llm_volc
 issues: https://github.com/espressif/esp-adf/issues
@@ -29,9 +29,10 @@ files:
     - "components/volc_conv_ai/volc_conv_ai_AI_Generated_Code_Reading_Guide.md"
 
 dependencies:
+  idf: ">=5.5"
   espressif/esp_llm_service:
     require: public
-    version: "~1.0.0-beta1"
+    version: "~1.0.0-beta3"
     override_path: "../esp_llm_service"
   espressif/zlib: "^1.3.1"
   espressif/cjson:

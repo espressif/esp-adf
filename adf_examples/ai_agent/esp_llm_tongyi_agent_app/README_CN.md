@@ -77,7 +77,7 @@ esp_llm_tongyi_agent/
 │   ├── Kconfig.projbuild     应用 menuconfig 选项
 │   └── idf_component.yml
 ├── components/
-│   ├── tongyi_app_media/     板级设备、采集、播放器和 LCD 预览
+│   ├── tongyi_app_media/     板级设备、音频采集/播放（`tongyi_app_media.c`）与视觉子系统（`tongyi_vision.{h,c}`）
 │   └── gen_bmgr_codes/       由 esp_board_manager 生成的板级元数据
 ├── partitions.csv
 ├── sdkconfig.defaults
@@ -224,7 +224,7 @@ snap 镜头前面是什么
 
 产品形态就是这样：LCD 常显，`snap` 偶发上传一张 JPEG。更省的做法是相机直接出屏幕尺寸的 RGB565 并直接刷屏，JPEG 只在 `tongyi_app_media_capture_jpeg()` 里编一帧。
 
-Korvo-2 用的是 DVP 接口的 OV3660，在 320x240，也就是 ILI9341 屏的尺寸上，它的官方 mode 只有 JPEG；RGB565 只存在于 240x240 和 640x480，没有 320x240。Korvo-1 用的是 SC101IOT，它完全没有 JPEG mode，只输出 YUV422。两颗传感器都无法原生同时提供两种格式，而本例程不补自定义传感器表，因此 `vision_open()` 保留两路采集：
+Korvo-2 用的是 DVP 接口的 OV3660，在 320x240，也就是 ILI9341 屏的尺寸上，它的官方 mode 只有 JPEG；RGB565 只存在于 240x240 和 640x480，没有 320x240。Korvo-1 用的是 SC101IOT，它完全没有 JPEG mode，只输出 YUV422。两颗传感器都无法原生同时提供两种格式，而本例程不补自定义传感器表，因此 `tongyi_vision_create()` 保留两路采集：
 
 1. MJPEG，缓存给下一次 `snap`；在 OV3660 上是直出，在 SC101IOT 上由 YUV422 编码得到
 2. RGB565，写到 LCD；在 OV3660 上由 JPEG 解码得到，在 SC101IOT 上由 YUV422 转换得到
@@ -233,10 +233,10 @@ ESP32-S3 没有硬件 JPEG 解码器，因此 Korvo-2 上每一帧预览都要�
 
 ### 如果相机能输出和 LCD 同尺寸的 RGB，要改什么？
 
-只改 `tongyi_app_media.c`，不要动 `esp_cam_sensor`。
+只改 `tongyi_vision.c`，不要动 `esp_cam_sensor`。
 
 1. 在 `sdkconfig` 中打开传感器官方的 RGB565 或 RGB565_BE mode，并把 `TONGYI_VISION_CAMERA_WIDTH` 和 `TONGYI_VISION_CAMERA_HEIGHT` 设成这个 mode
-2. `vision_open()` 只开一路即可：屏幕尺寸的 `ESP_CAPTURE_FMT_ID_RGB565` 或 `ESP_CAPTURE_FMT_ID_RGB565_BE`。去掉 MJPEG 流、`vision_preview_task()` 中的 JPEG drain 以及 JPEG 缓存
+2. `tongyi_vision_create()` 只开一路即可：屏幕尺寸的 `ESP_CAPTURE_FMT_ID_RGB565` 或 `ESP_CAPTURE_FMT_ID_RGB565_BE`。去掉 MJPEG 流、`vision_preview_task()` 中的 JPEG drain 以及 JPEG 缓存
 3. 继续用 `esp_video_render_stream_write()` 写 RGB。字节序与 LCD 保持一致（Korvo-2 是 `RGB565_BE`），render 就不用再做颜色转换
 4. 在 `tongyi_app_media_capture_jpeg()` 中用 `esp_jpeg_enc` 以 `JPEG_PIXEL_FORMAT_RGB565_LE` 或 `RGB565_BE` 编码上一帧 RGB。`esp_video_enc` 的软件 MJPEG 编码器不接收 RGB565
 5. `esp_video_dec_register_default()` 只在采集仍需把 JPEG 转成 RGB 时才需要，纯 RGB 传感器可以去掉

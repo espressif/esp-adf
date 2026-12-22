@@ -1,5 +1,17 @@
 # Changelog
 
+## v1.0.0-beta3
+
+### Features
+
+- Added `disable_shared_downlink_cache` to disable the default shared `AUDIO_DN`/`VIDEO_DN` downlink cache and export independent caches
+- Added `audio_downlink_cache_size` and `video_downlink_cache_size` to `esp_llm_service_cfg_t` (0 keeps the 16 KB / 128 KB defaults)
+- Added `esp_llm_stream_info()` and `esp_llm_opus_packet_duration_us()` adapter helpers
+
+### Changes
+
+- Simplified media, audio AI, and MCP teardown paths
+
 ## v1.0.0-beta2
 
 ### Features

@@ -1,12 +1,5 @@
 menu "ESP LLM Tongyi"
 
-    config ESP_LLM_TONGYI_ENABLE
-        bool "Enable ESP LLM Tongyi adapter"
-        default y
-        depends on ESP_LLM_SERVICE_ENABLE
-        help
-            Build the Tongyi adapter as a sibling component for esp_llm_service.
-
     menu "Audio profile"
 
         config ESP_LLM_TONGYI_SAMPLE_RATE

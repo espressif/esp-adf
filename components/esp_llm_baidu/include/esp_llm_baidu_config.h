@@ -10,10 +10,6 @@
 #define ESP_LLM_BAIDU_DEFAULT_WORKFLOW              "VoiceChat"
 #define ESP_LLM_BAIDU_DEFAULT_LANG                  "zh"
 #define ESP_LLM_BAIDU_DEFAULT_LLM                   "ernie-4.0"
-/** @brief  SDK rtc_ac / AudioOutcodecType for the PCM preset (G.722 inside Baidu lib) */
-#define ESP_LLM_BAIDU_DEFAULT_AUDIO_OUT_CODEC       "g722"
-/** @brief  SDK AudioIncodecType for the PCM preset (send_audio payload) */
-#define ESP_LLM_BAIDU_DEFAULT_AUDIO_IN_CODEC        "pcm"
 #define ESP_LLM_BAIDU_DEFAULT_CER                   "./a.cer"
 #define ESP_LLM_BAIDU_DEFAULT_VISION_MODEL_TYPE     "2"
 #define ESP_LLM_BAIDU_DEFAULT_DFDA                  "false"
@@ -46,40 +42,34 @@
     "\\\"screen_width\\\": \\\"%d\\\","                                                      \
     "\\\"screen_height\\\": \\\"%d\\\""
 
+/** @brief  Engine JSON wrapper shared by G722/PCM and Opus downlink presets */
+#define ESP_LLM_BAIDU_ENGINE_CONFIG_TPL(extra_fields) \
+    "{"                                               \
+    "\"app_id\": \"%s\", "                            \
+    "\"config\": \"{"                                 \
+    "\\\"llm\\\": \\\"%s\\\", "                       \
+    "\\\"llm_token\\\": \\\"no\\\", "                 \
+    "\\\"rtc_ac\\\": \\\"%s\\\", "                    \
+    extra_fields                                      \
+    ESP_LLM_BAIDU_ENGINE_CONFIG_COMMON                \
+    "}\", "                                           \
+    "\"quick_start\": true"                           \
+    "}"
+
 /**
  * @brief  Engine JSON for G722 / PCM downlink (no aopt)
  *
  * Args: app_id, llm, rtc_ac, lang, enable_visual, dfda, screen_width, screen_height
  */
-#define ESP_LLM_BAIDU_ENGINE_CONFIG_FORMAT \
-    "{"                                    \
-    "\"app_id\": \"%s\", "                 \
-    "\"config\": \"{"                      \
-    "\\\"llm\\\": \\\"%s\\\", "            \
-    "\\\"llm_token\\\": \\\"no\\\", "      \
-    "\\\"rtc_ac\\\": \\\"%s\\\", "         \
-    ESP_LLM_BAIDU_ENGINE_CONFIG_COMMON     \
-    "}\", "                                \
-    "\"quick_start\": true"                \
-    "}"
+#define ESP_LLM_BAIDU_ENGINE_CONFIG_FORMAT  ESP_LLM_BAIDU_ENGINE_CONFIG_TPL("")
 
 /**
  * @brief  Engine JSON for Opus downlink (includes aopt frame duration)
  *
  * Args: app_id, llm, rtc_ac, lang, enable_visual, dfda, screen_width, screen_height
  */
-#define ESP_LLM_BAIDU_ENGINE_CONFIG_FORMAT_OPUS             \
-    "{"                                                     \
-    "\"app_id\": \"%s\", "                                  \
-    "\"config\": \"{"                                       \
-    "\\\"llm\\\": \\\"%s\\\", "                             \
-    "\\\"llm_token\\\": \\\"no\\\", "                       \
-    "\\\"rtc_ac\\\": \\\"%s\\\", "                          \
-    "\\\"aopt\\\": \\\"" ESP_LLM_BAIDU_DEFAULT_AOPT "\\\"," \
-    ESP_LLM_BAIDU_ENGINE_CONFIG_COMMON                      \
-    "}\", "                                                 \
-    "\"quick_start\": true"                                 \
-    "}"
+#define ESP_LLM_BAIDU_ENGINE_CONFIG_FORMAT_OPUS \
+    ESP_LLM_BAIDU_ENGINE_CONFIG_TPL("\\\"aopt\\\": \\\"" ESP_LLM_BAIDU_DEFAULT_AOPT "\\\",")
 
 /** @brief  Vision prompt update command template (prefix, model_type, prompt) */
 #define ESP_LLM_BAIDU_VISION_PROMPT_CMD \

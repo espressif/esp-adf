@@ -91,6 +91,7 @@ esp_err_t tongyi_app_media_get_audio_capture(tongyi_app_media_t *media,
  *       - ESP_OK                 On success
  *       - ESP_ERR_INVALID_ARG    If an argument is NULL
  *       - ESP_ERR_INVALID_STATE  If the camera is not running
+ *       - ESP_ERR_TIMEOUT        If no cached JPEG frame arrived before timeout
  *       - ESP_ERR_NO_MEM         If the copy buffer cannot be allocated
  *       - ESP_ERR_NOT_SUPPORTED  If the example was built without vision mode
  */

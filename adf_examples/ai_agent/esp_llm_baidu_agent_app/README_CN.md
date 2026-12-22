@@ -5,7 +5,7 @@
 
 ## 例程简介
 
-> **定位说明**：本例程是基于 `esp_llm_baidu` 的 **百度 RTC 智能体**示例，默认支持双工语音，并可按场景启用 **相机识图、云端文生图、本地 LCD 预览**。若只需纯语音，请在 menuconfig 中将 **Agent scene** 设为 **Voice chat**。板级无相机或 LCD 时，视觉相关能力会自动跳过，语音仍可运行。
+> **定位说明**：本例程是基于 `esp_llm_baidu` 的 **百度 RTC 智能体**示例，默认支持双工语音，并可按场景启用 **相机识图与云端文生图**。若只需纯语音，请在 menuconfig 中将 **Agent scene** 设为 **Voice chat**。板级无相机或 LCD 时，视觉相关能力会自动跳过，语音仍可运行。
 
 - 通过百度 RTC 接入智能体平台，完成语音对讲；图像理解 / 文生图 / 多模态由 **Agent scene** 选择。
 - 板级音频、显示与摄像头由 `esp_board_manager` 按设备名惰性初始化；创建媒体图前会用 `esp_board_manager_check_name()` 探测相机/LCD，缺失则跳过视觉路径并继续语音。
@@ -22,7 +22,6 @@
 | 语音对话 | 与智能体工作流进行双工语音交流 | `Agent scene` 选为语音对话 | 开 |
 | 视觉理解 | 上传相机图像，让智能体就画面作答 | `Agent scene` 选为图像理解或多模态 | 关 |
 | 图像生成 | 把智能体生成的图像绘制到 LCD 上 | `Agent scene` 选为图像生成或多模态 | 关 |
-| 本地相机预览 | 相机场景运行时，在 LCD 一角显示相机画面 | `Local LCD camera preview` | 相机场景下开 |
 | 唤醒词 | 播放提示音、取消当前回复，并通知智能体开始收音 | `Enable WakeNet wake-up` | 关 |
 | 语音打断 | 说话即可打断正在回复的智能体 | `ESP LLM Baidu` 的服务端语音打断 | 开，等级 80 |
 | 语音调音量 | 智能体通过 `adjust_volume` FunctionCall 修改播放音量 | 始终编译在内 | 开 |
@@ -33,7 +32,7 @@
 - 由百度智能体工作流驱动的语音助手音箱
 - 带屏设备，就相机看到的画面向智能体提问
 - 带屏设备，显示智能体生成的图像
-- 多模态设备，同时具备相机上行、生成图像和本地预览
+- 多模态设备，同时具备相机上行与生成图像
 
 ### 媒体能力
 
@@ -44,13 +43,12 @@
 | 视频上行 | 图像理解和多模态场景下启用；相机 JPEG 走 `VIDEO_UP` |
 | 视频下行 | 图像生成和多模态场景下启用；智能体图像经 `VIDEO_DN` 送到 LCD 播放器 |
 | 相机 | `BAIDU_CAMERA_WIDTH/HEIGHT/FPS`，默认 320x240 @ 10 fps，ESP32-S31 上为 640x480 @ 15 fps，与 LCD 尺寸无关 |
-| LCD 预览 | 画中画显示在 LCD 右下角，距两边各 8 px；RGB565，分辨率为相机的一半，即默认 160x120，帧率 5 fps |
 | 音频前端 | AEC 和 VAD 始终开启；NS 默认关闭（`BAIDU_AUDIO_NS`） |
 | 唤醒词 | WakeNet，默认关闭，由 `BAIDU_AUDIO_WN` 开启，提示音 MP3 存放于 SPIFFS |
 | 上行门控 | 无；即使开启 WakeNet，音频上行也保持打开 |
-| 播放器流 | stream 0 承载智能体 TTS，stream 1 混合 HTTP 或文件 URL，stream 2 播放唤醒提示音 |
+| 播放器流 | stream 0 承载智能体 TTS，stream 1 混合 HTTP 或文件 URL，stream 2 播放唤醒提示音；仅在启用视频下行与 LCD 输出时增加 stream 3 独立承载智能体图像（`VIDEO_DN`） |
 
-上面哪些视频项生效取决于场景，LCD 归谁所有也随场景变化。三条通路以及它们如何共用屏幕，详见[视频通路](#视频通路)。
+上面哪些视频项生效取决于所选场景。两条视频通路详见[视频通路](#视频通路)。
 
 ### 智能体场景
 
@@ -59,27 +57,24 @@
 | 场景 | Kconfig | `VIDEO_UP` | `VIDEO_DN` | LCD 上显示什么 |
 | --- | --- | --- | --- | --- |
 | 语音对话 | `BAIDU_APP_SCENE_VOICE_CHAT` | 关 | 关 | 不显示，也不创建显示屏 |
-| 图像理解 | `BAIDU_APP_SCENE_IMAGE_UNDERSTANDING` | 开 | 关 | 相机预览；关闭预览时则什么都不显示 |
+| 图像理解 | `BAIDU_APP_SCENE_IMAGE_UNDERSTANDING` | 开 | 关 | 不显示；无屏运行 |
 | 图像生成 | `BAIDU_APP_SCENE_IMAGE_GENERATION` | 关 | 开 | 智能体生成的图像 |
-| 多模态 | `BAIDU_APP_SCENE_MULTI_MODAL` | 开 | 开 | 智能体图像，上面叠加相机预览 |
+| 多模态 | `BAIDU_APP_SCENE_MULTI_MODAL` | 开 | 开 | 智能体生成的图像 |
 
 语音对话是默认场景，不需要相机或显示屏。在两个相机场景下，`Vision uplink mode` 用于选择是在云端请求视觉时上传一张 JPEG（`BAIDU_VISION_MODE_IMAGE`），还是发送每一帧采集画面（`BAIDU_VISION_MODE_STREAM`）。
 
 ### 视频通路
 
-本例程的视频行为是四个 AI 智能体例程中最丰富的：在一个场景里 LCD 归相机，在另一个场景里 LCD 归智能体。其中涉及三条相互独立的通路：
+其中涉及两条相互独立的视频通路：
 
 | 通路 | 方向 | 传输方式 | 生效场景 |
 | --- | --- | --- | --- |
 | 相机上行 | 相机到云端 | 采集流 0，按配置的相机尺寸输出 JPEG，连接到 `VIDEO_UP` | 图像理解、多模态 |
 | 智能体图像 | 云端到 LCD | `VIDEO_DN`，由视频播放器绘制 | 图像生成、多模态 |
-| 本地预览 | 相机到 LCD | 采集流 1，RGB565，直接绘制，不发往任何地方 | 开启预览的相机场景 |
 
-只有当需要往屏幕上绘制内容时才会创建显示设备，也就是智能体图像或本地预览生效时。其余情况下例程只构建纯音频播放器，完全不碰 LCD；因此图像理解场景在关闭预览时虽然用到相机，却是无屏运行的。
+只有当启用 `VIDEO_DN`（图像生成或多模态场景）时才会创建显示设备。其余情况下例程只构建纯音频播放器，完全不碰 LCD；因此图像理解场景虽然用到相机，却是无屏运行的。
 
-多模态场景下两条通路同时绘制。智能体图像作为底层，相机预览以画中画形式叠加在其上，z-order 为 1。此时屏幕刷新率跟随智能体图像流，默认 3 fps，而不是预览的 5 fps。
-
-两路下行共用一条 link。例程只把 `AUDIO_DN` 连到播放器，因为 LLM 服务为音频和视频下行导出的是同一个共享 provider，智能体图像经这同一条 link 到达，不需要再调用一次 link。
+在图像生成和多模态场景下，例程开启 `disable_shared_downlink_cache`，将 `AUDIO_DN` 独立 link 到播放器 stream 0（TTS），将 `VIDEO_DN` 独立 link 到播放器 stream 3（智能体图像），使音视频下行各自拥有独立的播放生命周期。
 
 ### 文件结构
 
@@ -94,7 +89,7 @@ esp_llm_baidu_agent_app/
 │   ├── Kconfig.projbuild     应用 menuconfig 选项
 │   └── idf_component.yml
 ├── components/
-│   └── baidu_app_media/      板级设备、采集、播放器和 LCD 预览
+│   └── baidu_app_media/      板级设备、采集与音视频播放器
 ├── spiffs/
 │   └── lai_lo.mp3            从 spiffs_data 分区播放的唤醒提示音
 ├── partitions.csv
@@ -108,25 +103,22 @@ esp_llm_baidu_agent_app/
 
 ### 代码结构
 
-`components/baidu_app_media/baidu_app_media.c` 负责把所选场景转换成一张媒体图。对外公开 API 仅提供 audio capture 与 player 的 getter；video 上行、生成图下行和本地预览在 `baidu_app_media_start()` 内完成 link，应用层无需持有 video 句柄。该文件顶部的编译期开关决定了整张图的形态：
+`components/baidu_app_media/baidu_app_media.c` 负责把所选场景转换成一张媒体图。对外公开 API 仅提供 audio capture 与 player 的 getter；video 上行和生成图下行在 `baidu_app_media_start()` 内完成 link，应用层无需持有 video 句柄。该文件顶部的编译期开关决定了整张图的形态：
 
 | 开关 | 含义 |
 | --- | --- |
 | `BAIDU_APP_MEDIA_CAMERA` | 存在相机采集；由图像理解和多模态场景置位 |
 | `BAIDU_APP_MEDIA_VIDEO_DN` | 需要接收智能体图像；由图像生成和多模态场景置位 |
-| `BAIDU_APP_MEDIA_PREVIEW` | 开启本地预览；跟随 `BAIDU_VIDEO_PREVIEW` |
-| `BAIDU_APP_MEDIA_LCD` | 上面两者任一需要屏幕，于是播放器按视频播放器构建 |
+| `BAIDU_APP_MEDIA_LCD` | 跟随 `BAIDU_APP_MEDIA_VIDEO_DN`，于是播放器按视频播放器构建 |
 
 按执行顺序，建议优先阅读下面这些函数：
 
 | 函数 | 职责 |
 | --- | --- |
-| `create_video_capture()` | 打开采集流 0 用于 JPEG 上行，采集流 1 用于 RGB565 预览 |
+| `create_video_capture()` | 打开采集流 0 用于 JPEG 上行 |
 | `create_video_player()` | 构建挂有显示设备的播放器，`BAIDU_APP_MEDIA_LCD` 置位时使用 |
 | `create_audio_player()` | 构建纯音频播放器，不需要屏幕时使用 |
-| `create_preview_stream()` | 借用播放器的 render，打开预览流，并计算画中画矩形 |
-| `preview_task()` | 从采集流 1 取帧，并直接写入预览 render 流 |
-| `link_services()` | 把音频上行、相机上行和共享下行连接到播放器 |
+| `link_services()` | 把音频上行、相机上行、音频下行和可选视频下行连接到播放器 |
 
 `main/app_agent.c` 是另一半：它把场景映射到 `cfg.service.streams[]`，构建音频功能掩码，并处理智能体事件，包括唤醒流程和 `adjust_volume` FunctionCall。
 
@@ -191,8 +183,7 @@ idf.py menuconfig
 - `Agent scene`：语音对话、图像理解、图像生成或多模态
 - `Vision uplink mode`：按需抓拍或连续发帧；仅在相机场景下显示
 - `Camera JPEG width` / `height` / `Camera capture FPS`：仅相机场景，尺寸必须匹配一个 esp-video JPEG 传感器 mode
-- `Local LCD camera preview`：在 LCD 上绘制第二路 RGB565 流；这是本地预览，不是 `VIDEO_DN`
-- `Audio front-end features`：只暴露 `Enable WakeNet wake-up`，因为 AEC、NS、VAD 始终开启
+- `Audio front-end features`：提供 `Enable WebRTC noise suppression` 与 `Enable WakeNet wake-up`（AEC 和 VAD 始终开启）
 - `Audio output volume`：0 到 100，默认 80
 - `Wi-Fi`：SSID、密码和连接超时（毫秒）
 - `Run time before clean shutdown`：0 表示 `app_main` 启动后即返回并让智能体继续运行；非零值会走完整的停止、断开和销毁流程
@@ -223,7 +214,7 @@ idf.py -p PORT flash monitor
 2. 入会成功后日志会提示百度智能体就绪
 3. 语音对话场景下可随时说话，由智能体工作流判断一次提问何时结束
 4. 开启 WakeNet 后，唤醒词会在播放器 stream 2 播放 `lai_lo.mp3`，取消当前回复，并发送 `[B]:[BEGIN]:0` 让智能体开始收音。麦克风不会被静音，因此唤醒词之前的语音同样会上云
-5. 图像理解和多模态场景下，相机数据送入 `VIDEO_UP`；开启本地预览时 LCD 同时显示画面
+5. 图像理解和多模态场景下，相机数据送入 `VIDEO_UP`
 6. 图像生成和多模态场景下，智能体生成的图像经 `VIDEO_DN` 到达并由视频播放器绘制
 7. `adjust_volume` FunctionCall 会修改播放音量，再通过 `esp_llm_baidu_send_text_to_tts()` 语音确认
 8. 后端 `AUDIO_PLAYER_START` 和 `AUDIO_PLAYER_STOP` 事件在播放器 stream 1 上播放和停止 HTTP 音乐 URL
@@ -253,7 +244,7 @@ idf.py -p PORT flash monitor
 
 ### 应用放不进 Flash
 
-`factory` 分区为 6 MB。同时启用多个场景并打开 WakeNet 会让镜像变大；关闭本地预览或用不到的场景可以腾出空间。
+`factory` 分区为 6 MB。同时启用多个场景并打开 WakeNet 会让镜像变大；关闭用不到的场景可以腾出空间。
 
 ## 技术支持
 

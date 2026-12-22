@@ -1,12 +1,5 @@
 menu "ESP LLM Baidu"
 
-    config ESP_LLM_BAIDU_ENABLE
-        bool "Enable ESP LLM Baidu adapter"
-        default y
-        depends on ESP_LLM_SERVICE_ENABLE
-        help
-            Build the Baidu RTC adapter as a sibling component for esp_llm_service.
-
     menu "Agent audio profile"
 
         choice ESP_LLM_BAIDU_AGENT_AUDIO_CODEC

@@ -587,27 +587,6 @@ esp_err_t esp_tongyi_send_image(esp_tongyi_handle_t handle,
                                 const esp_tongyi_image_req_t *req);
 
 /**
- * @brief  Send a caller-built continue-task payload JSON object
- *
- *         @p payload_json must be a JSON object string. The caller retains it
- *         for the duration of the call. The SDK parses a copy internally.
- *
- * @note  This function is not ISR-safe. Do not call it from the event callback.
- *
- * @param[in]  handle        Session handle returned by #esp_tongyi_create()
- * @param[in]  payload_json  JSON object string; caller retains ownership
- *
- * @return
- *       - ESP_OK                 On success
- *       - ESP_ERR_INVALID_ARG    If @p handle is NULL or @p payload_json is empty
- *       - ESP_ERR_INVALID_STATE  If the session is not READY
- *       - ESP_ERR_NO_MEM         If the JSON cannot be built
- *       - Others                 Error returned by WebSocket send
- */
-esp_err_t esp_tongyi_send_payload_json(esp_tongyi_handle_t handle,
-                                       const char *payload_json);
-
-/**
  * @brief  Copy the current task ID into a caller buffer
  *
  * @note  This function is not ISR-safe.

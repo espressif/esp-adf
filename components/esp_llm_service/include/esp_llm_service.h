@@ -57,7 +57,7 @@ typedef struct {
  *         the same cfg. audio_ai_cfg.capture is borrowed only to attach AFE
  *         features. downlink_cb is an optional best-effort tap when a player
  *         is linked: the service still writes linked player-route frames to
- *         the shared provider, and callback errors are logged without failing
+ *         the downlink provider(s), and callback errors are logged without failing
  *         player delivery. Filter by
  *         frame->type. Frame payload is valid only during the callback.
  *         downlink_cb runs synchronously on the adapter/SDK callback thread
@@ -73,11 +73,14 @@ typedef struct {
  *         ESP_LLM_EVENT_ERROR and end that uplink.
  */
 typedef struct esp_llm_service_cfg {
-    const char                   *name;                                 /*!< NULL to use adapter name */
-    esp_llm_stream_cfg_t          streams[ESP_LLM_MEDIA_STREAM_COUNT];  /*!< Per-stream enable and format */
-    esp_llm_audio_ai_cfg_t        audio_ai_cfg;                         /*!< Optional AFE policy and borrowed capture */
-    esp_llm_downlink_frame_cb_t   downlink_cb;                          /*!< Optional audio and video downlink tap */
-    void                         *downlink_cb_ctx;                      /*!< Context passed to downlink_cb */
+    const char                  *name;                                 /*!< NULL to use adapter name */
+    esp_llm_stream_cfg_t         streams[ESP_LLM_MEDIA_STREAM_COUNT];  /*!< Per-stream enable and format */
+    esp_llm_audio_ai_cfg_t       audio_ai_cfg;                         /*!< Optional AFE policy and borrowed capture */
+    esp_llm_downlink_frame_cb_t  downlink_cb;                          /*!< Optional audio and video downlink tap */
+    void                        *downlink_cb_ctx;                      /*!< Context passed to downlink_cb */
+    bool                         disable_shared_downlink_cache;       /*!< Disable the default shared AUDIO_DN/VIDEO_DN downlink cache so each stream exports an independent cache */
+    uint32_t                     audio_downlink_cache_size;            /*!< Audio downlink track-manager cache size in bytes; 0 uses default (16 KB) */
+    uint32_t                     video_downlink_cache_size;            /*!< Video downlink track-manager cache size in bytes; 0 uses default (128 KB) */
 } esp_llm_service_cfg_t;
 
 /**
@@ -129,8 +132,12 @@ esp_err_t esp_llm_service_create(const esp_llm_adapter_desc_t *adapter,
  * @brief  Destroy an LLM service instance
  *
  * @note  Stops the instance if active and releases the adapter via
- *         esp_media_service_deinit(). On success, *service is set to NULL.
- *         On failure the handle is retained for retry.
+ *         esp_media_service_deinit(). Callers must stop and unlink all
+ *         downlink sinks (for example, esp_player_service) before destroying
+ *         the LLM so no sink accesses an exported provider after teardown.
+ *         On success, *service is set to NULL. If an uplink task is still
+ *         running, audio AI detach fails, an active call does not drain, or
+ *         adapter destroy fails, *service is retained for retry.
  *
  * @param[in,out]  service  Pointer to a handle from esp_llm_service_create()
  *
@@ -257,7 +264,7 @@ esp_err_t esp_llm_service_set_wakeup_cancel_response(esp_llm_service_t *service,
 /**
  * @brief  Set the downlink track-manager cache size for one media type
  *
- * @note  Must run while the service is INITIALIZED (stopped), and before the
+ * @note  Must run while the service is INITIALIZED (stopped), and before any
  *         downlink provider is exported (`esp_media_service_link()` /
  *         get_provider). cache_size 0 restores the default (16 KB audio,
  *         128 KB video).
@@ -269,7 +276,7 @@ esp_err_t esp_llm_service_set_wakeup_cancel_response(esp_llm_service_t *service,
  * @return
  *       - ESP_OK                 On success
  *       - ESP_ERR_INVALID_ARG    If service is NULL or type is not audio/video
- *       - ESP_ERR_INVALID_STATE  If the service is not INITIALIZED or the provider was exported
+ *       - ESP_ERR_INVALID_STATE  If the service is not INITIALIZED or any downlink provider was exported
  *       - Others                 Error returned while rebuilding the downlink; the
  *                                previous cache size is restored and the downlink
  *                                is rebuilt with it

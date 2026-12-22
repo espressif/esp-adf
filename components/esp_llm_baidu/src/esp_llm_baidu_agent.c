@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: LicenseRef-Espressif-Modified-MIT
  */
 
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -43,18 +44,10 @@ static int vision_mode_to_sdk(esp_llm_baidu_vision_mode_t mode)
 
 static int effective_vision_sdk_mode(const esp_llm_baidu_ctx_t *ctx)
 {
-    if (ctx == NULL || ctx->cfg.agent.scene.scene_type == ESP_LLM_BAIDU_SCENE_VOICE_CHAT) {
+    if (ctx->cfg.agent.scene.scene_type == ESP_LLM_BAIDU_SCENE_VOICE_CHAT) {
         return -1;
     }
     return vision_mode_to_sdk(ctx->cfg.vision.vision_mode);
-}
-
-static int effective_vision_expire_sec(const esp_llm_baidu_ctx_t *ctx)
-{
-    if (ctx == NULL || effective_vision_sdk_mode(ctx) < 0) {
-        return 0;
-    }
-    return ctx->cfg.vision.vision_expire_sec;
 }
 
 static Region region_to_sdk(esp_llm_baidu_region_t region)
@@ -77,9 +70,7 @@ static Region region_to_sdk(esp_llm_baidu_region_t region)
 
 static void send_agent_event(esp_llm_baidu_ctx_t *ctx, const char *event)
 {
-    if (ctx == NULL || event == NULL || !baidu_engine_lock(ctx)) {
-        return;
-    }
+    baidu_engine_lock(ctx);
     if (ctx->engine != NULL) {
         baidu_chat_agent_engine_send_event_to_agent(ctx->engine, event);
     }
@@ -88,9 +79,6 @@ static void send_agent_event(esp_llm_baidu_ctx_t *ctx, const char *event)
 
 static bool json_token_is_safe(const char *value)
 {
-    /* Values spliced into the engine JSON templates are identifiers (app id, model,
-       language, dfda). Quotes, backslashes and control characters would break the
-       nested JSON or inject fields, so they are rejected instead of escaped. */
     for (const unsigned char *p = (const unsigned char *)value; p != NULL && *p != '\0'; p++) {
         if (*p == '"' || *p == '\\' || *p < 0x20) {
             return false;
@@ -99,19 +87,8 @@ static bool json_token_is_safe(const char *value)
     return true;
 }
 
-static bool is_hex_digit(unsigned char c)
-{
-    return (c >= '0' && c <= '9') ||
-           (c >= 'a' && c <= 'f') ||
-           (c >= 'A' && c <= 'F');
-}
-
 static bool vision_prompt_is_safe(const char *prompt)
 {
-    /* The prompt keeps its pre-escaped convention (the built-in prompt carries
-       escaped newlines), so it is validated rather than re-escaped: no raw control
-       characters, no unescaped quotes, and only valid JSON escape sequences
-       (\", \\, \/, \b, \f, \n, \r, \t, \uXXXX). */
     if (prompt == NULL) {
         return true;
     }
@@ -134,7 +111,7 @@ static bool vision_prompt_is_safe(const char *prompt)
                     break;
                 case 'u':
                     for (int k = 0; k < 4; k++) {
-                        if (!is_hex_digit(p[++i])) {
+                        if (!isxdigit(p[++i])) {
                             return false;
                         }
                     }
@@ -190,24 +167,10 @@ static esp_err_t check_vision_prompt_cfg(const esp_llm_baidu_ctx_t *ctx)
 
 static esp_err_t update_vision_prompt(esp_llm_baidu_ctx_t *ctx, const char *prompt)
 {
-    if (ctx == NULL || ctx->query_text == NULL) {
-        return ESP_ERR_INVALID_STATE;
-    }
-
-    const char *cmd = ctx->cfg.agent.prompt.vision_prompt_cmd != NULL ? ctx->cfg.agent.prompt.vision_prompt_cmd : ESP_LLM_BAIDU_VISION_PROMPT_CMD;
-    const char *model = ctx->cfg.agent.prompt.vision_model_type != NULL ? ctx->cfg.agent.prompt.vision_model_type : ESP_LLM_BAIDU_DEFAULT_VISION_MODEL_TYPE;
+    const char *cmd = baidu_str_or(ctx->cfg.agent.prompt.vision_prompt_cmd, ESP_LLM_BAIDU_VISION_PROMPT_CMD);
+    const char *model = baidu_str_or(ctx->cfg.agent.prompt.vision_model_type, ESP_LLM_BAIDU_DEFAULT_VISION_MODEL_TYPE);
     const char *prompt_str = prompt != NULL ? prompt : "";
-    esp_err_t check = check_vision_prompt_cfg(ctx);
-    if (check != ESP_OK) {
-        return check;
-    }
-    if (!vision_prompt_is_safe(prompt_str)) {
-        ESP_LOGE(TAG, "Vision prompt: prompt contains an unescaped quote, trailing backslash, or control character");
-        return ESP_ERR_INVALID_ARG;
-    }
 
-    /* cmd is either the built-in template or a user template checked by
-       vision_cmd_is_valid() to take exactly three strings. */
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wformat-nonliteral"
     int written = snprintf(ctx->query_text, (size_t)ctx->cfg.agent.prompt.query_buf_size, cmd,
@@ -220,79 +183,54 @@ static esp_err_t update_vision_prompt(esp_llm_baidu_ctx_t *ctx, const char *prom
     return ESP_OK;
 }
 
+static esp_err_t update_visual_mode(esp_llm_baidu_ctx_t *ctx, int sdk_mode, int expire_sec)
+{
+    esp_err_t ret = ESP_ERR_INVALID_STATE;
+    baidu_engine_lock(ctx);
+    if (ctx->engine != NULL) {
+        baidu_chat_agent_engine_update_visual_mode(ctx->engine, sdk_mode, expire_sec);
+        ret = ESP_OK;
+    }
+    baidu_engine_unlock(ctx);
+    return ret;
+}
+
 static esp_err_t setup_scene(esp_llm_baidu_ctx_t *ctx)
 {
-    if (ctx == NULL || ctx->engine == NULL) {
-        return ESP_ERR_INVALID_STATE;
-    }
-
-    const esp_llm_baidu_resolved_scene_t *scene = &ctx->resolved_scene;
     int sdk_mode = effective_vision_sdk_mode(ctx);
-    int expire_sec = effective_vision_expire_sec(ctx);
+    int expire_sec = sdk_mode < 0 ? 0 : ctx->cfg.vision.vision_expire_sec;
+    esp_err_t ret;
 
     switch (ctx->cfg.agent.scene.scene_type) {
         case ESP_LLM_BAIDU_SCENE_IMAGE_UNDERSTANDING: {
-            const char *prompt = ctx->cfg.agent.prompt.vision_prompt != NULL ?
-                                 ctx->cfg.agent.prompt.vision_prompt : ESP_LLM_BAIDU_OBJECT_VISION_PROMPT;
-            esp_err_t ret = update_vision_prompt(ctx, prompt);
+            const char *prompt = baidu_str_or(ctx->cfg.agent.prompt.vision_prompt,
+                                              ESP_LLM_BAIDU_OBJECT_VISION_PROMPT);
+            ret = update_vision_prompt(ctx, prompt);
             if (ret != ESP_OK) {
                 ESP_LOGE(TAG, "Scene setup failed: vision prompt update returned %s", esp_err_to_name(ret));
                 return ret;
             }
             send_agent_event(ctx, AGENT_EVENT_DISABLE_MEDIA_GENERATE);
-            if (!baidu_engine_lock(ctx)) {
-                return ESP_ERR_INVALID_STATE;
-            }
-            if (ctx->engine == NULL) {
-                baidu_engine_unlock(ctx);
-                return ESP_ERR_INVALID_STATE;
-            }
-            baidu_chat_agent_engine_update_visual_mode(ctx->engine, sdk_mode, expire_sec);
-            baidu_engine_unlock(ctx);
-            break;
+            return update_visual_mode(ctx, sdk_mode, expire_sec);
         }
         case ESP_LLM_BAIDU_SCENE_IMAGE_GENERATION:
-            if (!baidu_engine_lock(ctx)) {
-                return ESP_ERR_INVALID_STATE;
+            ret = update_visual_mode(ctx, sdk_mode, expire_sec);
+            if (ret == ESP_OK) {
+                send_agent_event(ctx, AGENT_EVENT_ENABLE_MEDIA_GENERATE);
+                ESP_LOGI(TAG, "[SCENE] Image generation: ENABLE_MEDIA_GENERATE");
             }
-            if (ctx->engine == NULL) {
-                baidu_engine_unlock(ctx);
-                return ESP_ERR_INVALID_STATE;
-            }
-            baidu_chat_agent_engine_update_visual_mode(ctx->engine, sdk_mode, expire_sec);
-            baidu_engine_unlock(ctx);
-            send_agent_event(ctx, AGENT_EVENT_ENABLE_MEDIA_GENERATE);
-            ESP_LOGI(TAG, "[SCENE] Image generation: ENABLE_MEDIA_GENERATE");
-            break;
+            return ret;
         case ESP_LLM_BAIDU_SCENE_MULTI_MODAL:
-            if (!baidu_engine_lock(ctx)) {
-                return ESP_ERR_INVALID_STATE;
-            }
-            if (ctx->engine == NULL) {
-                baidu_engine_unlock(ctx);
-                return ESP_ERR_INVALID_STATE;
-            }
-            baidu_chat_agent_engine_update_visual_mode(ctx->engine, sdk_mode, expire_sec);
-            baidu_engine_unlock(ctx);
-            if (scene->enable_image_generate) {
+            ret = update_visual_mode(ctx, sdk_mode, expire_sec);
+            if (ret == ESP_OK && ctx->resolved_scene.enable_image_generate) {
                 send_agent_event(ctx, AGENT_EVENT_ENABLE_MEDIA_GENERATE);
             }
-            break;
+            return ret;
         case ESP_LLM_BAIDU_SCENE_VOICE_CHAT:
         default:
             send_agent_event(ctx, AGENT_EVENT_DISABLE_MEDIA_GENERATE);
-            if (!baidu_engine_lock(ctx)) {
-                return ESP_ERR_INVALID_STATE;
-            }
-            if (ctx->engine == NULL) {
-                baidu_engine_unlock(ctx);
-                return ESP_ERR_INVALID_STATE;
-            }
-            baidu_chat_agent_engine_update_visual_mode(ctx->engine, sdk_mode, expire_sec);
-            baidu_engine_unlock(ctx);
-            break;
+            return update_visual_mode(ctx, sdk_mode, expire_sec);
     }
-    return ESP_OK;
 }
 
 #define BAIDU_ENGINE_CONFIG_UNSAFE  (-2)
@@ -308,16 +246,17 @@ static int build_engine_config(char *buf, size_t buf_size, const esp_llm_baidu_c
 
     int width = ESP_LLM_BAIDU_DEFAULT_VIDEO_WIDTH;
     int height = ESP_LLM_BAIDU_DEFAULT_VIDEO_HEIGHT;
-    if (baidu_stream_on(&ctx->cfg, ESP_LLM_MEDIA_STREAM_VIDEO_UP)) {
-        width = (int)baidu_stream_info(&ctx->cfg, ESP_LLM_MEDIA_STREAM_VIDEO_UP)->info.video.width;
-        height = (int)baidu_stream_info(&ctx->cfg, ESP_LLM_MEDIA_STREAM_VIDEO_UP)->info.video.height;
-    } else if (baidu_stream_on(&ctx->cfg, ESP_LLM_MEDIA_STREAM_VIDEO_DN)) {
-        width = (int)baidu_stream_info(&ctx->cfg, ESP_LLM_MEDIA_STREAM_VIDEO_DN)->info.video.width;
-        height = (int)baidu_stream_info(&ctx->cfg, ESP_LLM_MEDIA_STREAM_VIDEO_DN)->info.video.height;
+    const esp_media_track_info_t *v_info = esp_llm_stream_info(&ctx->cfg.service, ESP_LLM_MEDIA_STREAM_VIDEO_UP);
+    if (v_info == NULL) {
+        v_info = esp_llm_stream_info(&ctx->cfg.service, ESP_LLM_MEDIA_STREAM_VIDEO_DN);
+    }
+    if (v_info != NULL) {
+        width = (int)v_info->info.video.width;
+        height = (int)v_info->info.video.height;
     }
     const char *rtc_ac = baidu_agent_sdk_rtc_ac(&ctx->cfg);
-    const char *fmt = baidu_rtc_ac_is_opus(rtc_ac) ? ESP_LLM_BAIDU_ENGINE_CONFIG_FORMAT_OPUS
-                                                    : ESP_LLM_BAIDU_ENGINE_CONFIG_FORMAT;
+    const char *fmt = strcmp(rtc_ac, ESP_LLM_BAIDU_CODEC_OPUS) == 0 ?
+                      ESP_LLM_BAIDU_ENGINE_CONFIG_FORMAT_OPUS : ESP_LLM_BAIDU_ENGINE_CONFIG_FORMAT;
 
     const char *tokens[] = {
         baidu_str_or(acc->app_id, ""), baidu_str_or(acc->llm, ESP_LLM_BAIDU_DEFAULT_LLM), rtc_ac,
@@ -330,17 +269,11 @@ static int build_engine_config(char *buf, size_t buf_size, const esp_llm_baidu_c
         }
     }
 
-    /* fmt is one of the two literal templates selected above. */
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wformat-nonliteral"
     return snprintf(buf, buf_size, fmt,
-                    baidu_str_or(acc->app_id, ""),
-                    baidu_str_or(acc->llm, ESP_LLM_BAIDU_DEFAULT_LLM),
-                    rtc_ac,
-                    baidu_str_or(acc->lang, ESP_LLM_BAIDU_DEFAULT_LANG),
-                    enable_visual ? "true" : "false",
-                    baidu_str_or(eng->dfda, ESP_LLM_BAIDU_DEFAULT_DFDA),
-                    width, height);
+                    tokens[0], tokens[1], tokens[2], tokens[3],
+                    enable_visual ? "true" : "false", tokens[4], width, height);
 #pragma GCC diagnostic pop
 }
 
@@ -407,10 +340,10 @@ static esp_err_t fill_engine_params(esp_llm_baidu_ctx_t *ctx, AgentEngineParams 
     params->disable_send_mute_data = eng->disable_send_mute_data;
     params->level_voice_interrupt = eng->level_voice_interrupt;
     params->AudioInChannel = 1;
-    params->AudioInFrequency = BAIDU_TTS_PCM_RATE;
-    if (baidu_stream_on(&ctx->cfg, ESP_LLM_MEDIA_STREAM_AUDIO_UP)) {
-        params->AudioInFrequency =
-            (int)baidu_stream_info(&ctx->cfg, ESP_LLM_MEDIA_STREAM_AUDIO_UP)->info.audio.sample_rate;
+    params->AudioInFrequency = ESP_LLM_BAIDU_AGENT_SAMPLE_RATE;
+    const esp_media_track_info_t *a_up = esp_llm_stream_info(&ctx->cfg.service, ESP_LLM_MEDIA_STREAM_AUDIO_UP);
+    if (a_up != NULL) {
+        params->AudioInFrequency = (int)a_up->info.audio.sample_rate;
     }
     params->region = region_to_sdk(eng->region);
     params->enable_video = enable_visual;
@@ -468,52 +401,30 @@ static void on_call_state(AGentCallState state)
     }
     ESP_LOGI(TAG, "Call state changed: %d", state);
     if (state == AGENT_LOGIN_SUCCESS) {
-        /* LOGIN_SUCCESS and CONNECTION_STATE_CONNECTED both mark the session up;
-           ESP_LLM_EVENT_CONNECTED is emitted only on the down -> up transition. */
         bool emit_connected = false;
-        if (baidu_engine_lock(ctx)) {
-            if (ctx->engine != NULL) {
-                emit_connected = !ctx->connected;
-                ctx->connected = true;
-            }
-            baidu_engine_unlock(ctx);
+        baidu_engine_lock(ctx);
+        if (ctx->engine != NULL) {
+            emit_connected = !ctx->connected;
+            ctx->connected = true;
         }
-        if (ctx->evt_group != NULL) {
-            xEventGroupSetBits(ctx->evt_group, BAIDU_JOIN_EVENT_BIT);
-        }
+        baidu_engine_unlock(ctx);
+        xEventGroupSetBits(ctx->evt_group, BAIDU_JOIN_EVENT_BIT);
         ESP_LOGI(TAG, "Login succeeded: uplink enabled when media is ready");
         if (emit_connected) {
             (void)baidu_emit(ctx, ESP_LLM_EVENT_CONNECTED,
                              "CALL_STATE", ESP_LLM_EVENT_PAYLOAD_TYPE_BINARY, ESP_LLM_ROLE_NONE,
                              &state, sizeof(state));
         }
-    } else if (state == AGENT_LOGIN_FAIL) {
-        if (baidu_engine_lock(ctx)) {
-            ctx->connected = false;
-            ctx->media_ready = false;
-            baidu_engine_unlock(ctx);
-        }
-        if (ctx->evt_group != NULL) {
-            xEventGroupSetBits(ctx->evt_group, BAIDU_JOIN_FAIL_BIT);
-        }
-        ESP_LOGE(TAG, "Login failed");
+    } else if (state == AGENT_LOGIN_FAIL || state == AGENT_CALL_FAIL) {
+        baidu_engine_lock(ctx);
+        ctx->connected = false;
+        ctx->media_ready = false;
+        baidu_engine_unlock(ctx);
+        xEventGroupSetBits(ctx->evt_group, BAIDU_JOIN_FAIL_BIT);
         (void)baidu_emit(ctx, ESP_LLM_EVENT_ERROR,
                          "CALL_STATE", ESP_LLM_EVENT_PAYLOAD_TYPE_BINARY, ESP_LLM_ROLE_NONE,
                          &state, sizeof(state));
-        agent_request_reconnect(ctx, "login_fail");
-    } else if (state == AGENT_CALL_FAIL) {
-        if (baidu_engine_lock(ctx)) {
-            ctx->connected = false;
-            ctx->media_ready = false;
-            baidu_engine_unlock(ctx);
-        }
-        if (ctx->evt_group != NULL) {
-            xEventGroupSetBits(ctx->evt_group, BAIDU_JOIN_FAIL_BIT);
-        }
-        (void)baidu_emit(ctx, ESP_LLM_EVENT_ERROR,
-                         "CALL_STATE", ESP_LLM_EVENT_PAYLOAD_TYPE_BINARY, ESP_LLM_ROLE_NONE,
-                         &state, sizeof(state));
-        agent_request_reconnect(ctx, "call_fail");
+        agent_request_reconnect(ctx, state == AGENT_LOGIN_FAIL ? "login_fail" : "call_fail");
     }
     baidu_callback_exit(ctx);
 }
@@ -527,15 +438,12 @@ static void on_conn_state(AGentConnectState state)
     ESP_LOGI(TAG, "Connection state changed: %d", state);
     if (state == AGENT_CONNECTION_STATE_CONNECTED) {
         bool emit_connected = false;
-        if (baidu_engine_lock(ctx)) {
-            if (ctx->engine != NULL) {
-                emit_connected = !ctx->connected;
-                /* A scheduled reconnect sees connected == true after its delay and skips
-                   the teardown, so an SDK self-recovery is not destroyed. */
-                ctx->connected = true;
-            }
-            baidu_engine_unlock(ctx);
+        baidu_engine_lock(ctx);
+        if (ctx->engine != NULL) {
+            emit_connected = !ctx->connected;
+            ctx->connected = true;
         }
+        baidu_engine_unlock(ctx);
         _lock_acquire(&s_reconnect_lock);
         ctx->reconnect_attempts = 0;
         ctx->reconnect_pending = false;
@@ -549,11 +457,10 @@ static void on_conn_state(AGentConnectState state)
     } else if (state == AGENT_CONNECTION_STATE_RECONNECTING) {
         ESP_LOGI(TAG, "SDK reconnecting");
     } else if (state == AGENT_CONNECTION_STATE_DISCONNECTED) {
-        if (baidu_engine_lock(ctx)) {
-            ctx->connected = false;
-            ctx->media_ready = false;
-            baidu_engine_unlock(ctx);
-        }
+        baidu_engine_lock(ctx);
+        ctx->connected = false;
+        ctx->media_ready = false;
+        baidu_engine_unlock(ctx);
         ESP_LOGE(TAG, "Disconnect: session closed");
         (void)baidu_emit(ctx, ESP_LLM_EVENT_DISCONNECTED,
                          "CONNECTION_STATE", ESP_LLM_EVENT_PAYLOAD_TYPE_BINARY,
@@ -606,16 +513,15 @@ static void on_speaking(bool speaking)
         return;
     }
     ESP_LOGI(TAG, "AI agent speaking: %s", speaking ? "Start" : "Stop");
-    if (baidu_tts_lock(ctx)) {
-        if (speaking) {
-            ctx->tts_session_open = true;
-            ctx->tts_stream_start = true;
-        } else {
-            ctx->tts_session_open = false;
-            (void)baidu_feed_tts_locked(ctx, NULL, 0, true);
-        }
-        baidu_tts_unlock(ctx);
+    baidu_tts_lock(ctx);
+    if (speaking) {
+        ctx->tts_session_open = true;
+        ctx->tts_stream_start = true;
+    } else {
+        ctx->tts_session_open = false;
+        (void)baidu_feed_tts_locked(ctx, NULL, 0, true);
     }
+    baidu_tts_unlock(ctx);
     (void)baidu_emit(ctx, ESP_LLM_EVENT_NONE, "SPEAKING",
                      ESP_LLM_EVENT_PAYLOAD_TYPE_BINARY, ESP_LLM_ROLE_ASSISTANT,
                      &speaking, sizeof(speaking));
@@ -631,19 +537,15 @@ static void on_function_call(const char *id, const char *params)
     ESP_LOGI(TAG, "Function call received (params %u bytes)",
              (unsigned)(params != NULL ? strlen(params) : 0));
     ESP_LOGD(TAG, "Function call, id: %s, params: %s", id ? id : "", params ? params : "");
-    /* Cache the id so the application can answer with
-       esp_llm_baidu_send_function_call_result(service, NULL, result). */
-    if (baidu_engine_lock(ctx)) {
-        int n = snprintf(ctx->fc_id, sizeof(ctx->fc_id), "%s", id != NULL ? id : "");
-        if (n < 0 || (size_t)n >= sizeof(ctx->fc_id)) {
-            /* A truncated id would make the cloud reject or misroute the result. */
-            ESP_LOGE(TAG, "Function call id longer than %u characters, not cached",
-                     (unsigned)(sizeof(ctx->fc_id) - 1));
-            ctx->fc_id[0] = '\0';
-        }
-        baidu_engine_unlock(ctx);
+    baidu_engine_lock(ctx);
+    int n = snprintf(ctx->fc_id, sizeof(ctx->fc_id), "%s", id != NULL ? id : "");
+    if (n < 0 || (size_t)n >= sizeof(ctx->fc_id)) {
+        ESP_LOGE(TAG, "Function call id longer than %u characters, not cached",
+                 (unsigned)(sizeof(ctx->fc_id) - 1));
+        ctx->fc_id[0] = '\0';
     }
-    (void)baidu_emit(ctx,  ESP_LLM_EVENT_NONE, "FUNCTION_CALL",
+    baidu_engine_unlock(ctx);
+    (void)baidu_emit(ctx, ESP_LLM_EVENT_NONE, "FUNCTION_CALL",
                      ESP_LLM_EVENT_PAYLOAD_TYPE_JSON, ESP_LLM_ROLE_NONE, params,
                      params != NULL ? strlen(params) : 0);
     baidu_callback_exit(ctx);
@@ -670,10 +572,7 @@ static void on_media_setup(void)
     if (ctx == NULL) {
         return;
     }
-    if (!baidu_engine_lock(ctx)) {
-        baidu_callback_exit(ctx);
-        return;
-    }
+    baidu_engine_lock(ctx);
     if (ctx->engine == NULL) {
         baidu_engine_unlock(ctx);
         baidu_callback_exit(ctx);
@@ -697,13 +596,12 @@ static void on_media_setup(void)
         return;
     }
     bool media_ready = false;
-    if (baidu_engine_lock(ctx)) {
-        if (ctx->engine != NULL && ctx->connected) {
-            ctx->media_ready = true;
-            media_ready = true;
-        }
-        baidu_engine_unlock(ctx);
+    baidu_engine_lock(ctx);
+    if (ctx->engine != NULL && ctx->connected) {
+        ctx->media_ready = true;
+        media_ready = true;
     }
+    baidu_engine_unlock(ctx);
     if (media_ready) {
         ESP_LOGI(TAG, "Agent media ready, uplink ASR path open");
         (void)baidu_emit(ctx, ESP_LLM_EVENT_MEDIA_READY, "MEDIA_SETUP",
@@ -715,21 +613,19 @@ static void on_media_setup(void)
 static void on_audio_data(const uint8_t *data, size_t len)
 {
     esp_llm_baidu_ctx_t *ctx = baidu_callback_enter();
-    if (ctx == NULL || data == NULL || len == 0) {
-        if (ctx != NULL) {
-            baidu_callback_exit(ctx);
-        }
+    if (ctx == NULL) {
         return;
     }
-    esp_err_t ret = ESP_OK;
-    if (baidu_tts_lock(ctx)) {
+    if (data != NULL && len > 0) {
+        esp_err_t ret = ESP_OK;
+        baidu_tts_lock(ctx);
         if (ctx->tts_session_open) {
             ret = baidu_feed_tts_locked(ctx, data, len, false);
         }
         baidu_tts_unlock(ctx);
-    }
-    if (ret != ESP_OK) {
-        ESP_LOGW(TAG, "Agent audio output failed: %s", esp_err_to_name(ret));
+        if (ret != ESP_OK) {
+            ESP_LOGW(TAG, "Agent audio output failed: %s", esp_err_to_name(ret));
+        }
     }
     baidu_callback_exit(ctx);
 }
@@ -757,22 +653,17 @@ static void on_vision_request(void)
     ESP_LOGI(TAG, "[VISION] Image request, scene=%s vision_mode=%d",
              ctx->resolved_scene.scene_name != NULL ? ctx->resolved_scene.scene_name : "?",
              (int)ctx->cfg.vision.vision_mode);
-    if (ctx->cfg.vision.vision_mode != ESP_LLM_BAIDU_VISION_MODE_IMAGE ||
-        !baidu_scene_needs_camera(&ctx->resolved_scene)) {
-        (void)baidu_emit(ctx,  ESP_LLM_EVENT_NONE,
-                         "VISION_IMAGE_REQUEST", ESP_LLM_EVENT_PAYLOAD_TYPE_TEXT,
-                         ESP_LLM_ROLE_NONE, NULL, 0);
-        baidu_callback_exit(ctx);
-        return;
+    if (ctx->cfg.vision.vision_mode == ESP_LLM_BAIDU_VISION_MODE_IMAGE &&
+        ctx->resolved_scene.enable_visual) {
+        if (ctx->cfg.agent.scene.scene_type == ESP_LLM_BAIDU_SCENE_MULTI_MODAL &&
+            ctx->resolved_scene.enable_image_generate) {
+            send_agent_event(ctx, AGENT_EVENT_DISABLE_MEDIA_GENERATE);
+            ESP_LOGI(TAG, "[VISION] Disable media generate for snapshot upload");
+        }
+        ctx->pending_snapshot = true;
+        ESP_LOGI(TAG, "[VISION] Waiting capture frame to upload");
     }
-    if (ctx->cfg.agent.scene.scene_type == ESP_LLM_BAIDU_SCENE_MULTI_MODAL &&
-        ctx->resolved_scene.enable_image_generate) {
-        send_agent_event(ctx, AGENT_EVENT_DISABLE_MEDIA_GENERATE);
-        ESP_LOGI(TAG, "[VISION] Disable media generate for snapshot upload");
-    }
-    ctx->pending_snapshot = true;
-    ESP_LOGI(TAG, "[VISION] Waiting capture frame to upload");
-    (void)baidu_emit(ctx,  ESP_LLM_EVENT_NONE,
+    (void)baidu_emit(ctx, ESP_LLM_EVENT_NONE,
                      "VISION_IMAGE_REQUEST", ESP_LLM_EVENT_PAYLOAD_TYPE_TEXT,
                      ESP_LLM_ROLE_NONE, NULL, 0);
     baidu_callback_exit(ctx);
@@ -914,18 +805,13 @@ static void wait_engine_task_done(esp_llm_baidu_ctx_t *ctx)
 
 static BaiduChatAgentEngine *agent_take_engine(esp_llm_baidu_ctx_t *ctx)
 {
-    /* Take ownership under engine_mux so that no uplink, control or callback path can
-       still be using the pointer. The caller destroys it outside the lock because SDK
-       callbacks also take engine_mux and destroy may wait for the callback thread. */
-    bool locked = baidu_engine_lock(ctx);
+    baidu_engine_lock(ctx);
     BaiduChatAgentEngine *engine = ctx->engine;
     ctx->engine = NULL;
     ctx->connected = false;
     ctx->media_ready = false;
     ctx->engine_start_ok = false;
-    if (locked) {
-        baidu_engine_unlock(ctx);
-    }
+    baidu_engine_unlock(ctx);
     return engine;
 }
 
@@ -939,9 +825,7 @@ static void engine_start_task(void *arg)
         ESP_LOGE(TAG, "Create engine failed");
         goto done;
     }
-    /* Publish early: SDK callbacks (media setup, scene setup) use ctx->engine while
-       the call is being set up. Only this task destroys it until DONE is signalled. */
-    (void)baidu_engine_lock(ctx);
+    baidu_engine_lock(ctx);
     ctx->engine = engine;
     baidu_engine_unlock(ctx);
 
@@ -955,8 +839,7 @@ static void engine_start_task(void *arg)
         goto done;
     }
     ESP_LOGI(TAG, "Engine audio in=%s@%dHz rtc_ac/out=%s player_downlink=%d video=%d",
-             params->AudioIncodecType[0] != '\0' ? params->AudioIncodecType
-                                                 : ESP_LLM_BAIDU_DEFAULT_AUDIO_IN_CODEC,
+             params->AudioIncodecType[0] != '\0' ? params->AudioIncodecType : ESP_LLM_BAIDU_CODEC_PCM,
              params->AudioInFrequency,
              params->AudioOutcodecType, (int)ctx->downlink_codec, params->enable_video);
 
@@ -983,11 +866,8 @@ static void engine_start_task(void *arg)
     joined = true;
 
 done:;
-    /* Decide under engine_mux whether the engine is kept. If start_agent_engine()
-       already gave up waiting, it no longer owns the result, so a late join is
-       destroyed here instead of leaving a connected engine in a stopped service. */
     BaiduChatAgentEngine *drop = NULL;
-    (void)baidu_engine_lock(ctx);
+    baidu_engine_lock(ctx);
     bool keep = joined && ctx->engine_start_waiting;
     ctx->engine_start_waiting = false;
     ctx->engine_start_ok = keep;
@@ -1010,17 +890,13 @@ done:;
     if (keep) {
         ESP_LOGI(TAG, "Baidu agent engine joined");
     }
-    /* Last access to ctx: waiters may free it as soon as this bit is set. */
-    if (ctx->evt_group != NULL) {
-        xEventGroupSetBits(ctx->evt_group, BAIDU_ENGINE_DONE_BIT);
-    }
+    xEventGroupSetBits(ctx->evt_group, BAIDU_ENGINE_DONE_BIT);
     esp_gmf_oal_thread_delete(NULL);
 }
 
 static esp_err_t start_agent_engine(esp_llm_baidu_ctx_t *ctx)
 {
     if (ctx->engine_task_running) {
-        /* A previous start timed out; its task destroys its own engine on exit. */
         if ((xEventGroupGetBits(ctx->evt_group) & BAIDU_ENGINE_DONE_BIT) == 0) {
             ESP_LOGE(TAG, "Engine start rejected: a previous start is still running");
             return ESP_ERR_INVALID_STATE;
@@ -1030,19 +906,17 @@ static esp_err_t start_agent_engine(esp_llm_baidu_ctx_t *ctx)
     xEventGroupClearBits(ctx->evt_group,
                          BAIDU_JOIN_EVENT_BIT | BAIDU_JOIN_FAIL_BIT | BAIDU_ENGINE_DONE_BIT);
     baidu_callbacks_resume(ctx);
-    (void)baidu_engine_lock(ctx);
+    baidu_engine_lock(ctx);
     ctx->engine_start_ok = false;
     ctx->engine_start_waiting = true;
     baidu_engine_unlock(ctx);
 
-    /* Mark the task as running before it exists: it runs at a higher priority and may
-       finish before thread_create returns, so no handle is published back. */
     ctx->engine_task_running = true;
     if (esp_gmf_oal_thread_create(NULL, "brtc_engine", engine_start_task, ctx,
                                   ctx->cfg.agent.engine_stack_size, ctx->cfg.agent.engine_priority,
                                   BAIDU_ENGINE_STACK_IN_EXT, BAIDU_ENGINE_CORE_ID) != ESP_GMF_ERR_OK) {
         ESP_LOGE(TAG, "Engine start failed: GMF thread create failed");
-        (void)baidu_engine_lock(ctx);
+        baidu_engine_lock(ctx);
         ctx->engine_start_waiting = false;
         baidu_engine_unlock(ctx);
         ctx->engine_task_running = false;
@@ -1052,20 +926,17 @@ static esp_err_t start_agent_engine(esp_llm_baidu_ctx_t *ctx)
     EventBits_t bits = xEventGroupWaitBits(ctx->evt_group, BAIDU_ENGINE_DONE_BIT,
                                            pdFALSE, pdTRUE,
                                            pdMS_TO_TICKS((uint32_t)ctx->cfg.connect_timeout_ms + BAIDU_ENGINE_START_EXTRA_MS));
-    (void)baidu_engine_lock(ctx);
+    baidu_engine_lock(ctx);
     bool abandoned = ctx->engine_start_waiting;
     ctx->engine_start_waiting = false;
     bool ok = !abandoned && ctx->engine_start_ok && ctx->engine != NULL;
     baidu_engine_unlock(ctx);
 
     if (abandoned) {
-        /* The task keeps running; it destroys whatever it built when the SDK returns.
-           Later start/stop/destroy wait for BAIDU_ENGINE_DONE_BIT before reusing ctx. */
         ESP_LOGE(TAG, "Engine start timed out, start task will discard its engine");
         return ESP_FAIL;
     }
     if (!ok && (bits & BAIDU_ENGINE_DONE_BIT) == 0) {
-        /* The task already decided to fail and is releasing its engine. */
         bits = xEventGroupWaitBits(ctx->evt_group, BAIDU_ENGINE_DONE_BIT, pdFALSE, pdTRUE,
                                    pdMS_TO_TICKS(BAIDU_ENGINE_START_EXTRA_MS));
     }
@@ -1138,40 +1009,24 @@ static bool reconnect_should_retry_or_retire(esp_llm_baidu_ctx_t *ctx,
     return retry;
 }
 
-void baidu_agent_cancel_reconnect(esp_llm_baidu_ctx_t *ctx)
+static void baidu_agent_cancel_reconnect(esp_llm_baidu_ctx_t *ctx)
 {
-    bool wait = false;
-
-    if (ctx == NULL) {
-        return;
-    }
-
     _lock_acquire(&s_reconnect_lock);
     ctx->reconnect_cancel = true;
     ctx->reconnect_pending = false;
-    wait = ctx->reconnect_in_progress;
+    bool alive = ctx->reconnect_in_progress;
     _lock_release(&s_reconnect_lock);
 
-    if (ctx->evt_group != NULL) {
-        xEventGroupSetBits(ctx->evt_group, BAIDU_RECONNECT_CANCEL_BIT);
-    }
-    if (!wait) {
+    if (ctx->evt_group == NULL) {
         return;
     }
-    if (ctx->evt_group != NULL) {
+    xEventGroupSetBits(ctx->evt_group, BAIDU_RECONNECT_CANCEL_BIT);
+    while (alive) {
         (void)xEventGroupWaitBits(ctx->evt_group, BAIDU_RECONNECT_DONE_BIT,
                                   pdTRUE, pdTRUE, portMAX_DELAY);
-    }
-    while (true) {
-        bool alive;
-
         _lock_acquire(&s_reconnect_lock);
         alive = ctx->reconnect_in_progress;
         _lock_release(&s_reconnect_lock);
-        if (!alive) {
-            break;
-        }
-        vTaskDelay(1);
     }
 }
 
@@ -1180,17 +1035,10 @@ static void agent_reconnect_task(void *arg)
     esp_llm_baidu_ctx_t *ctx = (esp_llm_baidu_ctx_t *)arg;
     bool retired = false;
 
-    while (ctx != NULL && !reconnect_stop_requested(ctx)) {
+    while (!reconnect_stop_requested(ctx)) {
         uint32_t delay_ms = ctx->cfg.agent.reconnect_delay_ms;
-        bool retry = false;
-        uint32_t max;
-        esp_err_t ret;
-
         if (delay_ms == 0) {
             delay_ms = ESP_LLM_BAIDU_DEFAULT_RECONNECT_DELAY_MS;
-        }
-        if (ctx->evt_group == NULL) {
-            break;
         }
         (void)xEventGroupWaitBits(ctx->evt_group, BAIDU_RECONNECT_CANCEL_BIT,
                                   pdFALSE, pdTRUE, pdMS_TO_TICKS(delay_ms));
@@ -1199,18 +1047,13 @@ static void agent_reconnect_task(void *arg)
         }
 
         wait_engine_task_done(ctx);
-        /* The SDK may recover by itself during the delay (DISCONNECTED -> RECONNECTING
-           -> CONNECTED). Check and take ownership under engine_mux so that a healthy
-           session is not torn down and no user still holds the old engine pointer. */
         BaiduChatAgentEngine *old_engine = NULL;
-        bool locked = baidu_engine_lock(ctx);
+        baidu_engine_lock(ctx);
         bool healed = ctx->connected && ctx->engine != NULL;
         if (!healed) {
             old_engine = agent_take_engine(ctx);
         }
-        if (locked) {
-            baidu_engine_unlock(ctx);
-        }
+        baidu_engine_unlock(ctx);
         if (healed) {
             ESP_LOGI(TAG, "Agent reconnect skipped: session recovered");
             if (!reconnect_should_retry_or_retire(ctx, false, false, true)) {
@@ -1219,18 +1062,10 @@ static void agent_reconnect_task(void *arg)
             }
             continue;
         }
-        if (baidu_tts_lock(ctx)) {
-            ctx->tts_session_open = true;
-            ctx->tts_stream_start = false;
-            ctx->pcm_bytes = 0;
-            ctx->opus_pts_us = 0;
-            baidu_tts_unlock(ctx);
-        }
+        baidu_tts_reset(ctx);
         ctx->uplink_send_log_count = 0;
         if (old_engine != NULL) {
             ESP_LOGW(TAG, "Agent reconnect: destroy engine");
-            /* Quiesce callbacks so disconnect/fail callbacks fired during destroy do not
-               re-arm reconnect_pending; start_agent_engine() resumes callbacks before init. */
             baidu_callbacks_quiesce(ctx);
             baidu_chat_agent_engine_destroy(old_engine);
         }
@@ -1239,15 +1074,16 @@ static void agent_reconnect_task(void *arg)
         uint32_t attempt = ctx->reconnect_attempts + 1;
         _lock_release(&s_reconnect_lock);
         ESP_LOGI(TAG, "Agent reconnect: restart engine (attempt %u)", (unsigned)attempt);
-        ret = start_agent_engine(ctx);
+        esp_err_t ret = start_agent_engine(ctx);
 
+        bool retry = false;
         bool gave_up = false;
         _lock_acquire(&s_reconnect_lock);
         if (ret == ESP_OK) {
             ctx->reconnect_attempts = 0;
         } else {
             ctx->reconnect_attempts++;
-            max = ctx->cfg.agent.reconnect_max_attempts;
+            uint32_t max = ctx->cfg.agent.reconnect_max_attempts;
             if (max == 0 || ctx->reconnect_attempts < max) {
                 retry = true;
             } else {
@@ -1275,7 +1111,7 @@ static void agent_reconnect_task(void *arg)
         }
     }
 
-    if (ctx != NULL && !retired) {
+    if (!retired) {
         reconnect_mark_done(ctx);
     }
     esp_gmf_oal_thread_delete(NULL);
@@ -1283,16 +1119,9 @@ static void agent_reconnect_task(void *arg)
 
 static void agent_request_reconnect(esp_llm_baidu_ctx_t *ctx, const char *reason)
 {
-    uint32_t max;
-    uint32_t stack;
-    uint8_t prio;
+    uint32_t max = ctx->cfg.agent.reconnect_max_attempts;
     bool skipped_max = false;
     bool already = false;
-
-    if (ctx == NULL) {
-        return;
-    }
-    max = ctx->cfg.agent.reconnect_max_attempts;
 
     _lock_acquire(&s_reconnect_lock);
     if (!ctx->started || ctx->reconnect_cancel || !ctx->cfg.agent.auto_reconnect) {
@@ -1306,6 +1135,9 @@ static void agent_request_reconnect(esp_llm_baidu_ctx_t *ctx, const char *reason
         already = true;
     } else {
         ctx->reconnect_in_progress = true;
+        if (ctx->evt_group != NULL) {
+            xEventGroupClearBits(ctx->evt_group, BAIDU_RECONNECT_DONE_BIT);
+        }
     }
     _lock_release(&s_reconnect_lock);
 
@@ -1319,18 +1151,12 @@ static void agent_request_reconnect(esp_llm_baidu_ctx_t *ctx, const char *reason
     }
 
     ESP_LOGW(TAG, "Agent reconnect scheduled (%s)", reason ? reason : "unknown");
-    if (ctx->evt_group != NULL) {
-        xEventGroupClearBits(ctx->evt_group, BAIDU_RECONNECT_DONE_BIT);
-    }
 
-    stack = ctx->cfg.agent.engine_stack_size;
+    uint32_t stack = ctx->cfg.agent.engine_stack_size;
     if (stack < BAIDU_RECONNECT_TASK_STACK) {
         stack = BAIDU_RECONNECT_TASK_STACK;
     }
-    prio = ctx->cfg.agent.engine_priority > 0 ? (uint8_t)(ctx->cfg.agent.engine_priority - 1) : 5U;
-    if (prio < 1U) {
-        prio = 1U;
-    }
+    uint8_t prio = ctx->cfg.agent.engine_priority > 1U ? (uint8_t)(ctx->cfg.agent.engine_priority - 1U) : 1U;
     if (esp_gmf_oal_thread_create(NULL, "baidu_reconn", agent_reconnect_task, ctx,
                                   stack, prio, true, 0) != ESP_GMF_ERR_OK) {
         reconnect_mark_done(ctx);
@@ -1344,24 +1170,15 @@ static esp_err_t agent_mode_start(esp_llm_baidu_ctx_t *ctx)
     ctx->reconnect_cancel = false;
     ctx->reconnect_pending = false;
     _lock_release(&s_reconnect_lock);
-    if (ctx->evt_group != NULL) {
-        xEventGroupClearBits(ctx->evt_group,
-                             BAIDU_RECONNECT_CANCEL_BIT | BAIDU_RECONNECT_DONE_BIT);
-    }
+    xEventGroupClearBits(ctx->evt_group, BAIDU_RECONNECT_CANCEL_BIT | BAIDU_RECONNECT_DONE_BIT);
     return start_agent_engine(ctx);
 }
 
 static esp_err_t agent_mode_stop(esp_llm_baidu_ctx_t *ctx)
 {
-    if (ctx == NULL) {
-        return ESP_ERR_INVALID_ARG;
-    }
     baidu_agent_cancel_reconnect(ctx);
     wait_engine_task_done(ctx);
-    /* Silence SDK callbacks before the engine goes away (adapter contract); callbacks
-       fired by destroy itself are dropped and cannot schedule a reconnect. */
     baidu_callbacks_quiesce(ctx);
-    /* Blocks while a backend borrow or an uplink/control call holds engine_mux. */
     BaiduChatAgentEngine *engine = agent_take_engine(ctx);
     if (engine != NULL) {
         baidu_chat_agent_engine_destroy(engine);
@@ -1374,12 +1191,7 @@ static esp_err_t agent_mode_stop(esp_llm_baidu_ctx_t *ctx)
 
 static esp_err_t agent_mode_send_text(esp_llm_baidu_ctx_t *ctx, const char *text)
 {
-    if (ctx == NULL || text == NULL) {
-        return ESP_ERR_INVALID_STATE;
-    }
-    if (!baidu_engine_lock(ctx)) {
-        return ESP_ERR_INVALID_STATE;
-    }
+    baidu_engine_lock(ctx);
     esp_err_t ret = ESP_ERR_INVALID_STATE;
     if (ctx->connected && ctx->engine != NULL) {
         baidu_chat_agent_engine_send_text(ctx->engine, text);
@@ -1391,21 +1203,17 @@ static esp_err_t agent_mode_send_text(esp_llm_baidu_ctx_t *ctx, const char *text
 
 static esp_err_t agent_send_video_locked(esp_llm_baidu_ctx_t *ctx, const esp_media_frame_t *frame)
 {
-    /* DVP JPEG is often truncated (NO-EOI). Seedream needs complete JPEGs.
-       Skip the check for H.264 so NAL units are not dropped as incomplete JPEG. */
-    if (baidu_stream_info(&ctx->cfg, ESP_LLM_MEDIA_STREAM_VIDEO_UP)->info.video.codec == ESP_FOURCC_MJPG &&
+    const esp_media_track_info_t *v_up = esp_llm_stream_info(&ctx->cfg.service, ESP_LLM_MEDIA_STREAM_VIDEO_UP);
+    if (v_up != NULL && v_up->info.video.codec == ESP_FOURCC_MJPG &&
         !jpeg_is_complete(frame->data, frame->size)) {
         return ESP_OK;
     }
 
     if (ctx->cfg.vision.vision_mode == ESP_LLM_BAIDU_VISION_MODE_IMAGE) {
-        /* Image mode uploads one snapshot per cloud request; frames sent before the
-           request are dropped (README: send_frame() still returns ESP_OK). */
         if (!ctx->pending_snapshot) {
             return ESP_OK;
         }
-        if (ctx->snap_mux == NULL ||
-            xSemaphoreTake(ctx->snap_mux, pdMS_TO_TICKS(BAIDU_SNAPSHOT_LOCK_MS)) != pdTRUE) {
+        if (xSemaphoreTake(ctx->snap_mux, pdMS_TO_TICKS(BAIDU_SNAPSHOT_LOCK_MS)) != pdTRUE) {
             return ESP_ERR_TIMEOUT;
         }
         esp_err_t ret = ESP_ERR_NO_MEM;
@@ -1433,25 +1241,19 @@ static esp_err_t agent_send_video_locked(esp_llm_baidu_ctx_t *ctx, const esp_med
 
 static esp_err_t agent_mode_send_frame(esp_llm_baidu_ctx_t *ctx, const esp_media_frame_t *frame)
 {
-    if (ctx == NULL || frame == NULL || frame->data == NULL || frame->size == 0) {
-        return ESP_ERR_INVALID_ARG;
-    }
     if (frame->type == ESP_MEDIA_TRACK_TYPE_AUDIO) {
-        if (!baidu_stream_on(&ctx->cfg, ESP_LLM_MEDIA_STREAM_AUDIO_UP)) {
+        if (esp_llm_stream_info(&ctx->cfg.service, ESP_LLM_MEDIA_STREAM_AUDIO_UP) == NULL) {
             return ESP_ERR_NOT_SUPPORTED;
         }
     } else if (frame->type == ESP_MEDIA_TRACK_TYPE_VIDEO) {
-        if (!baidu_stream_on(&ctx->cfg, ESP_LLM_MEDIA_STREAM_VIDEO_UP) ||
-            !baidu_scene_needs_camera(&ctx->resolved_scene) ||
+        if (esp_llm_stream_info(&ctx->cfg.service, ESP_LLM_MEDIA_STREAM_VIDEO_UP) == NULL ||
+            !ctx->resolved_scene.enable_visual ||
             ctx->cfg.vision.vision_mode == ESP_LLM_BAIDU_VISION_MODE_NONE) {
             return ESP_ERR_NOT_SUPPORTED;
         }
     } else {
         return ESP_ERR_NOT_SUPPORTED;
     }
-    /* Never block the uplink path; a frame dropped while stop, reconnect or a
-       control call holds engine_mux is a tolerated outcome. Checking and using
-       ctx->engine under the lock keeps stop/reconnect from destroying it mid-call. */
     if (!baidu_engine_trylock(ctx)) {
         return ESP_ERR_INVALID_STATE;
     }
@@ -1477,12 +1279,7 @@ static esp_err_t agent_mode_send_frame(esp_llm_baidu_ctx_t *ctx, const esp_media
 
 static esp_err_t agent_mode_send_custom_data(esp_llm_baidu_ctx_t *ctx, const char *data)
 {
-    if (ctx == NULL || data == NULL || data[0] == '\0') {
-        return ESP_ERR_INVALID_ARG;
-    }
-    if (!baidu_engine_lock(ctx)) {
-        return ESP_ERR_INVALID_STATE;
-    }
+    baidu_engine_lock(ctx);
     esp_err_t ret = ESP_ERR_INVALID_STATE;
     if (ctx->connected && ctx->engine != NULL) {
         baidu_chat_agent_engine_send_event_to_agent(ctx->engine, data);

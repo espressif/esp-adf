@@ -19,7 +19,6 @@ esp_err_t xz_adapter_emit_event(esp_llm_xiaozhi_ctx_t *ctx, esp_llm_event_common
                                 esp_llm_role_t role, bool final, const void *payload, size_t payload_len)
 {
     if (ctx == NULL || ctx->event_cb == NULL) {
-        ESP_LOGE(TAG, "Event dispatch failed: context or callback is NULL");
         return ESP_ERR_INVALID_STATE;
     }
     esp_llm_event_t event = {
@@ -39,14 +38,17 @@ esp_err_t xz_adapter_emit_event(esp_llm_xiaozhi_ctx_t *ctx, esp_llm_event_common
     return ret;
 }
 
+static void emit_text(esp_llm_xiaozhi_ctx_t *ctx, esp_llm_event_common_id_t common_id,
+                      const char *name, esp_llm_role_t role, bool final, const char *text)
+{
+    (void)xz_adapter_emit_event(ctx, common_id, name, ESP_LLM_EVENT_PAYLOAD_TYPE_TEXT,
+                                role, final, text, text != NULL ? strlen(text) : 0);
+}
+
 void xz_adapter_on_chat_event(esp_xiaozhi_chat_event_t event, void *event_data, void *user_ctx)
 {
     esp_llm_xiaozhi_ctx_t *ctx = user_ctx;
-    if (ctx == NULL) {
-        ESP_LOGE(TAG, "Chat event failed: adapter context is NULL");
-        return;
-    }
-    if (atomic_load(&ctx->stopping)) {
+    if (ctx == NULL || atomic_load(&ctx->stopping)) {
         return;
     }
     switch (event) {
@@ -57,25 +59,17 @@ void xz_adapter_on_chat_event(esp_xiaozhi_chat_event_t event, void *event_data, 
             }
             if (tts->state == ESP_XIAOZHI_CHAT_TTS_STATE_START) {
                 xz_adapter_audio_reset(ctx);
-                (void)xz_adapter_emit_event(ctx, ESP_LLM_EVENT_NONE, "TTS_START",
-                                            ESP_LLM_EVENT_PAYLOAD_TYPE_TEXT, ESP_LLM_ROLE_NONE,
-                                            true, NULL, 0);
+                emit_text(ctx, ESP_LLM_EVENT_NONE, "TTS_START", ESP_LLM_ROLE_NONE, true, NULL);
             } else if (tts->state == ESP_XIAOZHI_CHAT_TTS_STATE_STOP) {
                 esp_err_t eos_ret = xz_adapter_feed_downlink(ctx, NULL, 0, true);
                 if (eos_ret != ESP_OK && !atomic_load(&ctx->stopping)) {
                     char buf[64];
                     snprintf(buf, sizeof(buf), "downlink_eos:%s", esp_err_to_name(eos_ret));
-                    (void)xz_adapter_emit_event(ctx, ESP_LLM_EVENT_ERROR, "ERROR",
-                                                ESP_LLM_EVENT_PAYLOAD_TYPE_TEXT, ESP_LLM_ROLE_SYSTEM,
-                                                true, buf, strlen(buf));
+                    emit_text(ctx, ESP_LLM_EVENT_ERROR, "ERROR", ESP_LLM_ROLE_SYSTEM, true, buf);
                 }
-                (void)xz_adapter_emit_event(ctx, ESP_LLM_EVENT_NONE, "TTS_STOP",
-                                            ESP_LLM_EVENT_PAYLOAD_TYPE_TEXT, ESP_LLM_ROLE_NONE,
-                                            true, NULL, 0);
+                emit_text(ctx, ESP_LLM_EVENT_NONE, "TTS_STOP", ESP_LLM_ROLE_NONE, true, NULL);
             } else if (tts->state == ESP_XIAOZHI_CHAT_TTS_STATE_SENTENCE_START && tts->text != NULL) {
-                (void)xz_adapter_emit_event(ctx, ESP_LLM_EVENT_TEXT, "TTS_SENTENCE",
-                                            ESP_LLM_EVENT_PAYLOAD_TYPE_TEXT, ESP_LLM_ROLE_ASSISTANT,
-                                            false, tts->text, strlen(tts->text));
+                emit_text(ctx, ESP_LLM_EVENT_TEXT, "TTS_SENTENCE", ESP_LLM_ROLE_ASSISTANT, false, tts->text);
             }
             break;
         }
@@ -83,28 +77,19 @@ void xz_adapter_on_chat_event(esp_xiaozhi_chat_event_t event, void *event_data, 
             const esp_xiaozhi_chat_text_data_t *text = event_data;
             if (text != NULL && text->text != NULL) {
                 esp_llm_role_t role = (text->role == ESP_XIAOZHI_CHAT_TEXT_ROLE_USER)
-                                          ? ESP_LLM_ROLE_USER
-                                          : ESP_LLM_ROLE_ASSISTANT;
-                (void)xz_adapter_emit_event(ctx, ESP_LLM_EVENT_TEXT, "CHAT_TEXT",
-                                            ESP_LLM_EVENT_PAYLOAD_TYPE_TEXT, role,
-                                            true, text->text, strlen(text->text));
+                                          ? ESP_LLM_ROLE_USER : ESP_LLM_ROLE_ASSISTANT;
+                emit_text(ctx, ESP_LLM_EVENT_TEXT, "CHAT_TEXT", role, true, text->text);
             }
             break;
         }
         case ESP_XIAOZHI_CHAT_EVENT_CHAT_EMOJI:
             if (event_data != NULL) {
-                const char *emoji = event_data;
-                (void)xz_adapter_emit_event(ctx, ESP_LLM_EVENT_NONE, "EMOJI",
-                                            ESP_LLM_EVENT_PAYLOAD_TYPE_TEXT, ESP_LLM_ROLE_ASSISTANT,
-                                            true, emoji, strlen(emoji));
+                emit_text(ctx, ESP_LLM_EVENT_NONE, "EMOJI", ESP_LLM_ROLE_ASSISTANT, true, event_data);
             }
             break;
         case ESP_XIAOZHI_CHAT_EVENT_CHAT_SYSTEM_CMD:
             if (event_data != NULL) {
-                const char *cmd = event_data;
-                (void)xz_adapter_emit_event(ctx, ESP_LLM_EVENT_NONE, "SYSTEM_CMD",
-                                            ESP_LLM_EVENT_PAYLOAD_TYPE_TEXT, ESP_LLM_ROLE_SYSTEM,
-                                            true, cmd, strlen(cmd));
+                emit_text(ctx, ESP_LLM_EVENT_NONE, "SYSTEM_CMD", ESP_LLM_ROLE_SYSTEM, true, event_data);
             }
             break;
         case ESP_XIAOZHI_CHAT_EVENT_CHAT_ERROR: {
@@ -116,9 +101,7 @@ void xz_adapter_on_chat_event(esp_xiaozhi_chat_event_t event, void *event_data, 
             } else {
                 snprintf(buf, sizeof(buf), "unknown");
             }
-            (void)xz_adapter_emit_event(ctx, ESP_LLM_EVENT_ERROR, "ERROR",
-                                        ESP_LLM_EVENT_PAYLOAD_TYPE_TEXT, ESP_LLM_ROLE_SYSTEM,
-                                        true, buf, strlen(buf));
+            emit_text(ctx, ESP_LLM_EVENT_ERROR, "ERROR", ESP_LLM_ROLE_SYSTEM, true, buf);
             break;
         }
         default:
@@ -128,59 +111,44 @@ void xz_adapter_on_chat_event(esp_xiaozhi_chat_event_t event, void *event_data, 
 
 void xz_adapter_on_transport_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
-    esp_llm_xiaozhi_ctx_t *ctx = arg;
     (void)base;
     (void)data;
-    if (ctx == NULL) {
-        ESP_LOGE(TAG, "Transport event failed: adapter context is NULL");
-        return;
-    }
-    if (atomic_load(&ctx->stopping)) {
+    esp_llm_xiaozhi_ctx_t *ctx = arg;
+    if (ctx == NULL || atomic_load(&ctx->stopping)) {
         return;
     }
     switch (id) {
         case ESP_XIAOZHI_CHAT_EVENT_CONNECTED:
-            xSemaphoreTakeRecursive(ctx->event_mutex, portMAX_DELAY);
             atomic_store(&ctx->closing_channel, false);
-            (void)xz_adapter_emit_event(ctx, ESP_LLM_EVENT_CONNECTED, "CONNECTED",
-                                        ESP_LLM_EVENT_PAYLOAD_TYPE_TEXT, ESP_LLM_ROLE_NONE,
-                                        true, NULL, 0);
-            xSemaphoreGiveRecursive(ctx->event_mutex);
-            break;
-        case ESP_XIAOZHI_CHAT_EVENT_DISCONNECTED:
-            xSemaphoreTakeRecursive(ctx->event_mutex, portMAX_DELAY);
-            atomic_store(&ctx->audio_channel_open, false);
-            atomic_fetch_add(&ctx->channel_gen, 1);
-            atomic_store(&ctx->media_ready, false);
-            if (!atomic_exchange(&ctx->closing_channel, false)) {
-                (void)xz_adapter_emit_event(ctx, ESP_LLM_EVENT_DISCONNECTED, "DISCONNECTED",
-                                            ESP_LLM_EVENT_PAYLOAD_TYPE_TEXT, ESP_LLM_ROLE_NONE,
-                                            true, NULL, 0);
-            }
-            xSemaphoreGiveRecursive(ctx->event_mutex);
-            (void)xz_adapter_feed_downlink(ctx, NULL, 0, true);
+            emit_text(ctx, ESP_LLM_EVENT_CONNECTED, "CONNECTED", ESP_LLM_ROLE_NONE, true, NULL);
             break;
         case ESP_XIAOZHI_CHAT_EVENT_AUDIO_CHANNEL_OPENED:
-            xSemaphoreTakeRecursive(ctx->event_mutex, portMAX_DELAY);
             atomic_store(&ctx->closing_channel, false);
-            xSemaphoreGiveRecursive(ctx->event_mutex);
             break;
-        case ESP_XIAOZHI_CHAT_EVENT_AUDIO_CHANNEL_CLOSED:
+        case ESP_XIAOZHI_CHAT_EVENT_DISCONNECTED:
+        case ESP_XIAOZHI_CHAT_EVENT_AUDIO_CHANNEL_CLOSED: {
+            bool is_disc = (id == ESP_XIAOZHI_CHAT_EVENT_DISCONNECTED);
+            bool emit_disc = false;
             xSemaphoreTakeRecursive(ctx->event_mutex, portMAX_DELAY);
+            unsigned int closed_gen = atomic_fetch_add(&ctx->channel_gen, 1) + 1;
             atomic_store(&ctx->audio_channel_open, false);
-            atomic_fetch_add(&ctx->channel_gen, 1);
             atomic_store(&ctx->media_ready, false);
-            (void)xz_adapter_emit_event(ctx, ESP_LLM_EVENT_NONE, "AUDIO_CHANNEL_CLOSED",
-                                        ESP_LLM_EVENT_PAYLOAD_TYPE_TEXT, ESP_LLM_ROLE_NONE,
-                                        true, NULL, 0);
+            if (is_disc) {
+                emit_disc = !atomic_exchange(&ctx->closing_channel, false);
+            }
+            if (!is_disc) {
+                emit_text(ctx, ESP_LLM_EVENT_NONE, "AUDIO_CHANNEL_CLOSED", ESP_LLM_ROLE_NONE, true, NULL);
+            } else if (emit_disc) {
+                emit_text(ctx, ESP_LLM_EVENT_DISCONNECTED, "DISCONNECTED", ESP_LLM_ROLE_NONE, true, NULL);
+            }
             xSemaphoreGiveRecursive(ctx->event_mutex);
-            (void)xz_adapter_feed_downlink(ctx, NULL, 0, true);
+            if (atomic_load(&ctx->channel_gen) == closed_gen && !atomic_load(&ctx->audio_channel_open)) {
+                (void)xz_adapter_feed_downlink(ctx, NULL, 0, true);
+            }
             break;
+        }
         case ESP_XIAOZHI_CHAT_EVENT_SERVER_GOODBYE:
-            /* esp_xiaozhi 0.2.0 already closes the audio channel and posts AUDIO_CHANNEL_CLOSED. */
-            (void)xz_adapter_emit_event(ctx, ESP_LLM_EVENT_NONE, "SERVER_GOODBYE",
-                                        ESP_LLM_EVENT_PAYLOAD_TYPE_TEXT, ESP_LLM_ROLE_NONE,
-                                        true, NULL, 0);
+            emit_text(ctx, ESP_LLM_EVENT_NONE, "SERVER_GOODBYE", ESP_LLM_ROLE_NONE, true, NULL);
             break;
         default:
             break;

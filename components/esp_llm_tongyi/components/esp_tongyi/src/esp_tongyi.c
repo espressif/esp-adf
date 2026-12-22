@@ -146,7 +146,7 @@ static esp_err_t validate_cfg(const esp_tongyi_cfg_t *cfg)
     return validate_biz_params(cfg->biz_params_json);
 }
 
-void esp_tongyi_owned_cfg_deinit(esp_tongyi_owned_cfg_t *cfg)
+static void owned_cfg_deinit(esp_tongyi_owned_cfg_t *cfg)
 {
     if (cfg == NULL) {
         return;
@@ -175,10 +175,11 @@ static esp_err_t owned_cfg_init(esp_tongyi_owned_cfg_t *dst, const esp_tongyi_cf
 {
     memset(dst, 0, sizeof(*dst));
 
-#define DUP_OR_FAIL(field, src_field) do {                                 \
+#define DUP_OR_FAIL(field, src_field)                                      \
+    do {                                                                   \
         if (dup_str(&(field), (src_field)) != ESP_OK) {                    \
             ESP_LOGE(TAG, "Create failed: string copy allocation failed"); \
-            esp_tongyi_owned_cfg_deinit(dst);                              \
+            owned_cfg_deinit(dst);                                         \
             return ESP_ERR_NO_MEM;                                         \
         }                                                                  \
     } while (0)
@@ -201,7 +202,7 @@ static esp_err_t owned_cfg_init(esp_tongyi_owned_cfg_t *dst, const esp_tongyi_cf
 
     esp_err_t ret = dup_or_generated_uuid(&dst->task_id, src->task_id, "task_id");
     if (ret != ESP_OK) {
-        esp_tongyi_owned_cfg_deinit(dst);
+        owned_cfg_deinit(dst);
         return ret;
     }
 
@@ -238,13 +239,6 @@ static esp_err_t owned_cfg_init(esp_tongyi_owned_cfg_t *dst, const esp_tongyi_cf
     return ESP_OK;
 }
 
-static void wait_callbacks(esp_tongyi_t *inst)
-{
-    for (int i = 0; i < 100 && atomic_load(&inst->in_callback) != 0; i++) {
-        vTaskDelay(pdMS_TO_TICKS(10));
-    }
-}
-
 static void instance_free(esp_tongyi_t *inst)
 {
     if (inst == NULL) {
@@ -261,9 +255,8 @@ static void instance_free(esp_tongyi_t *inst)
         xSemaphoreTake(inst->session_sem, portMAX_DELAY);
         xSemaphoreGive(inst->session_sem);
     }
-    /* 2. Destroy WebSocket transport and wait for any active callbacks */
+    /* 2. Destroy WebSocket transport (joins WS task, so no event callbacks can remain) */
     esp_tongyi_transport_destroy(inst);
-    wait_callbacks(inst);
     /* 3. Delete timers, control queue, locks, and free instance */
     esp_tongyi_session_ctrl_deinit(inst);
     if (inst->event_group != NULL) {
@@ -277,7 +270,7 @@ static void instance_free(esp_tongyi_t *inst)
     }
     free(inst->dialog_id);
     free(inst->saved_dialog_id);
-    esp_tongyi_owned_cfg_deinit(&inst->cfg);
+    owned_cfg_deinit(&inst->cfg);
     free(inst);
 }
 
@@ -303,8 +296,6 @@ esp_err_t esp_tongyi_create(const esp_tongyi_cfg_t *cfg, esp_tongyi_handle_t *ou
     atomic_init(&inst->user_stopped, false);
     atomic_init(&inst->reconnect_pending, false);
     atomic_init(&inst->reconnect_attempts, 0U);
-    atomic_init(&inst->in_callback, 0);
-    inst->video_channel_enabled = false;
     inst->last_request_to_speak_ms = -1;
     inst->state = ESP_TONGYI_STATE_IDLE;
 
@@ -513,20 +504,6 @@ esp_err_t esp_tongyi_send_image(esp_tongyi_handle_t handle, const esp_tongyi_ima
                                               req->prompt,
                                               req->action == ESP_TONGYI_IMAGE_UPDATE_INFO);
     free(base64_image);
-    return esp_tongyi_session_send_json(handle, json);
-}
-
-esp_err_t esp_tongyi_send_payload_json(esp_tongyi_handle_t handle, const char *payload_json)
-{
-    if (handle == NULL || str_empty(payload_json)) {
-        ESP_LOGE(TAG, "Send payload failed: invalid arguments");
-        return ESP_ERR_INVALID_ARG;
-    }
-    if (!atomic_load(&handle->ready)) {
-        ESP_LOGE(TAG, "Send payload failed: session is not ready");
-        return ESP_ERR_INVALID_STATE;
-    }
-    char *json = esp_tongyi_proto_build_payload_wrap(handle->cfg.task_id, payload_json);
     return esp_tongyi_session_send_json(handle, json);
 }
 

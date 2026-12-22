@@ -29,8 +29,8 @@ extern "C" {
  *             video capture --> VIDEO_UP --> vid_up --> adapter send_frame
  *
  *         Downlink has no LLM-owned consume task. Frames are written from the
- *         adapter callback into a shared track manager, then pulled by the
- *         linked player.
+ *         adapter callback into the downlink track manager (shared by default,
+ *         or split per media type), then pulled by the linked player(s).
  *
  *         Name mapping:
  *           aud_up - audio uplink consume task

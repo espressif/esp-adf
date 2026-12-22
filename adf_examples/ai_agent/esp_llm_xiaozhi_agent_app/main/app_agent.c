@@ -238,13 +238,6 @@ fail:
     return ret;
 }
 
-static void record_first_error(esp_err_t *result, esp_err_t error)
-{
-    if (*result == ESP_OK && error != ESP_OK) {
-        *result = error;
-    }
-}
-
 static uint32_t build_audio_feature_mask(void)
 {
     /* NS stays off unless an NSNet model is packed. Xiaozhi only enables it then;
@@ -383,7 +376,10 @@ static void on_voice_session_end(app_agent_t *agent)
 static void llm_event_handler(const adf_event_t *hub_event, void *user_ctx)
 {
     app_agent_t *agent = (app_agent_t *)user_ctx;
-    if (hub_event == NULL || hub_event->payload == NULL ||
+    if (hub_event == NULL || hub_event->event_id == ESP_SERVICE_EVENT_STATE_CHANGED) {
+        return;
+    }
+    if (hub_event->payload == NULL ||
         hub_event->payload_len != sizeof(esp_llm_event_t)) {
         return;
     }
@@ -565,13 +561,9 @@ esp_err_t app_agent_create(app_agent_t **out_agent)
     ESP_LOGI(TAG, "Create 'xiaozhi_agent': ready");
     return ESP_OK;
 
-fail: {
-    esp_err_t cleanup_ret = app_agent_destroy(out_agent);
-    if (cleanup_ret != ESP_OK) {
-        ESP_LOGW(TAG, "Create cleanup: %s", esp_err_to_name(cleanup_ret));
-    }
+fail:
+    (void)app_agent_destroy(out_agent);
     return ret;
-}
 }
 
 esp_player_service_t *app_agent_get_player(app_agent_t *agent)
@@ -582,7 +574,6 @@ esp_player_service_t *app_agent_get_player(app_agent_t *agent)
 esp_err_t app_agent_start(app_agent_t *agent)
 {
     if (agent == NULL) {
-        ESP_LOGE(TAG, "Start failed: agent is NULL");
         return ESP_ERR_INVALID_ARG;
     }
     app_xiaozhi_show_session(APP_XIAOZHI_SESSION_CONNECTING);
@@ -604,7 +595,6 @@ esp_err_t app_agent_stop(app_agent_t *agent)
 esp_err_t app_agent_destroy(app_agent_t **agent)
 {
     if (agent == NULL || *agent == NULL) {
-        ESP_LOGE(TAG, "Destroy failed: agent is NULL");
         return ESP_ERR_INVALID_ARG;
     }
 
@@ -628,28 +618,25 @@ esp_err_t app_agent_destroy(app_agent_t **agent)
         vEventGroupDelete(ctx->ctrl_done);
         ctx->ctrl_done = NULL;
     }
-    esp_err_t result = app_agent_stop(ctx);
+    (void)app_agent_stop(ctx);
     if (ctx->llm != NULL) {
-        record_first_error(&result, esp_llm_service_destroy(&ctx->llm));
-    }
-    if (ctx->llm == NULL) {
-        if (ctx->media.player != NULL) {
-            (void)esp_player_service_set_event_cb(ctx->media.player, NULL, NULL);
-        }
-        record_first_error(&result, app_media_close(&ctx->media));
-        if (ctx->mcp != NULL) {
-            esp_mcp_destroy(ctx->mcp);
-            ctx->mcp = NULL;
+        esp_err_t ret = esp_llm_service_destroy(&ctx->llm);
+        if (ctx->llm != NULL) {
+            return ret != ESP_OK ? ret : ESP_ERR_INVALID_STATE;
         }
     }
-    if (ctx->llm != NULL || ctx->media.player != NULL || ctx->media.capture != NULL || ctx->mcp != NULL) {
-        ESP_LOGE(TAG, "Destroy agent incomplete: retaining context for retry (%s)", esp_err_to_name(result));
-        return result != ESP_OK ? result : ESP_FAIL;
+    esp_err_t media_ret = app_media_close(&ctx->media);
+    if (media_ret != ESP_OK) {
+        return media_ret;
+    }
+    if (ctx->mcp != NULL) {
+        esp_mcp_destroy(ctx->mcp);
+        ctx->mcp = NULL;
     }
     if (s_mcp_agent == ctx) {
         s_mcp_agent = NULL;
     }
     free(ctx);
     *agent = NULL;
-    return result;
+    return ESP_OK;
 }

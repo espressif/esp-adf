@@ -59,4 +59,3 @@ ESP_ERROR_CHECK(esp_tongyi_send_audio(tongyi, audio_data, audio_len));
 - A UUID v4 `task_id` is generated when the field is empty.
 - The event callback is fixed at create time; payload pointers are valid only during the callback.
 - Do not call blocking send APIs from the callback; use `esp_tongyi_post_directive()`.
-- Custom continue-task payloads use a caller-retained JSON object string: `esp_tongyi_send_payload_json()`.

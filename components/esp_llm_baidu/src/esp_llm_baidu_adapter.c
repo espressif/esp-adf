@@ -8,6 +8,7 @@
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "sys/lock.h"
 
 #include "esp_log.h"
 #include "mbedtls/platform_util.h"
@@ -22,20 +23,15 @@ static esp_llm_baidu_ctx_t *s_active_ctx;
    s_active_ctx because destroy clears s_active_ctx before it waits for the
    borrow to be returned. */
 static esp_llm_baidu_ctx_t *s_borrowed_ctx;
-static esp_llm_service_t *s_borrowed_service;
 static TaskHandle_t s_borrower_task;
-static portMUX_TYPE s_active_ctx_lock = portMUX_INITIALIZER_UNLOCKED;
+static _lock_t s_active_ctx_lock;
 
 static esp_err_t own_strings(esp_llm_baidu_ctx_t *ctx, const char ***fields, size_t count)
 {
     size_t size = 0;
     for (size_t i = 0; i < count; i++) {
         if (*fields[i] != NULL) {
-            size_t len = strlen(*fields[i]) + 1;
-            if (len > SIZE_MAX - size) {
-                return ESP_ERR_INVALID_SIZE;
-            }
-            size += len;
+            size += strlen(*fields[i]) + 1;
         }
     }
     if (size == 0) {
@@ -109,17 +105,12 @@ static esp_err_t validate_mode_config(const esp_llm_baidu_ctx_t *ctx)
     return ESP_OK;
 }
 
-esp_err_t baidu_activate_ctx(esp_llm_baidu_ctx_t *ctx)
+static esp_err_t baidu_activate_ctx(esp_llm_baidu_ctx_t *ctx)
 {
-    if (ctx == NULL || ctx->evt_group == NULL) {
-        ESP_LOGE(TAG, "Activate context failed: context or event group is NULL");
-        return ESP_ERR_INVALID_ARG;
-    }
-
     xEventGroupClearBits(ctx->evt_group, BAIDU_CALLBACK_DONE_BIT);
 
     esp_err_t ret = ESP_OK;
-    portENTER_CRITICAL(&s_active_ctx_lock);
+    _lock_acquire(&s_active_ctx_lock);
     if (s_active_ctx != NULL) {
         ret = ESP_ERR_INVALID_STATE;
     } else {
@@ -127,7 +118,7 @@ esp_err_t baidu_activate_ctx(esp_llm_baidu_ctx_t *ctx)
         ctx->callbacks_enabled = true;
         s_active_ctx = ctx;
     }
-    portEXIT_CRITICAL(&s_active_ctx_lock);
+    _lock_release(&s_active_ctx_lock);
 
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Activate context failed: another Baidu adapter instance is active");
@@ -139,48 +130,46 @@ esp_llm_baidu_ctx_t *baidu_callback_enter(void)
 {
     esp_llm_baidu_ctx_t *ctx = NULL;
 
-    portENTER_CRITICAL(&s_active_ctx_lock);
+    _lock_acquire(&s_active_ctx_lock);
     if (s_active_ctx != NULL && s_active_ctx->callbacks_enabled) {
         ctx = s_active_ctx;
         ctx->callback_refs++;
     }
-    portEXIT_CRITICAL(&s_active_ctx_lock);
+    _lock_release(&s_active_ctx_lock);
     return ctx;
 }
 
 void baidu_callback_exit(esp_llm_baidu_ctx_t *ctx)
 {
-    if (ctx == NULL) {
-        return;
-    }
-
     bool notify = false;
-    portENTER_CRITICAL(&s_active_ctx_lock);
+    _lock_acquire(&s_active_ctx_lock);
     if (ctx->callback_refs > 0) {
         ctx->callback_refs--;
     }
     notify = !ctx->callbacks_enabled && ctx->callback_refs == 0;
-    portEXIT_CRITICAL(&s_active_ctx_lock);
+    _lock_release(&s_active_ctx_lock);
 
-    if (notify && ctx->evt_group != NULL) {
+    if (notify) {
         xEventGroupSetBits(ctx->evt_group, BAIDU_CALLBACK_DONE_BIT);
     }
 }
 
-void baidu_deactivate_ctx(esp_llm_baidu_ctx_t *ctx)
+static void baidu_callbacks_disable(esp_llm_baidu_ctx_t *ctx, bool clear_active)
 {
     if (ctx == NULL || ctx->evt_group == NULL) {
         return;
     }
 
     bool wait_callbacks = false;
-    portENTER_CRITICAL(&s_active_ctx_lock);
-    if (s_active_ctx == ctx) {
+    _lock_acquire(&s_active_ctx_lock);
+    if (!clear_active) {
+        ctx->callbacks_enabled = false;
+    } else if (s_active_ctx == ctx) {
         ctx->callbacks_enabled = false;
         s_active_ctx = NULL;
     }
     wait_callbacks = ctx->callback_refs > 0;
-    portEXIT_CRITICAL(&s_active_ctx_lock);
+    _lock_release(&s_active_ctx_lock);
 
     if (wait_callbacks) {
         (void)xEventGroupWaitBits(ctx->evt_group, BAIDU_CALLBACK_DONE_BIT,
@@ -190,64 +179,38 @@ void baidu_deactivate_ctx(esp_llm_baidu_ctx_t *ctx)
 
 void baidu_callbacks_quiesce(esp_llm_baidu_ctx_t *ctx)
 {
-    if (ctx == NULL || ctx->evt_group == NULL) {
-        return;
-    }
-
-    bool wait_callbacks = false;
-    portENTER_CRITICAL(&s_active_ctx_lock);
-    ctx->callbacks_enabled = false;
-    wait_callbacks = ctx->callback_refs > 0;
-    portEXIT_CRITICAL(&s_active_ctx_lock);
-
-    if (wait_callbacks) {
-        (void)xEventGroupWaitBits(ctx->evt_group, BAIDU_CALLBACK_DONE_BIT,
-                                  pdFALSE, pdTRUE, portMAX_DELAY);
-    }
+    baidu_callbacks_disable(ctx, false);
 }
 
 void baidu_callbacks_resume(esp_llm_baidu_ctx_t *ctx)
 {
-    if (ctx == NULL) {
-        return;
-    }
-    if (ctx->evt_group != NULL) {
-        xEventGroupClearBits(ctx->evt_group, BAIDU_CALLBACK_DONE_BIT);
-    }
-    portENTER_CRITICAL(&s_active_ctx_lock);
+    _lock_acquire(&s_active_ctx_lock);
     if (s_active_ctx == ctx) {
+        xEventGroupClearBits(ctx->evt_group, BAIDU_CALLBACK_DONE_BIT);
         ctx->callbacks_enabled = true;
     }
-    portEXIT_CRITICAL(&s_active_ctx_lock);
+    _lock_release(&s_active_ctx_lock);
 }
 
-bool baidu_engine_lock(esp_llm_baidu_ctx_t *ctx)
+void baidu_engine_lock(esp_llm_baidu_ctx_t *ctx)
 {
-    if (ctx == NULL || ctx->engine_mux == NULL) {
-        return false;
-    }
-    return xSemaphoreTakeRecursive(ctx->engine_mux, portMAX_DELAY) == pdTRUE;
+    (void)xSemaphoreTakeRecursive(ctx->engine_mux, portMAX_DELAY);
 }
 
 bool baidu_engine_trylock(esp_llm_baidu_ctx_t *ctx)
 {
-    if (ctx == NULL || ctx->engine_mux == NULL) {
-        return false;
-    }
     /* Zero timeout: frame-path callers must not stall behind stop or reconnect. */
     return xSemaphoreTakeRecursive(ctx->engine_mux, 0) == pdTRUE;
 }
 
 void baidu_engine_unlock(esp_llm_baidu_ctx_t *ctx)
 {
-    if (ctx != NULL && ctx->engine_mux != NULL) {
-        (void)xSemaphoreGiveRecursive(ctx->engine_mux);
-    }
+    (void)xSemaphoreGiveRecursive(ctx->engine_mux);
 }
 
-esp_err_t baidu_enter_control(esp_llm_service_t *service,
-                              esp_llm_baidu_mode_t require_mode,
-                              esp_llm_baidu_ctx_t **out_ctx)
+static esp_err_t baidu_enter_control(esp_llm_service_t *service,
+                                     esp_llm_baidu_mode_t require_mode,
+                                     esp_llm_baidu_ctx_t **out_ctx)
 {
     if (service == NULL || out_ctx == NULL) {
         return ESP_ERR_INVALID_ARG;
@@ -268,9 +231,7 @@ esp_err_t baidu_enter_control(esp_llm_service_t *service,
     if (ctx->cfg.mode != require_mode) {
         return ESP_ERR_NOT_SUPPORTED;
     }
-    if (!baidu_engine_lock(ctx)) {
-        return ESP_ERR_INVALID_STATE;
-    }
+    baidu_engine_lock(ctx);
     bool backend_up = ctx->connected &&
                       (require_mode == ESP_LLM_BAIDU_MODE_AGENT ? ctx->engine != NULL
                                                                 : ctx->rtc_client != NULL);
@@ -280,11 +241,6 @@ esp_err_t baidu_enter_control(esp_llm_service_t *service,
     }
     *out_ctx = ctx;
     return ESP_OK;
-}
-
-void baidu_exit_control(esp_llm_baidu_ctx_t *ctx)
-{
-    baidu_engine_unlock(ctx);
 }
 
 esp_err_t baidu_emit(esp_llm_baidu_ctx_t *ctx,
@@ -308,10 +264,6 @@ esp_err_t baidu_emit_chunk(esp_llm_baidu_ctx_t *ctx,
                            size_t payload_len,
                            bool last_payload)
 {
-    if (ctx == NULL || ctx->event_cb == NULL) {
-        return ESP_ERR_INVALID_STATE;
-    }
-
     esp_llm_event_t event = {
         .common_id = common_id,
         .backend_event_name = backend_event_name,
@@ -324,63 +276,29 @@ esp_err_t baidu_emit_chunk(esp_llm_baidu_ctx_t *ctx,
     return ctx->event_cb(ctx->event_ctx, &event);
 }
 
-bool baidu_tts_lock(esp_llm_baidu_ctx_t *ctx)
+void baidu_tts_lock(esp_llm_baidu_ctx_t *ctx)
 {
-    if (ctx == NULL || ctx->tts_mux == NULL) {
-        return false;
-    }
-    return xSemaphoreTake(ctx->tts_mux, portMAX_DELAY) == pdTRUE;
+    (void)xSemaphoreTake(ctx->tts_mux, portMAX_DELAY);
 }
 
 void baidu_tts_unlock(esp_llm_baidu_ctx_t *ctx)
 {
-    if (ctx != NULL && ctx->tts_mux != NULL) {
-        (void)xSemaphoreGive(ctx->tts_mux);
-    }
+    (void)xSemaphoreGive(ctx->tts_mux);
 }
 
-static uint32_t baidu_opus_packet_duration_us(const uint8_t *data, size_t len)
+void baidu_tts_reset(esp_llm_baidu_ctx_t *ctx)
 {
-    if (data == NULL || len == 0) {
-        return 0;
-    }
-    /* RFC 6716 Section 3.1/3.2: TOC byte config (bits 7..3) gives frame size,
-       code c (bits 1..0) gives frame count M (or byte 1 low 6 bits for code 3). */
-    uint8_t toc = data[0];
-    uint8_t config = (uint8_t)(toc >> 3);
-    uint32_t frame_us;
-    if (config < 12U) {
-        static const uint32_t silk_us[4] = {10000U, 20000U, 40000U, 60000U};
-        frame_us = silk_us[config & 0x03U];
-    } else if (config < 16U) {
-        frame_us = (config & 0x01U) ? 20000U : 10000U;
-    } else {
-        static const uint32_t celt_us[4] = {2500U, 5000U, 10000U, 20000U};
-        frame_us = celt_us[config & 0x03U];
-    }
-
-    uint32_t frames;
-    switch (toc & 0x03U) {
-        case 0U:
-            frames = 1U;
-            break;
-        case 1U:
-        case 2U:
-            frames = 2U;
-            break;
-        default:
-            frames = (len >= 2U) ? (uint32_t)(data[1] & 0x3FU) : 1U;
-            if (frames == 0U) {
-                frames = 1U;
-            }
-            break;
-    }
-    return frame_us * frames;
+    baidu_tts_lock(ctx);
+    ctx->tts_session_open = true;
+    ctx->tts_stream_start = false;
+    ctx->pcm_bytes = 0;
+    ctx->opus_pts_us = 0;
+    baidu_tts_unlock(ctx);
 }
 
 esp_err_t baidu_feed_tts_locked(esp_llm_baidu_ctx_t *ctx, const uint8_t *data, size_t len, bool eos)
 {
-    if (ctx == NULL || ctx->downlink_frame == NULL) {
+    if (ctx->downlink_frame == NULL) {
         return ESP_ERR_INVALID_STATE;
     }
     if (!eos && (data == NULL || len == 0)) {
@@ -391,12 +309,9 @@ esp_err_t baidu_feed_tts_locked(esp_llm_baidu_ctx_t *ctx, const uint8_t *data, s
         .type = ESP_MEDIA_TRACK_TYPE_AUDIO,
         .data = eos ? NULL : (void *)data,
         .size = eos ? 0 : len,
-        .flags = 0,
+        .flags = eos ? ESP_MEDIA_FRAME_FLAG_EOS : 0,
         .dts = ESP_LLM_PTS_ABSENT,
     };
-    if (eos) {
-        frame.flags |= ESP_MEDIA_FRAME_FLAG_EOS;
-    }
     if (ctx->tts_stream_start) {
         frame.flags |= ESP_MEDIA_FRAME_FLAG_KEY;
         ctx->tts_stream_start = false;
@@ -406,32 +321,17 @@ esp_err_t baidu_feed_tts_locked(esp_llm_baidu_ctx_t *ctx, const uint8_t *data, s
     if (ctx->downlink_codec == ESP_FOURCC_OPUS) {
         frame.pts = (int64_t)(ctx->opus_pts_us / 1000ULL);
         if (!eos) {
-            ctx->opus_pts_us += baidu_opus_packet_duration_us(data, len);
+            ctx->opus_pts_us += esp_llm_opus_packet_duration_us(data, len);
         }
     } else {
-        uint8_t channel = ctx->downlink_channel != 0 ? ctx->downlink_channel : 1U;
-        uint8_t bits = ctx->downlink_bits >= 8U ? ctx->downlink_bits : 16U;
-        uint32_t rate = ctx->downlink_rate != 0 ? ctx->downlink_rate : BAIDU_TTS_PCM_RATE;
-        frame.pts = esp_llm_pts_from_pcm(rate, channel, bits, &ctx->pcm_bytes, frame.size);
+        frame.pts = esp_llm_pts_from_pcm(ctx->downlink_rate, ctx->downlink_channel,
+                                         ctx->downlink_bits, &ctx->pcm_bytes, frame.size);
     }
     return ctx->downlink_frame(ctx->downlink_frame_ctx, &frame);
 }
 
-esp_err_t baidu_feed_tts(esp_llm_baidu_ctx_t *ctx, const uint8_t *data, size_t len, bool eos)
-{
-    if (!baidu_tts_lock(ctx)) {
-        return ESP_ERR_INVALID_STATE;
-    }
-    esp_err_t ret = baidu_feed_tts_locked(ctx, data, len, eos);
-    baidu_tts_unlock(ctx);
-    return ret;
-}
-
 void baidu_snapshot_reset_locked(esp_llm_baidu_ctx_t *ctx)
 {
-    if (ctx == NULL) {
-        return;
-    }
     free(ctx->uplink_jpeg);
     ctx->uplink_jpeg = NULL;
     ctx->uplink_jpeg_size = 0;
@@ -439,17 +339,11 @@ void baidu_snapshot_reset_locked(esp_llm_baidu_ctx_t *ctx)
 
 void baidu_snapshot_release(esp_llm_baidu_ctx_t *ctx)
 {
-    if (ctx == NULL) {
-        return;
-    }
     if (ctx->snap_mux == NULL) {
         baidu_snapshot_reset_locked(ctx);
         return;
     }
     if (xSemaphoreTake(ctx->snap_mux, pdMS_TO_TICKS(BAIDU_SNAPSHOT_LOCK_MS)) != pdTRUE) {
-        /* The uplink path still owns the buffer while send_video() runs; freeing it
-           here would pull it out from under the SDK. The next snapshot or stop
-           reclaims it instead. */
         ESP_LOGW(TAG, "Snapshot release: lock busy, deferring reset");
         return;
     }
@@ -460,8 +354,8 @@ void baidu_snapshot_release(esp_llm_baidu_ctx_t *ctx)
 void baidu_on_video_data(esp_llm_baidu_ctx_t *ctx, const uint8_t *data, size_t len,
                          int img_type, int width, int height)
 {
-    if (ctx == NULL || data == NULL || len == 0 ||
-        !baidu_stream_on(&ctx->cfg, ESP_LLM_MEDIA_STREAM_VIDEO_DN)) {
+    if (data == NULL || len == 0 ||
+        esp_llm_stream_info(&ctx->cfg.service, ESP_LLM_MEDIA_STREAM_VIDEO_DN) == NULL) {
         return;
     }
     if (ctx->downlink_frame == NULL) {
@@ -476,7 +370,6 @@ void baidu_on_video_data(esp_llm_baidu_ctx_t *ctx, const uint8_t *data, size_t l
         .pts = esp_llm_pts_from_video_fps(ctx->downlink_fps, &ctx->video_frames),
         .dts = ESP_LLM_PTS_ABSENT,
     };
-    /* Per-frame trace: VERBOSE so the callback thread is not blocked on the UART. */
     ESP_LOGV(TAG, "[VIDEO] Received: %zu bytes, %dx%d type=%d", len, width, height, img_type);
     esp_err_t ret = ctx->downlink_frame(ctx->downlink_frame_ctx, &frame);
     if (ret != ESP_OK) {
@@ -484,17 +377,13 @@ void baidu_on_video_data(esp_llm_baidu_ctx_t *ctx, const uint8_t *data, size_t l
     }
 }
 
-void baidu_ctx_cleanup(esp_llm_baidu_ctx_t *ctx, bool release_active)
+static void baidu_ctx_cleanup(esp_llm_baidu_ctx_t *ctx, bool release_active)
 {
-    if (ctx == NULL) {
-        return;
-    }
-
     ctx->started = false;
     if (release_active) {
-        baidu_deactivate_ctx(ctx);
+        baidu_callbacks_disable(ctx, true);
     }
-    if (ctx->mode_ops != NULL && ctx->mode_ops->stop != NULL) {
+    if (ctx->mode_ops != NULL && ctx->mode_ops->stop != NULL && ctx->engine_mux != NULL) {
         esp_err_t ret = ctx->mode_ops->stop(ctx);
         if (ret != ESP_OK) {
             ESP_LOGW(TAG, "Cleanup mode stop failed: %s", esp_err_to_name(ret));
@@ -508,30 +397,21 @@ void baidu_ctx_cleanup(esp_llm_baidu_ctx_t *ctx, bool release_active)
 
     if (ctx->evt_group != NULL) {
         vEventGroupDelete(ctx->evt_group);
-        ctx->evt_group = NULL;
     }
     if (ctx->tts_mux != NULL) {
         vSemaphoreDelete(ctx->tts_mux);
-        ctx->tts_mux = NULL;
     }
     if (ctx->snap_mux != NULL) {
         vSemaphoreDelete(ctx->snap_mux);
-        ctx->snap_mux = NULL;
     }
     if (ctx->engine_mux != NULL) {
         vSemaphoreDelete(ctx->engine_mux);
-        ctx->engine_mux = NULL;
     }
     free(ctx->query_text);
-    ctx->query_text = NULL;
     if (ctx->config_strings != NULL) {
-        /* Holds copies of app_id, license_key and token; do not leave them on the heap. */
         mbedtls_platform_zeroize(ctx->config_strings, ctx->config_strings_size);
     }
     free(ctx->config_strings);
-    ctx->config_strings = NULL;
-    ctx->config_strings_size = 0;
-
     free(ctx);
 }
 
@@ -546,23 +426,18 @@ static esp_err_t baidu_adapter_create(const void *adapter_cfg, size_t adapter_cf
 
     const esp_llm_baidu_cfg_t *cfg = (const esp_llm_baidu_cfg_t *)adapter_cfg;
     const esp_llm_baidu_mode_ops_t *mode_ops = NULL;
-    switch (cfg->mode) {
-        case ESP_LLM_BAIDU_MODE_INTERCOM:
-            mode_ops = &baidu_intercom_mode_ops;
-            break;
-        case ESP_LLM_BAIDU_MODE_AGENT:
-            mode_ops = &baidu_agent_mode_ops;
-            break;
-        default:
-            ESP_LOGE(TAG, "Adapter create failed: unsupported mode=%d", (int)cfg->mode);
-            return ESP_ERR_INVALID_ARG;
+    if (cfg->mode == ESP_LLM_BAIDU_MODE_INTERCOM) {
+        mode_ops = &baidu_intercom_mode_ops;
+    } else if (cfg->mode == ESP_LLM_BAIDU_MODE_AGENT) {
+        mode_ops = &baidu_agent_mode_ops;
+    } else {
+        ESP_LOGE(TAG, "Adapter create failed: unsupported mode=%d", (int)cfg->mode);
+        return ESP_ERR_INVALID_ARG;
     }
 
     *out_ctx = NULL;
-
     esp_llm_baidu_ctx_t *ctx = calloc(1, sizeof(*ctx));
     if (ctx == NULL) {
-        ESP_LOGE(TAG, "Adapter create failed: memory allocation failed");
         return ESP_ERR_NO_MEM;
     }
 
@@ -583,15 +458,12 @@ static esp_err_t baidu_adapter_create(const void *adapter_cfg, size_t adapter_cf
 
     esp_err_t ret = validate_mode_config(ctx);
     if (ret != ESP_OK) {
-        baidu_ctx_cleanup(ctx, false);
-        return ret;
+        goto fail;
     }
     ret = own_config_strings(ctx);
     if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "Adapter create failed: copy config strings returned %s",
-                 esp_err_to_name(ret));
-        baidu_ctx_cleanup(ctx, false);
-        return ret;
+        ESP_LOGE(TAG, "Adapter create failed: copy config strings returned %s", esp_err_to_name(ret));
+        goto fail;
     }
 
     if (ctx->cfg.mode == ESP_LLM_BAIDU_MODE_AGENT) {
@@ -611,9 +483,8 @@ static esp_err_t baidu_adapter_create(const void *adapter_cfg, size_t adapter_cf
 
         ctx->query_text = calloc(1, (size_t)ctx->cfg.agent.prompt.query_buf_size);
         if (ctx->query_text == NULL) {
-            ESP_LOGE(TAG, "Adapter create failed: query buffer allocation failed");
-            baidu_ctx_cleanup(ctx, false);
-            return ESP_ERR_NO_MEM;
+            ret = ESP_ERR_NO_MEM;
+            goto fail;
         }
     }
 
@@ -621,18 +492,13 @@ static esp_err_t baidu_adapter_create(const void *adapter_cfg, size_t adapter_cf
                                  ctx->cfg.mode == ESP_LLM_BAIDU_MODE_AGENT ? &ctx->resolved_scene : NULL);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Adapter create failed: stream configuration is not supported");
-        baidu_ctx_cleanup(ctx, false);
-        return ret;
+        goto fail;
     }
     if (ctx->cfg.mode == ESP_LLM_BAIDU_MODE_AGENT) {
-        /* Reject strings that do not fit the SDK's fixed-size fields now instead of
-           failing later with a truncated credential. */
         ret = baidu_agent_check_params(ctx);
         if (ret != ESP_OK) {
-            ESP_LOGE(TAG, "Adapter create failed: agent parameters returned %s",
-                     esp_err_to_name(ret));
-            baidu_ctx_cleanup(ctx, false);
-            return ret;
+            ESP_LOGE(TAG, "Adapter create failed: agent parameters returned %s", esp_err_to_name(ret));
+            goto fail;
         }
     }
 
@@ -642,28 +508,29 @@ static esp_err_t baidu_adapter_create(const void *adapter_cfg, size_t adapter_cf
     ctx->engine_mux = xSemaphoreCreateRecursiveMutex();
     if (ctx->evt_group == NULL || ctx->snap_mux == NULL ||
         ctx->tts_mux == NULL || ctx->engine_mux == NULL) {
-        ESP_LOGE(TAG, "Adapter create failed: synchronization object allocation failed");
-        baidu_ctx_cleanup(ctx, false);
-        return ESP_ERR_NO_MEM;
+        ret = ESP_ERR_NO_MEM;
+        goto fail;
     }
 
     baidu_apply_downlink_audio_profile(ctx);
     ctx->tts_session_open = true;
     ret = baidu_activate_ctx(ctx);
     if (ret != ESP_OK) {
-        baidu_ctx_cleanup(ctx, false);
-        return ret;
+        goto fail;
     }
     *out_ctx = ctx;
     ESP_LOGI(TAG, "Create '%s': adapter context created", ESP_LLM_ADAPTER_BAIDU);
     return ESP_OK;
+
+fail:
+    baidu_ctx_cleanup(ctx, false);
+    return ret;
 }
 
 static esp_err_t baidu_adapter_destroy(void *adapter_ctx)
 {
     esp_llm_baidu_ctx_t *ctx = (esp_llm_baidu_ctx_t *)adapter_ctx;
     if (ctx == NULL) {
-        ESP_LOGE(TAG, "Adapter destroy failed: context is NULL");
         return ESP_ERR_INVALID_ARG;
     }
     baidu_ctx_cleanup(ctx, true);
@@ -674,31 +541,18 @@ static esp_err_t baidu_adapter_destroy(void *adapter_ctx)
 static esp_err_t baidu_adapter_start(void *adapter_ctx)
 {
     esp_llm_baidu_ctx_t *ctx = (esp_llm_baidu_ctx_t *)adapter_ctx;
-    if (ctx == NULL || ctx->mode_ops == NULL) {
-        ESP_LOGE(TAG, "Adapter start failed: context or mode operations are NULL");
-        return ESP_ERR_INVALID_ARG;
-    }
     if (ctx->started) {
         return ESP_OK;
     }
 
-    /* Reset per-session state before reopening SDK callbacks. */
-    if (baidu_tts_lock(ctx)) {
-        ctx->tts_session_open = true;
-        ctx->tts_stream_start = false;
-        ctx->pcm_bytes = 0;
-        ctx->opus_pts_us = 0;
-        baidu_tts_unlock(ctx);
-    }
-    if (baidu_engine_lock(ctx)) {
-        memset(ctx->fc_id, 0, sizeof(ctx->fc_id));
-        baidu_engine_unlock(ctx);
-    }
+    baidu_tts_reset(ctx);
+    baidu_engine_lock(ctx);
+    memset(ctx->fc_id, 0, sizeof(ctx->fc_id));
+    baidu_engine_unlock(ctx);
     ctx->pending_snapshot = false;
     ctx->video_frames = 0;
     ctx->uplink_send_log_count = 0;
 
-    /* A previous stop() silenced SDK callbacks; reopen them for the new session. */
     baidu_callbacks_resume(ctx);
     esp_err_t ret = ctx->mode_ops->start(ctx);
     if (ret != ESP_OK) {
@@ -716,15 +570,6 @@ static esp_err_t baidu_adapter_start(void *adapter_ctx)
 static esp_err_t baidu_adapter_stop(void *adapter_ctx)
 {
     esp_llm_baidu_ctx_t *ctx = (esp_llm_baidu_ctx_t *)adapter_ctx;
-    if (ctx == NULL) {
-        ESP_LOGE(TAG, "Adapter stop failed: context is NULL");
-        return ESP_ERR_INVALID_ARG;
-    }
-    if (ctx->mode_ops == NULL) {
-        ESP_LOGE(TAG, "Adapter stop failed: mode operations are NULL");
-        return ESP_ERR_INVALID_STATE;
-    }
-
     ctx->started = false;
     ctx->pending_snapshot = false;
     esp_err_t ret = ctx->mode_ops->stop(ctx);
@@ -739,36 +584,24 @@ static esp_err_t baidu_adapter_stop(void *adapter_ctx)
 static esp_err_t baidu_adapter_send_text(void *adapter_ctx, const char *text)
 {
     esp_llm_baidu_ctx_t *ctx = (esp_llm_baidu_ctx_t *)adapter_ctx;
-    if (ctx == NULL || ctx->mode_ops == NULL || ctx->mode_ops->send_text == NULL) {
-        return ESP_ERR_INVALID_STATE;
-    }
     return ctx->mode_ops->send_text(ctx, text);
 }
 
 static esp_err_t baidu_adapter_send_frame(void *adapter_ctx, const esp_media_frame_t *frame)
 {
     esp_llm_baidu_ctx_t *ctx = (esp_llm_baidu_ctx_t *)adapter_ctx;
-    if (ctx == NULL || ctx->mode_ops == NULL || ctx->mode_ops->send_frame == NULL) {
-        return ESP_ERR_INVALID_STATE;
-    }
     return ctx->mode_ops->send_frame(ctx, frame);
 }
 
 static esp_err_t baidu_adapter_send_custom_data(void *adapter_ctx, const char *data)
 {
     esp_llm_baidu_ctx_t *ctx = (esp_llm_baidu_ctx_t *)adapter_ctx;
-    if (ctx == NULL || ctx->mode_ops == NULL || ctx->mode_ops->send_custom_data == NULL) {
-        return ESP_ERR_NOT_SUPPORTED;
-    }
     return ctx->mode_ops->send_custom_data(ctx, data);
 }
 
 static esp_err_t baidu_adapter_cancel_response(void *adapter_ctx)
 {
     esp_llm_baidu_ctx_t *ctx = (esp_llm_baidu_ctx_t *)adapter_ctx;
-    if (ctx == NULL || ctx->mode_ops == NULL || ctx->mode_ops->cancel_response == NULL) {
-        return ESP_ERR_NOT_SUPPORTED;
-    }
     return ctx->mode_ops->cancel_response(ctx);
 }
 
@@ -816,20 +649,15 @@ esp_err_t esp_llm_baidu_create(const esp_llm_baidu_cfg_t *cfg,
         return ESP_ERR_INVALID_ARG;
     }
     const esp_llm_adapter_desc_t *desc = NULL;
-    switch (cfg->mode) {
-        case ESP_LLM_BAIDU_MODE_AGENT:
-            desc = &s_baidu_agent_desc;
-            break;
-        case ESP_LLM_BAIDU_MODE_INTERCOM:
-            desc = &s_baidu_intercom_desc;
-            break;
-        default:
-            ESP_LOGE(TAG, "Create failed: unsupported mode=%d", (int)cfg->mode);
-            return ESP_ERR_INVALID_ARG;
+    if (cfg->mode == ESP_LLM_BAIDU_MODE_AGENT) {
+        desc = &s_baidu_agent_desc;
+    } else if (cfg->mode == ESP_LLM_BAIDU_MODE_INTERCOM) {
+        desc = &s_baidu_intercom_desc;
+    } else {
+        ESP_LOGE(TAG, "Create failed: unsupported mode=%d", (int)cfg->mode);
+        return ESP_ERR_INVALID_ARG;
     }
-    esp_llm_service_cfg_t service_cfg = cfg->service;
-    return esp_llm_service_create(desc, cfg, sizeof(*cfg),
-                                  &service_cfg, out_service);
+    return esp_llm_service_create(desc, cfg, sizeof(*cfg), &cfg->service, out_service);
 }
 
 esp_err_t esp_llm_baidu_send_text_to_tts(esp_llm_service_t *service, const char *text)
@@ -846,7 +674,7 @@ esp_err_t esp_llm_baidu_send_text_to_tts(esp_llm_service_t *service, const char 
         return ret;
     }
     baidu_chat_agent_engine_send_text_to_TTS(ctx->engine, text);
-    baidu_exit_control(ctx);
+    baidu_engine_unlock(ctx);
     return ESP_OK;
 }
 
@@ -865,50 +693,22 @@ esp_err_t esp_llm_baidu_send_function_call_result(esp_llm_service_t *service,
         ESP_LOGE(TAG, "Send function call result failed: %s", esp_err_to_name(ret));
         return ret;
     }
-    /* fc_id is written under the same mutex by the FUNCTION_CALL callback. */
     const char *call_id = (id != NULL && id[0] != '\0') ? id : ctx->fc_id;
     if (call_id[0] == '\0') {
-        baidu_exit_control(ctx);
+        baidu_engine_unlock(ctx);
         ESP_LOGE(TAG, "Send function call result failed: no call id is available");
         return ESP_ERR_INVALID_STATE;
     }
     baidu_chat_agent_engine_send_functioncall_result(ctx->engine, call_id, result);
-    baidu_exit_control(ctx);
-    return ESP_OK;
-}
-
-esp_err_t esp_llm_baidu_set_enhance_query(esp_llm_service_t *service,
-                                          esp_llm_baidu_enhance_query_t type,
-                                          const char *pre_query,
-                                          const char *post_query)
-{
-    if (type < ESP_LLM_BAIDU_ENHANCE_QUERY_NONE || type > ESP_LLM_BAIDU_ENHANCE_QUERY_BOTHWAY) {
-        ESP_LOGE(TAG, "Set enhance query failed: type %d is out of range", (int)type);
-        return ESP_ERR_INVALID_ARG;
-    }
-
-    esp_llm_baidu_ctx_t *ctx = NULL;
-    esp_err_t ret = baidu_enter_control(service, ESP_LLM_BAIDU_MODE_AGENT, &ctx);
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "Set enhance query failed: %s", esp_err_to_name(ret));
-        return ret;
-    }
-    baidu_chat_agent_engine_set_enhance_query(ctx->engine, (int)type,
-                                              pre_query != NULL ? pre_query : "",
-                                              post_query != NULL ? post_query : "");
-    baidu_exit_control(ctx);
+    baidu_engine_unlock(ctx);
     return ESP_OK;
 }
 
 esp_err_t esp_llm_baidu_backend_acquire(esp_llm_service_t *service,
                                         esp_llm_baidu_backend_t *out_backend)
 {
-    if (out_backend == NULL) {
-        ESP_LOGE(TAG, "Acquire backend failed: out_backend is NULL");
-        return ESP_ERR_INVALID_ARG;
-    }
-    if (service == NULL) {
-        ESP_LOGE(TAG, "Acquire backend failed: service is NULL");
+    if (service == NULL || out_backend == NULL) {
+        ESP_LOGE(TAG, "Acquire backend failed: invalid argument");
         return ESP_ERR_INVALID_ARG;
     }
 
@@ -926,51 +726,36 @@ esp_err_t esp_llm_baidu_backend_acquire(esp_llm_service_t *service,
         return ret;
     }
 
-    /* Atomically pin the active context owned by service and claim the borrow
-       slot so destroy cannot complete and concurrent acquires cannot race. */
     TaskHandle_t self = xTaskGetCurrentTaskHandle();
     esp_llm_baidu_ctx_t *ctx = NULL;
     bool already_borrowed = false;
-    portENTER_CRITICAL(&s_active_ctx_lock);
+    _lock_acquire(&s_active_ctx_lock);
     if (s_borrowed_ctx != NULL) {
         already_borrowed = true;
-    } else if (s_active_ctx != NULL && s_active_ctx == svc_ctx &&
-               s_active_ctx->callbacks_enabled) {
+    } else if (s_active_ctx == svc_ctx && s_active_ctx->callbacks_enabled) {
         ctx = s_active_ctx;
         ctx->callback_refs++;
         s_borrowed_ctx = ctx;
-        s_borrowed_service = service;
         s_borrower_task = self;
     }
-    portEXIT_CRITICAL(&s_active_ctx_lock);
+    _lock_release(&s_active_ctx_lock);
 
-    if (already_borrowed) {
-        ESP_LOGE(TAG, "Acquire backend failed: a borrow is already outstanding");
-        return ESP_ERR_INVALID_STATE;
-    }
-    if (ctx == NULL) {
-        ESP_LOGE(TAG, "Acquire backend failed: adapter context is not active");
-        return ESP_ERR_INVALID_STATE;
-    }
-    if (!baidu_engine_lock(ctx)) {
-        portENTER_CRITICAL(&s_active_ctx_lock);
-        s_borrowed_ctx = NULL;
-        s_borrowed_service = NULL;
-        s_borrower_task = NULL;
-        portEXIT_CRITICAL(&s_active_ctx_lock);
-        baidu_callback_exit(ctx);
-        ESP_LOGE(TAG, "Acquire backend failed: engine lock is unavailable");
+    if (already_borrowed || ctx == NULL) {
+        ESP_LOGE(TAG, "Acquire backend failed: %s",
+                 already_borrowed ? "a borrow is already outstanding" : "adapter context is not active");
         return ESP_ERR_INVALID_STATE;
     }
 
-    bool backend_ready = ctx->connected && (ctx->cfg.mode == ESP_LLM_BAIDU_MODE_AGENT ? ctx->engine != NULL : ctx->rtc_client != NULL);
+    baidu_engine_lock(ctx);
+    bool backend_ready = ctx->connected &&
+                         (ctx->cfg.mode == ESP_LLM_BAIDU_MODE_AGENT ? ctx->engine != NULL
+                                                                    : ctx->rtc_client != NULL);
     if (!backend_ready) {
         baidu_engine_unlock(ctx);
-        portENTER_CRITICAL(&s_active_ctx_lock);
+        _lock_acquire(&s_active_ctx_lock);
         s_borrowed_ctx = NULL;
-        s_borrowed_service = NULL;
         s_borrower_task = NULL;
-        portEXIT_CRITICAL(&s_active_ctx_lock);
+        _lock_release(&s_active_ctx_lock);
         baidu_callback_exit(ctx);
         ESP_LOGE(TAG, "Acquire backend failed: backend session is not connected");
         return ESP_ERR_INVALID_STATE;
@@ -1000,26 +785,21 @@ esp_err_t esp_llm_baidu_backend_release(esp_llm_service_t *service)
     esp_llm_baidu_ctx_t *ctx = NULL;
     bool wrong_owner = false;
 
-    portENTER_CRITICAL(&s_active_ctx_lock);
+    _lock_acquire(&s_active_ctx_lock);
     if (s_borrowed_ctx != NULL) {
-        if (s_borrowed_ctx == svc_ctx && s_borrowed_service == service &&
-            s_borrower_task == self) {
+        if (s_borrowed_ctx == svc_ctx && s_borrower_task == self) {
             ctx = s_borrowed_ctx;
             s_borrowed_ctx = NULL;
-            s_borrowed_service = NULL;
             s_borrower_task = NULL;
         } else {
             wrong_owner = true;
         }
     }
-    portEXIT_CRITICAL(&s_active_ctx_lock);
+    _lock_release(&s_active_ctx_lock);
 
-    if (wrong_owner) {
-        ESP_LOGE(TAG, "Release backend failed: service or calling task does not own the borrow");
-        return ESP_ERR_INVALID_STATE;
-    }
-    if (ctx == NULL) {
-        ESP_LOGE(TAG, "Release backend failed: no borrow is outstanding");
+    if (wrong_owner || ctx == NULL) {
+        ESP_LOGE(TAG, "Release backend failed: %s",
+                 wrong_owner ? "service or calling task does not own the borrow" : "no borrow is outstanding");
         return ESP_ERR_INVALID_STATE;
     }
     baidu_engine_unlock(ctx);

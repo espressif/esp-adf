@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.5.1
+
+- Removed unused `esp_tongyi_send_payload_json()` API.
+
 ## v0.5.0
 
 First intended public release.
@@ -10,7 +14,7 @@ First intended public release.
 - Events: `CONNECTED`, `DISCONNECTED`, `SESSION_READY`, `AUDIO`, `DIALOG_STATE`, `SPEECH_*`, `RESPONDING_*`, `ERROR`.
 - Callback data is `const` and valid only during the callback. Raw WebSocket handles are not exposed.
 - Directives are `esp_tongyi_send_directive()` / `esp_tongyi_post_directive()`.
-- Text / image / custom payload: `esp_tongyi_send_text()`, `esp_tongyi_send_image()`, `esp_tongyi_send_payload_json()`.
+- Text / image: `esp_tongyi_send_text()`, `esp_tongyi_send_image()`.
 - Control task owns heartbeat and reconnect; timer callbacks only enqueue work.
 - WebSocket RX assembler validates fragment bounds, order, and size limits.
 - Sends require a full write; partial WebSocket sends are failures.

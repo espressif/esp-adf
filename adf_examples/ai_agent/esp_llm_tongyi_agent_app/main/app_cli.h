@@ -33,9 +33,16 @@ esp_err_t app_cli_start(tongyi_app_media_t *media, esp_llm_service_t *llm);
 /**
  * @brief  Stop and destroy the UART CLI
  *
+ *         Retains CLI state if stopping or destroying fails so the caller can
+ *         retry before tearing down referenced media or LLM services.
+ *
  * @note  Safe when the CLI was never started.
+ *
+ * @return
+ *       - ESP_OK  On success or when CLI is already stopped
+ *       - Others  First error returned while stopping or destroying CLI
  */
-void app_cli_stop(void);
+esp_err_t app_cli_stop(void);
 
 #ifdef __cplusplus
 }

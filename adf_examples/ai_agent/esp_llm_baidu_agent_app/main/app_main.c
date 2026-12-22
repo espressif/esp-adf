@@ -22,11 +22,9 @@
 
 #include "app_agent.h"
 
-#define APP_WIFI_PROFILE_COUNT      1
-#define APP_WIFI_PROFILE_PRIORITY   5
-#define APP_WIFI_CONNECT_ATTEMPTS   3
-#define APP_AGENT_DESTROY_TRIES     5
-#define APP_AGENT_DESTROY_DELAY_MS  200
+#define APP_WIFI_PROFILE_COUNT     1
+#define APP_WIFI_PROFILE_PRIORITY  5
+#define APP_WIFI_CONNECT_ATTEMPTS  3
 
 static const char *TAG = "APP_MAIN";
 
@@ -39,27 +37,17 @@ typedef struct {
     esp_wifi_service_t              *wifi;            /*!< Application-owned Wi-Fi service */
 } app_network_t;
 
-static void record_first_error(esp_err_t *result, esp_err_t error)
-{
-    if (*result == ESP_OK && error != ESP_OK) {
-        *result = error;
-    }
-}
-
 static esp_err_t app_network_stop(app_network_t *network)
 {
     if (network == NULL) {
-        ESP_LOGE(TAG, "Stop network failed: network context is NULL");
-        return ESP_ERR_INVALID_ARG;
+        return ESP_OK;
     }
-
-    esp_err_t result = ESP_OK;
     if (network->wifi != NULL) {
         esp_err_t ret = esp_wifi_service_destroy(network->wifi);
         if (ret != ESP_OK) {
-            ESP_LOGW(TAG, "Destroy Wi-Fi service failed: %s", esp_err_to_name(ret));
+            ESP_LOGE(TAG, "Destroy Wi-Fi service failed: %s", esp_err_to_name(ret));
+            return ret;
         }
-        record_first_error(&result, ret);
         network->wifi = NULL;
     }
     if (network->profile_manager != NULL) {
@@ -70,7 +58,7 @@ static esp_err_t app_network_stop(app_network_t *network)
         esp_config_storage_deinit(network->storage);
         network->storage = NULL;
     }
-    return result;
+    return ESP_OK;
 }
 
 static esp_err_t app_network_start(app_network_t *network)
@@ -133,12 +121,7 @@ static esp_err_t app_network_start(app_network_t *network)
     goto fail;
 
 fail:
-    {
-        esp_err_t cleanup_ret = app_network_stop(network);
-        if (cleanup_ret != ESP_OK) {
-            ESP_LOGW(TAG, "Network startup cleanup failed: %s", esp_err_to_name(cleanup_ret));
-        }
-    }
+    app_network_stop(network);
     return ret;
 }
 
@@ -192,7 +175,7 @@ static void app_platform_stop(void)
 
 void app_main(void)
 {
-    app_network_t network = {0};
+    static app_network_t network;
     app_agent_t *agent = NULL;
     esp_err_t result = app_platform_start();
 
@@ -209,6 +192,7 @@ void app_main(void)
     if (result == ESP_OK) {
         ESP_LOGI(TAG, "Baidu agent is ready");
         if (CONFIG_BAIDU_RUN_TIME_SEC == 0) {
+            /* Return cleanly from app_main; services keep running on their own tasks. */
             return;
         }
         for (int elapsed_sec = 0; elapsed_sec < CONFIG_BAIDU_RUN_TIME_SEC; elapsed_sec++) {
@@ -218,27 +202,24 @@ void app_main(void)
     }
 
     if (agent != NULL) {
-        for (int i = 0; i < APP_AGENT_DESTROY_TRIES && agent != NULL; i++) {
-            if (i > 0) {
-                vTaskDelay(pdMS_TO_TICKS(APP_AGENT_DESTROY_DELAY_MS));
+        esp_err_t ret = app_agent_destroy(&agent);
+        if (ret != ESP_OK && result == ESP_OK) {
+            result = ret;
+        }
+        if (agent != NULL) {
+            ESP_LOGE(TAG, "Application cleanup stopped: agent resources are retained for retry");
+            if (result != ESP_OK) {
+                ESP_LOGE(TAG, "Application stopped with error: %s", esp_err_to_name(result));
             }
-            esp_err_t ret = app_agent_destroy(&agent);
-            if (ret != ESP_OK) {
-                ESP_LOGW(TAG, "Destroy agent failed: %s", esp_err_to_name(ret));
-            }
-            record_first_error(&result, ret);
+            return;
         }
     }
-    if (agent != NULL) {
-        ESP_LOGE(TAG, "Application cleanup stopped: agent resources are retained for retry");
+    if (app_network_stop(&network) != ESP_OK) {
+        ESP_LOGE(TAG, "Application cleanup stopped: network resources are retained for retry");
+        if (result != ESP_OK) {
+            ESP_LOGE(TAG, "Application stopped with error: %s", esp_err_to_name(result));
+        }
         return;
-    }
-    {
-        esp_err_t ret = app_network_stop(&network);
-        if (ret != ESP_OK) {
-            ESP_LOGW(TAG, "Stop network failed: %s", esp_err_to_name(ret));
-        }
-        record_first_error(&result, ret);
     }
     app_platform_stop();
 

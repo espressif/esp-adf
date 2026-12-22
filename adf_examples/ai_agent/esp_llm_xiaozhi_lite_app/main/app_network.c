@@ -10,6 +10,7 @@
 #include "esp_mac.h"
 #include "esp_netif.h"
 #include "sdkconfig.h"
+#include "soc/soc_caps.h"
 
 #ifdef CONFIG_XIAOZHI_LITE_HTTP_PROV
 #include "esp_wifi_service_prov_http.h"
@@ -66,12 +67,17 @@ esp_err_t app_network_start(app_t *app)
 #ifdef CONFIG_XIAOZHI_LITE_HTTP_PROV
     {
         uint8_t mac[APP_MAC_BYTES];
+#if SOC_WIFI_SUPPORTED
         ret = esp_read_mac(mac, ESP_MAC_WIFI_SOFTAP);
-        if (ret != ESP_OK) {
-            ESP_LOGE(TAG, "Create provisioning failed: cannot read MAC");
-            goto fail;
+#else
+        ret = esp_read_mac(mac, ESP_MAC_BASE);
+#endif  /* SOC_WIFI_SUPPORTED */
+        if (ret == ESP_OK) {
+            snprintf(network->ap_ssid, sizeof(network->ap_ssid), "Xiaozhi-%02X%02X", mac[4], mac[5]);
+        } else {
+            ESP_LOGW(TAG, "Read MAC for provisioning SSID failed (%s), using default SSID", esp_err_to_name(ret));
+            snprintf(network->ap_ssid, sizeof(network->ap_ssid), "Xiaozhi");
         }
-        snprintf(network->ap_ssid, sizeof(network->ap_ssid), "Xiaozhi-%02X%02X", mac[4], mac[5]);
         esp_wifi_service_prov_http_config_t cfg = {
             .name = "xz_lite_provision",
             .profile_manager = network->profiles,
@@ -176,21 +182,13 @@ esp_err_t app_network_stop(app_t *app)
         return ESP_ERR_INVALID_ARG;
     }
     app_network_t *network = &app->network;
-    esp_err_t result = ESP_OK;
     if (network->service != NULL) {
         (void)esp_service_event_unsubscribe(ESP_SERVICE_BASE(network->service), NULL, ADF_EVENT_ANY_ID);
-        esp_err_t ret = esp_service_stop(ESP_SERVICE_BASE(network->service));
-        if (result == ESP_OK && ret != ESP_OK) {
-            result = ret;
-        }
-        ret = esp_wifi_service_destroy(network->service);
+        (void)esp_service_stop(ESP_SERVICE_BASE(network->service));
+        esp_err_t ret = esp_wifi_service_destroy(network->service);
         if (ret != ESP_OK) {
-            if (result == ESP_OK) {
-                result = ret;
-            }
-            ESP_LOGE(TAG, "Destroy Wi-Fi service failed: %s; retaining network dependencies",
-                     esp_err_to_name(ret));
-            return result;
+            ESP_LOGE(TAG, "Destroy Wi-Fi service failed: %s", esp_err_to_name(ret));
+            return ret;
         }
         network->service = NULL;
     }
@@ -208,5 +206,5 @@ esp_err_t app_network_stop(app_t *app)
         esp_config_storage_deinit(network->storage);
         network->storage = NULL;
     }
-    return result;
+    return ESP_OK;
 }

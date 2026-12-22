@@ -51,11 +51,11 @@ menu "Coze LLM agent application"
 
         config COZE_WIFI_SSID
             string "Wi-Fi SSID"
-            default "xtworks"
+            default "myssid"
 
         config COZE_WIFI_PASSWORD
             string "Wi-Fi password"
-            default "esp123456"
+            default "mypasswd"
 
         config COZE_WIFI_CONNECT_TIMEOUT_MS
             int "Wi-Fi connection timeout (ms)"

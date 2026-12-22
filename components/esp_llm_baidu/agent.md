@@ -105,7 +105,7 @@ owns capture and player; the adapter does not open the codec device.
 
 ## Extra API
 
-All three are agent-mode only; intercom returns `ESP_ERR_NOT_SUPPORTED`. They are
+Both are agent-mode only; intercom returns `ESP_ERR_NOT_SUPPORTED`. They are
 control-plane calls and must not overlap with other control calls.
 
 - `esp_llm_baidu_send_text_to_tts(service, text)` speaks UTF-8 through the agent
@@ -115,8 +115,6 @@ control-plane calls and must not overlap with other control calls.
   `FUNCTION_CALL` event. Pass `NULL` for `id` to answer the most recent call; the
   backend raises them one turn at a time. Pass an explicit id when the answer is
   produced asynchronously.
-- `esp_llm_baidu_set_enhance_query(service, type, pre, post)` wraps every user
-  query with extra context. `ESP_LLM_BAIDU_ENHANCE_QUERY_NONE` clears it.
 
 `esp_llm_service_send_custom_data()` is wired for both modes: agent forwards the
 string as an engine event (`[E]:` / `[SET]:` commands), intercom broadcasts it to
@@ -155,18 +153,20 @@ ESP_ERROR_CHECK(esp_llm_baidu_create(&cfg, &llm));
 /* link enabled streams, subscribe, then start player → LLM → capture */
 ```
 
-When the LCD player is used, TTS audio and generated video share one player.
+When the LCD player is used, TTS audio and generated video share one downlink cache by default; set `cfg.service.disable_shared_downlink_cache = true` when their playback lifecycles differ and link `AUDIO_DN` and `VIDEO_DN` to separate player streams.
 
 ## Events
 
-| `common_id` | Typical `backend_event_name` | Payload |
-|---|---|---|
-| `CONNECTED` | `CALL_STATE` / `CONNECTION_STATE` | join / connected; emitted once per down-to-up transition |
-| `DISCONNECTED` | `CONNECTION_STATE` | engine down |
-| `MEDIA_READY` | `MEDIA_SETUP` | media path ready |
-| `TEXT` | `ASR` / `AGENT_SUBTITLE` | user or assistant text; `last_payload` is false for partial results |
-| `ERROR` | `ERROR` / `CALL_STATE` / `RECONNECT_FAILED` | text |
-| `WAKEUP` / `VAD` | — | from AFE |
+Common events (`common_id != ESP_LLM_EVENT_NONE`) clear `backend_event_name` to `NULL` before publish:
+
+| `common_id` | Payload |
+|---|---|
+| `CONNECTED` | join / connected; emitted once per down-to-up transition |
+| `DISCONNECTED` | engine down |
+| `MEDIA_READY` | media path ready |
+| `TEXT` | user or assistant text; `last_payload` is false for partial results |
+| `ERROR` | text |
+| `WAKEUP` / `VAD` | from AFE |
 
 Raw backend names (`ESP_LLM_EVENT_NONE`):
 

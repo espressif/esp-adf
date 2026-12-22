@@ -31,7 +31,6 @@ typedef struct esp_tongyi_transport esp_tongyi_transport_t;
 typedef struct {
     uint8_t *buf;                /*!< Assembled payload buffer */
     size_t   cap;                /*!< Allocated capacity in bytes */
-    size_t   expected;           /*!< Total payload length expected across frames so far */
     size_t   received;           /*!< Total message bytes copied so far */
     size_t   frame_expected;     /*!< Payload length announced by the current WebSocket frame */
     size_t   frame_received;     /*!< Bytes copied so far for the current WebSocket frame */

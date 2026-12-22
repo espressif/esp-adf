@@ -13,7 +13,7 @@ Core files:
 - `include/esp_llm_common.h` — events, audio-AI policy
 - `include/esp_llm_scheduler.h` — service name, uplink task names
 - `include/esp_llm_service_mcp.h` — optional MCP tools
-- `private_include/esp_llm_adapter_utils.h` — adapter-only helpers: PTS derivation and `esp_llm_adapter_ctx_get()`
+- `private_include/esp_llm_adapter_utils.h` — adapter-only helpers: PTS derivation, `esp_llm_adapter_ctx_get()`, `esp_llm_stream_info()`, and `esp_llm_opus_packet_duration_us()`
 
 Backend-specific public APIs (for example `esp_llm_volc_send_text_to_tts()`)
 resolve their adapter context with `esp_llm_adapter_ctx_get(service, name, &ctx)`.
@@ -22,7 +22,7 @@ another backend's service. State checks and locking stay with the adapter.
 
 Lifecycle uses `esp_service_start()` / `esp_service_stop()` on `ESP_SERVICE_BASE(llm)`. Do not invent LLM-specific start/stop APIs.
 
-Verify the contract with `test_apps` (unity + test-only mock). Product backends live in `esp_llm_baidu`, `esp_llm_volc`, `esp_llm_coze`, `esp_llm_tongyi`.
+Verify the contract with `test_apps` (unity + test-only mock). Product backends live in `esp_llm_baidu`, `esp_llm_volc`, `esp_llm_coze`, `esp_llm_tongyi`, `esp_llm_xiaozhi`.
 
 ## Ownership
 
@@ -107,10 +107,10 @@ On LLM start, each enabled and linked uplink runs its own consume task: `acquire
 
 Pick one or both:
 
-- **Provider (default):** LLM exports one shared dual-track provider. App links `AUDIO_DN` (or `VIDEO_DN` if audio is unused) once to `esp_audio_player_service` (audio-only) or `esp_video_player_service` (audio + video), both sharing the `esp_player_service` interface.
+- **Provider (default):** LLM exports one shared dual-track cache. App links `AUDIO_DN` (or `VIDEO_DN` if audio is unused) once to `esp_audio_player_service` (audio-only) or `esp_video_player_service` (audio + video), both sharing the `esp_player_service` interface. Shared mode assumes audio and video downlinks end EOS together; set `cfg.service.disable_shared_downlink_cache = true` to export independent `AUDIO_DN` and `VIDEO_DN` caches to separate player streams when their lifecycles differ.
 - **Callback tap:** set `cfg.service.downlink_cb`. It observes every downlink frame (`frame->type` is AUDIO or VIDEO) and does not replace the provider. Link a player as well if the application still wants playback. Frame is valid only during the callback; copy if it must outlive the call.
 
-Adapters must fill `frame->pts` (`esp_llm_pts_from_pcm()` / `esp_llm_pts_from_video_fps()`). `ESP_LLM_PTS_ABSENT` is `-1`; 0 ms is a valid start. If DTS is not independent, set `dts` to PTS or `ESP_LLM_PTS_ABSENT`. Call `esp_llm_service_set_downlink_cache_size()` before link if needed; it is rejected after the provider is exported.
+Adapters must fill `frame->pts` (`esp_llm_pts_from_pcm()` / `esp_llm_pts_from_video_fps()`). `ESP_LLM_PTS_ABSENT` is `-1`; 0 ms is a valid start. If DTS is not independent, set `dts` to PTS or `ESP_LLM_PTS_ABSENT`. Set `cfg.service.audio_downlink_cache_size` / `video_downlink_cache_size` at create (0 uses 16 KB / 128 KB defaults), or call `esp_llm_service_set_downlink_cache_size()` before link; it is rejected after any downlink provider is exported.
 
 `ESP_MEDIA_FRAME_FLAG_EOS` is forwarded. `ESP_MEDIA_FRAME_FLAG_KEY` marks a new TTS utterance or video stream (reset the PTS cursor).
 

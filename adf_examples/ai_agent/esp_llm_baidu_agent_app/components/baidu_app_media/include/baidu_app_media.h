@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <stdbool.h>
 #include <stdint.h>
 
 #include "sdkconfig.h"
@@ -18,18 +19,20 @@
 extern "C" {
 #endif  /* __cplusplus */
 
-#define BAIDU_APP_MEDIA_TTS_STREAM          ((esp_media_stream_id_t)0)  /*!< Linked LLM downlink */
-#define BAIDU_APP_MEDIA_MUSIC_STREAM        ((esp_media_stream_id_t)1)  /*!< HTTP / file URL mix */
-#define BAIDU_APP_MEDIA_WAKEUP_STREAM       ((esp_media_stream_id_t)2)  /*!< Local wake-up prompt */
-#define BAIDU_APP_MEDIA_PLAYER_STREAM_NUM   3                           /*!< TTS + music + wake-up */
+#define BAIDU_APP_MEDIA_TTS_STREAM               ((esp_media_stream_id_t)0)  /*!< Linked LLM audio downlink */
+#define BAIDU_APP_MEDIA_MUSIC_STREAM             ((esp_media_stream_id_t)1)  /*!< HTTP / file URL mix */
+#define BAIDU_APP_MEDIA_WAKEUP_STREAM            ((esp_media_stream_id_t)2)  /*!< Local wake-up prompt */
+#define BAIDU_APP_MEDIA_VIDEO_STREAM             ((esp_media_stream_id_t)3)  /*!< Linked LLM video downlink */
+#define BAIDU_APP_MEDIA_PLAYER_STREAM_NUM        3                           /*!< Base audio player: TTS + music + wake-up */
+#define BAIDU_APP_MEDIA_VIDEO_PLAYER_STREAM_NUM  4                           /*!< Video player adds LLM video downlink */
 
 /**
  * @brief  Opaque application-owned Baidu media graph
  *
- *         Owns board audio, codecs, capture, and a 3-stream player. Vision
- *         scenes also own camera and LCD; those links are not exposed through
- *         getters. Borrows, but never destroys, the LLM passed to
- *         baidu_app_media_start().
+ *         Owns board audio, codecs, capture, and a 3-stream audio player (or a
+ *         4-stream video player when video downlink is active). Vision scenes
+ *         also own camera and LCD; those links are not exposed through getters.
+ *         Borrows, but never destroys, the LLM passed to baidu_app_media_start().
  */
 typedef struct baidu_app_media baidu_app_media_t;
 
@@ -51,9 +54,9 @@ typedef struct {
 
 /**
  * @brief  Create board audio (optional SD, ADC, DAC), default codecs, capture,
- *         and a 3-stream player. Vision scenes add camera (JPEG uplink) and LCD
- *         (VIDEO_DN) when the board has those devices. Does not link or start
- *         services.
+ *         and a 3-stream audio player (4 streams when video downlink is active).
+ *         Vision scenes add camera (JPEG uplink) and LCD (VIDEO_DN) when the
+ *         board has those devices. Does not link or start services.
  *
  * @param[in]   baidu_cfg  Baidu adapter configuration; caller retains ownership
  * @param[in]   cfg        Media configuration; caller retains ownership
@@ -90,7 +93,8 @@ esp_err_t baidu_app_media_get_audio_capture(baidu_app_media_t *media,
  *
  *         The handle is an audio player or a video player, depending on the
  *         scene. Valid until baidu_app_media_destroy(). Stream 0 is LLM
- *         downlink, stream 1 is URL mix, stream 2 is the local wake-up prompt.
+ *         audio downlink, stream 1 is URL mix, stream 2 is the local wake-up
+ *         prompt, stream 3 is LLM video downlink.
  *
  * @param[in]   media       Media handle returned by baidu_app_media_create()
  * @param[out]  out_player  Receives the borrowed player handle
@@ -102,6 +106,17 @@ esp_err_t baidu_app_media_get_audio_capture(baidu_app_media_t *media,
  */
 esp_err_t baidu_app_media_get_player(baidu_app_media_t *media,
                                      esp_player_service_t **out_player);
+
+/**
+ * @brief  Check whether video capture is available for vision uplink
+ *
+ * @param[in]  media  Media handle returned by baidu_app_media_create()
+ *
+ * @return
+ *       - true   If video capture was created
+ *       - false  Otherwise
+ */
+bool baidu_app_media_has_video_capture(baidu_app_media_t *media);
 
 /**
  * @brief  Link and start the media graph
@@ -126,9 +141,8 @@ esp_err_t baidu_app_media_start(baidu_app_media_t *media, esp_llm_service_t *llm
  * @param[in]  media  Media handle returned by baidu_app_media_create()
  *
  * @return
- *       - ESP_OK               On success, including when already stopped
+ *       - ESP_OK               Always when @p media is valid; stop and unlink errors are logged
  *       - ESP_ERR_INVALID_ARG  If @p media is NULL
- *       - Others               First error returned during stop or unlink
  */
 esp_err_t baidu_app_media_stop(baidu_app_media_t *media);
 

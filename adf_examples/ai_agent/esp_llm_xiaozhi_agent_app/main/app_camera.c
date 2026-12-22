@@ -10,6 +10,7 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <sys/lock.h>
 
 #ifdef CONFIG_ESP_BOARD_DEV_CAMERA_SUPPORT
 #include "dev_camera.h"
@@ -36,6 +37,7 @@ typedef struct {
     bool                        camera_inited;
 } camera_resources_t;
 
+static _lock_t s_camera_lock;
 static camera_resources_t s_retained;
 
 static bool jpeg_is_complete(const uint8_t *data, size_t size)
@@ -48,19 +50,13 @@ static esp_err_t release_camera_resources(camera_resources_t *res)
 {
     if (res->cap != NULL) {
         if (res->started) {
-            esp_err_t stop_ret = esp_service_stop(ESP_SERVICE_BASE(res->cap));
-            if (stop_ret != ESP_OK) {
-                ESP_LOGE(TAG, "Stop video capture failed: %s; retaining camera resources",
-                         esp_err_to_name(stop_ret));
-                return stop_ret;
-            }
+            (void)esp_service_stop(ESP_SERVICE_BASE(res->cap));
             res->started = false;
         }
-        esp_err_t destroy_ret = esp_capture_service_destroy(res->cap);
-        if (destroy_ret != ESP_OK) {
-            ESP_LOGE(TAG, "Destroy video capture failed: %s; retaining camera resources",
-                     esp_err_to_name(destroy_ret));
-            return destroy_ret;
+        esp_err_t ret = esp_capture_service_destroy(res->cap);
+        if (ret != ESP_OK) {
+            ESP_LOGE(TAG, "Destroy camera capture failed: %s (retaining camera resources)", esp_err_to_name(ret));
+            return ret;
         }
         res->cap = NULL;
     }
@@ -95,18 +91,18 @@ esp_err_t app_camera_capture_jpeg(uint8_t **out_data, size_t *out_size)
         return ESP_ERR_NOT_FOUND;
     }
 
-    if (s_retained.cap != NULL || s_retained.video_src != NULL ||
-        s_retained.enc_registered || s_retained.camera_inited) {
-        esp_err_t retry_ret = release_camera_resources(&s_retained);
-        if (retry_ret != ESP_OK) {
-            return retry_ret;
-        }
+    _lock_acquire(&s_camera_lock);
+    esp_err_t cleanup_ret = release_camera_resources(&s_retained);
+    if (cleanup_ret != ESP_OK) {
+        _lock_release(&s_camera_lock);
+        return cleanup_ret;
     }
 
     camera_resources_t res = {0};
     esp_err_t ret = esp_board_manager_init_device_by_name(ESP_BOARD_DEVICE_NAME_CAMERA);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Init camera failed: %s", esp_err_to_name(ret));
+        _lock_release(&s_camera_lock);
         return ret;
     }
     res.camera_inited = true;
@@ -233,18 +229,19 @@ esp_err_t app_camera_capture_jpeg(uint8_t **out_data, size_t *out_size)
     }
 
 done: {
-    esp_err_t rel_ret = release_camera_resources(&res);
-    if (rel_ret != ESP_OK) {
+    esp_err_t cleanup_ret = release_camera_resources(&res);
+    if (cleanup_ret != ESP_OK) {
         s_retained = res;
-        free(*out_data);
-        *out_data = NULL;
-        *out_size = 0;
         if (ret == ESP_OK) {
-            ret = rel_ret;
+            free(*out_data);
+            *out_data = NULL;
+            *out_size = 0;
+            ret = cleanup_ret;
         }
     }
-    return ret;
 }
+    _lock_release(&s_camera_lock);
+    return ret;
 #endif  /* CONFIG_ESP_BOARD_DEV_CAMERA_SUPPORT */
 }
 

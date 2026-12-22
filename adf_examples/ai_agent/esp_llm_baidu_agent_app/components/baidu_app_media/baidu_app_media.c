@@ -6,6 +6,7 @@
 
 #include <inttypes.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "sdkconfig.h"
 
@@ -18,6 +19,7 @@
 #include "esp_check.h"
 #include "esp_codec_dev.h"
 #include "esp_extractor_defaults.h"
+#include "esp_gmf_ai_audio_helper.h"
 #include "esp_log.h"
 #include "esp_media_service.h"
 #include "esp_player_service_playback.h"
@@ -65,7 +67,6 @@
 #define BAIDU_APP_MEDIA_ADC_REF_GAIN_DB      (20.0f)
 #define BAIDU_APP_MEDIA_DAC_CHANNELS         (1)
 #define BAIDU_APP_MEDIA_ADC_CH_FALLBACK      (2)
-#define BAIDU_APP_MEDIA_CODEC_BITS           (16)
 
 #if BAIDU_APP_MEDIA_CAMERA
 #ifndef ESP_BOARD_DEVICE_NAME_CAMERA
@@ -79,37 +80,36 @@ static const char *TAG = "BAIDU_APP_MEDIA";
  * @brief  Private application media graph
  */
 struct baidu_app_media {
-    esp_capture_service_t  *audio_capture;  /*!< Application-owned audio capture */
-    esp_player_service_t   *player;         /*!< Application-owned player (audio or video) */
-    esp_llm_service_t      *llm;            /*!< Borrowed LLM while the graph is linked */
+    esp_capture_service_t *audio_capture;    /*!< Application-owned audio capture */
+    esp_player_service_t  *player;           /*!< Application-owned player (audio or video) */
+    esp_llm_service_t     *llm;              /*!< Borrowed LLM while the graph is linked */
+    bool                   scheduler_on;     /*!< Capture thread scheduler callback installed */
+    uint8_t                audio_init;       /*!< Bitmask of initialized board audio resources */
 #if BAIDU_APP_MEDIA_CAMERA
-    esp_capture_service_t  *video_capture;  /*!< Application-owned video capture */
-    bool                    have_camera;    /*!< Camera present and initialized */
-#endif
+    esp_capture_service_t *video_capture;    /*!< Application-owned video capture */
+    bool                   have_camera;      /*!< Camera present and initialized */
+#endif  /* BAIDU_APP_MEDIA_CAMERA */
 #if BAIDU_APP_MEDIA_LCD
-    bool                    have_lcd;       /*!< LCD present and initialized */
-#endif
+    bool                   have_lcd;         /*!< LCD present and initialized */
+#if CONFIG_ESP_BOARD_DEV_LEDC_CTRL_SUPPORT
+    bool                   have_backlight;   /*!< LCD backlight initialized */
+#endif  /* CONFIG_ESP_BOARD_DEV_LEDC_CTRL_SUPPORT */
+#endif  /* BAIDU_APP_MEDIA_LCD */
+#if BAIDU_APP_MEDIA_VIDEO_DN
+    bool                   video_dn_linked;  /*!< Video downlink edge is linked to player */
+#endif  /* BAIDU_APP_MEDIA_VIDEO_DN */
 #if BAIDU_APP_MEDIA_VIDEO
-    bool                    video_codecs;   /*!< Default video enc/dec registered */
-#endif
+    bool                   video_codecs;     /*!< Default video enc/dec registered */
+#endif  /* BAIDU_APP_MEDIA_VIDEO */
 };
 
-static void record_first_error(esp_err_t *result, esp_err_t error)
+static void stop_service_if_present(void *svc, const char *name)
 {
-    if (result != NULL && *result == ESP_OK && error != ESP_OK) {
-        *result = error;
-    }
-}
-
-static void try_stop(void *svc, const char *name, esp_err_t *result)
-{
-    if (svc == NULL) {
-        return;
-    }
-    esp_err_t ret = esp_service_stop(ESP_SERVICE_BASE(svc));
-    if (ret != ESP_OK) {
-        ESP_LOGW(TAG, "Stop %s failed: %s", name, esp_err_to_name(ret));
-        record_first_error(result, ret);
+    if (svc != NULL) {
+        esp_err_t ret = esp_service_stop(ESP_SERVICE_BASE(svc));
+        if (ret != ESP_OK) {
+            ESP_LOGW(TAG, "Stop %s failed: %s", name, esp_err_to_name(ret));
+        }
     }
 }
 
@@ -119,30 +119,28 @@ static esp_err_t capture_scheduler_cb(const esp_service_thread_request_t *reques
 {
     (void)ctx;
     if (request == NULL || cfg == NULL) {
-        ESP_LOGE(TAG, "Capture scheduler failed: request or cfg is NULL");
         return ESP_ERR_INVALID_ARG;
     }
-    /* video-rec create overwrites the one-shot capture scheduler name. Match
-       audio threads by name so OPUS aenc_0 still gets 40K after Vision opens. */
-    if (ESP_SERVICE_SCHEDULER_THREAD_NAME_IS(request, ESP_AUDIO_CAPTURE_TASK_AFE_FEED)) {
-        cfg->stack_size = BAIDU_APP_MEDIA_AFE_FEED_STACK;
-        cfg->core_id = BAIDU_APP_MEDIA_AFE_FEED_CORE;
-        cfg->priority = BAIDU_APP_MEDIA_AFE_FEED_PRIO;
-        return ESP_OK;
-    }
-    if (ESP_SERVICE_SCHEDULER_THREAD_NAME_IS(request, ESP_AUDIO_CAPTURE_TASK_AFE_FETCH)) {
-        cfg->stack_size = BAIDU_APP_MEDIA_AFE_FETCH_STACK;
-        cfg->core_id = BAIDU_APP_MEDIA_AFE_FETCH_CORE;
-        cfg->priority = BAIDU_APP_MEDIA_AFE_FETCH_PRIO;
-        return ESP_OK;
-    }
-    if (ESP_SERVICE_SCHEDULER_THREAD_NAME_IS(request, ESP_AUDIO_CAPTURE_TASK_AENC_0) ||
-        ESP_SERVICE_SCHEDULER_THREAD_NAME_IS(request, ESP_AUDIO_CAPTURE_TASK_AENC_1)) {
-        cfg->stack_size = BAIDU_APP_MEDIA_AENC_TASK_STACK;
-        cfg->is_ext = true;
-        cfg->core_id = BAIDU_APP_MEDIA_AENC_CORE;
-        cfg->priority = BAIDU_APP_MEDIA_AENC_PRIO;
-        return ESP_OK;
+    static const struct {
+        const char *name;
+        size_t      stack;
+        int         core;
+        int         prio;
+        bool        is_ext;
+    } k_rules[] = {
+        { ESP_AUDIO_CAPTURE_TASK_AFE_FEED,  BAIDU_APP_MEDIA_AFE_FEED_STACK,  BAIDU_APP_MEDIA_AFE_FEED_CORE,  BAIDU_APP_MEDIA_AFE_FEED_PRIO,  false },
+        { ESP_AUDIO_CAPTURE_TASK_AFE_FETCH, BAIDU_APP_MEDIA_AFE_FETCH_STACK, BAIDU_APP_MEDIA_AFE_FETCH_CORE, BAIDU_APP_MEDIA_AFE_FETCH_PRIO, false },
+        { ESP_AUDIO_CAPTURE_TASK_AENC_0,    BAIDU_APP_MEDIA_AENC_TASK_STACK, BAIDU_APP_MEDIA_AENC_CORE,      BAIDU_APP_MEDIA_AENC_PRIO,      true  },
+        { ESP_AUDIO_CAPTURE_TASK_AENC_1,    BAIDU_APP_MEDIA_AENC_TASK_STACK, BAIDU_APP_MEDIA_AENC_CORE,      BAIDU_APP_MEDIA_AENC_PRIO,      true  },
+    };
+    for (size_t i = 0; i < sizeof(k_rules) / sizeof(k_rules[0]); i++) {
+        if (ESP_SERVICE_SCHEDULER_THREAD_NAME_IS(request, k_rules[i].name)) {
+            cfg->stack_size = k_rules[i].stack;
+            cfg->core_id = k_rules[i].core;
+            cfg->priority = k_rules[i].prio;
+            cfg->is_ext = k_rules[i].is_ext;
+            return ESP_OK;
+        }
     }
     return ESP_ERR_NOT_FOUND;
 }
@@ -172,71 +170,37 @@ static esp_codec_dev_handle_t codec_dev(const char *name)
     return dev->codec_dev;
 }
 
-static uint8_t channel_count_from_label(const char *label)
+static bool query_adc_ref_channel(uint8_t *out_total, uint8_t *out_ref_ch)
 {
-    if (label == NULL || label[0] == '\0') {
-        return 0;
-    }
-    uint8_t n = 1;
-    for (const char *p = label; *p != '\0'; p++) {
-        if (*p == ',' && p[1] != '\0') {
-            n++;
-        }
-    }
-    return n;
-}
-
-static bool query_adc_layout(uint8_t *ch, uint32_t *mask)
-{
-    /* Board label (Korvo-2: "FL,FR,RE,NA" = 4ch) is valid before ADC I2S runs.
-       get_data_layout() on a closed ADC times out (0x106); ignoring that used
-       to open 2ch while capture later opens 4ch and AUD_SRC dies. */
+    /* Board label (Korvo-2: "FL,FR,RE,NA" -> "MMRN", R at index 2) is valid before
+       ADC I2S runs; get_data_layout() on a closed ADC times out (0x106). */
     dev_audio_codec_config_t *adc_cfg = NULL;
     if (esp_board_manager_get_device_config(ESP_BOARD_DEVICE_NAME_AUDIO_ADC,
                                             (void **)&adc_cfg) == ESP_OK &&
-        adc_cfg != NULL) {
-        uint8_t n = channel_count_from_label(adc_cfg->codec_adc_cfg.label);
-        if (n > 0) {
-            if (ch != NULL) {
-                *ch = n;
+        adc_cfg != NULL && adc_cfg->codec_adc_cfg.label != NULL) {
+        char sr_format[ESP_GMF_AI_AUDIO_SR_FORMAT_MAX_CH + 1] = {0};
+        if (esp_gmf_ai_audio_ch_layout_to_sr_format(adc_cfg->codec_adc_cfg.label,
+                                                    sr_format, sizeof(sr_format)) == ESP_GMF_ERR_OK) {
+            if (out_total != NULL) {
+                *out_total = (uint8_t)strlen(sr_format);
             }
-            if (mask != NULL) {
-                *mask = (1U << n) - 1U;
+            const char *ref = strchr(sr_format, 'R');
+            if (ref != NULL) {
+                if (out_ref_ch != NULL) {
+                    *out_ref_ch = (uint8_t)(ref - sr_format);
+                }
+                return true;
             }
-            return true;
+        } else {
+            ESP_LOGW(TAG, "Parse ADC channel label '%s' failed; AEC ref gain skipped",
+                     adc_cfg->codec_adc_cfg.label);
         }
     }
-
-    esp_codec_dev_handle_t adc = codec_dev(ESP_BOARD_DEVICE_NAME_AUDIO_ADC);
-    esp_codec_dev_channel_map_t map = {0};
-    if (adc == NULL || esp_codec_dev_get_data_layout(adc, &map) != ESP_CODEC_DEV_OK ||
-        map.value == 0) {
-        return false;
-    }
-    uint8_t n = 0;
-    uint32_t m = 0;
-    for (; n < 8; n++) {
-        uint8_t slot = (map.value >> (4 * n)) & 0xFu;
-        if (slot == 0) {
-            break;
-        }
-        m |= ESP_CODEC_DEV_MAKE_CHANNEL_MASK(slot - 1);
-    }
-    if (n == 0) {
-        return false;
-    }
-    if (ch != NULL) {
-        *ch = n;
-    }
-    if (mask != NULL) {
-        *mask = m;
-    }
-    return true;
+    return false;
 }
 
-static void apply_adc_gain(void)
+static void apply_adc_gain(esp_codec_dev_handle_t adc)
 {
-    esp_codec_dev_handle_t adc = codec_dev(ESP_BOARD_DEVICE_NAME_AUDIO_ADC);
     if (adc == NULL) {
         ESP_LOGW(TAG, "ADC gain skipped: audio ADC unavailable");
         return;
@@ -247,13 +211,21 @@ static void apply_adc_gain(void)
         ESP_LOGI(TAG, "Set mic gain %.1f dB", BAIDU_APP_MEDIA_ADC_MIC_GAIN_DB);
     }
     uint8_t adc_ch = BAIDU_APP_MEDIA_ADC_CH_FALLBACK;
-    (void)query_adc_layout(&adc_ch, NULL);
+    uint8_t ref_ch = 0;
+    bool has_ref = query_adc_ref_channel(&adc_ch, &ref_ch);
     if (adc_ch <= 2) {
         return;
     }
-    if (esp_codec_dev_set_in_channel_gain(adc, ESP_CODEC_DEV_MAKE_CHANNEL_MASK(adc_ch - 1),
+    if (!has_ref) {
+        ESP_LOGW(TAG, "AEC ref gain skipped: no RE channel in %u-ch ADC label", (unsigned)adc_ch);
+        return;
+    }
+    if (esp_codec_dev_set_in_channel_gain(adc, ESP_CODEC_DEV_MAKE_CHANNEL_MASK(ref_ch),
                                           BAIDU_APP_MEDIA_ADC_REF_GAIN_DB) != ESP_CODEC_DEV_OK) {
-        ESP_LOGW(TAG, "Set AEC ref gain failed");
+        ESP_LOGW(TAG, "Set AEC ref gain failed on channel %u", (unsigned)ref_ch);
+    } else {
+        ESP_LOGI(TAG, "Set AEC ref gain %.1f dB on channel %u",
+                 BAIDU_APP_MEDIA_ADC_REF_GAIN_DB, (unsigned)ref_ch);
     }
 }
 
@@ -262,14 +234,14 @@ static esp_err_t create_audio_capture(const esp_llm_baidu_cfg_t *baidu_cfg, baid
     esp_media_track_info_t track_info = {0};
     esp_err_t ret = resolve_stream_info(baidu_cfg, ESP_LLM_MEDIA_STREAM_AUDIO_UP, &track_info);
     if (ret != ESP_OK) {
-        return ret;  /* resolve_stream_info already logged */
+        return ret;
     }
 
     esp_codec_dev_handle_t adc = codec_dev(ESP_BOARD_DEVICE_NAME_AUDIO_ADC);
     if (adc != NULL) {
         (void)esp_codec_dev_set_disable_when_closed(adc, false);
     }
-    apply_adc_gain();
+    apply_adc_gain(adc);
 
     esp_audio_capture_service_cfg_t service_cfg = ESP_AUDIO_CAPTURE_SERVICE_CFG_DEFAULT();
     service_cfg.dev_name = ESP_BOARD_DEVICE_NAME_AUDIO_ADC;
@@ -306,50 +278,35 @@ static esp_err_t create_audio_capture(const esp_llm_baidu_cfg_t *baidu_cfg, baid
     return ret;
 }
 
-static esp_err_t set_mix(baidu_app_media_t *media, esp_media_stream_id_t stream,
-                         const esp_player_mix_cfg_t *mix, const char *name)
-{
-    esp_err_t ret = esp_player_service_set_mix_cfg(media->player, stream, mix);
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "Set %s mix failed: %s", name, esp_err_to_name(ret));
-    }
-    return ret;
-}
-
 static esp_err_t apply_player_mix_and_volume(baidu_app_media_t *media, const baidu_app_media_cfg_t *cfg)
 {
     /* Same priority + COEXIST: TTS and URL mix. Prompt is URGENT EXCLUSIVE so it
        takes the DAC and the others make way (TTS DROP, URL PAUSE). */
-    const esp_player_mix_cfg_t tts_mix = {
-        .active_gain = 1.0f,
-        .duck_gain = 0.2f,
-        .transition_ms = 50,
-        .priority = ESP_PLAYER_PRIO_NOTIFY,
-        .preempt_mode = ESP_PLAYER_PREEMPT_COEXIST,
-        .on_preempt = ESP_PLAYER_ON_PREEMPT_DROP,
+    static const struct {
+        esp_media_stream_id_t stream;
+        const char           *name;
+        esp_player_mix_cfg_t  mix;
+    } k_mixes[] = {
+        { BAIDU_APP_MEDIA_TTS_STREAM, "TTS", {
+            .active_gain = 1.0f, .duck_gain = 0.2f, .transition_ms = 50,
+            .priority = ESP_PLAYER_PRIO_NOTIFY, .preempt_mode = ESP_PLAYER_PREEMPT_COEXIST,
+            .on_preempt = ESP_PLAYER_ON_PREEMPT_DROP,
+        } },
+        { BAIDU_APP_MEDIA_MUSIC_STREAM, "URL", {
+            .active_gain = 1.0f, .duck_gain = 0.2f, .transition_ms = 50,
+            .priority = ESP_PLAYER_PRIO_NOTIFY, .preempt_mode = ESP_PLAYER_PREEMPT_COEXIST,
+            .on_preempt = ESP_PLAYER_ON_PREEMPT_PAUSE,
+        } },
+        { BAIDU_APP_MEDIA_WAKEUP_STREAM, "wake-up", {
+            .active_gain = 1.0f, .duck_gain = 0.0f, .transition_ms = 1,
+            .priority = ESP_PLAYER_PRIO_URGENT, .preempt_mode = ESP_PLAYER_PREEMPT_EXCLUSIVE,
+            .on_preempt = ESP_PLAYER_ON_PREEMPT_PAUSE,
+        } },
     };
-    ESP_RETURN_ON_ERROR(set_mix(media, BAIDU_APP_MEDIA_TTS_STREAM, &tts_mix, "TTS"), TAG, "TTS mix");
-
-    const esp_player_mix_cfg_t music_mix = {
-        .active_gain = 1.0f,
-        .duck_gain = 0.2f,
-        .transition_ms = 50,
-        .priority = ESP_PLAYER_PRIO_NOTIFY,
-        .preempt_mode = ESP_PLAYER_PREEMPT_COEXIST,
-        .on_preempt = ESP_PLAYER_ON_PREEMPT_PAUSE,
-    };
-    ESP_RETURN_ON_ERROR(set_mix(media, BAIDU_APP_MEDIA_MUSIC_STREAM, &music_mix, "URL"), TAG, "URL mix");
-
-    const esp_player_mix_cfg_t wakeup_mix = {
-        .active_gain = 1.0f,
-        .duck_gain = 0.0f,
-        .transition_ms = 1,
-        .priority = ESP_PLAYER_PRIO_URGENT,
-        .preempt_mode = ESP_PLAYER_PREEMPT_EXCLUSIVE,
-        .on_preempt = ESP_PLAYER_ON_PREEMPT_PAUSE,
-    };
-    ESP_RETURN_ON_ERROR(set_mix(media, BAIDU_APP_MEDIA_WAKEUP_STREAM, &wakeup_mix, "wake-up"),
-                        TAG, "Wake-up mix");
+    for (size_t i = 0; i < sizeof(k_mixes) / sizeof(k_mixes[0]); i++) {
+        ESP_RETURN_ON_ERROR(esp_player_service_set_mix_cfg(media->player, k_mixes[i].stream, &k_mixes[i].mix),
+                            TAG, "Set %s mix failed", k_mixes[i].name);
+    }
     ESP_RETURN_ON_ERROR(esp_player_service_set_output_volume(media->player, cfg->output_volume),
                         TAG, "Set output volume %u failed", (unsigned)cfg->output_volume);
     return ESP_OK;
@@ -429,7 +386,6 @@ static esp_err_t create_video_player(const esp_llm_baidu_cfg_t *baidu_cfg,
     }
 
     uint16_t fps = 10;
-#if BAIDU_APP_MEDIA_VIDEO_DN
     esp_media_track_info_t video = {0};
     ret = resolve_stream_info(baidu_cfg, ESP_LLM_MEDIA_STREAM_VIDEO_DN, &video);
     if (ret != ESP_OK) {
@@ -438,10 +394,9 @@ static esp_err_t create_video_player(const esp_llm_baidu_cfg_t *baidu_cfg,
     if (video.info.video.fps != 0) {
         fps = video.info.video.fps;
     }
-#endif
 
     esp_video_player_service_cfg_t service_cfg = ESP_VIDEO_PLAYER_SERVICE_CFG_DEFAULT();
-    service_cfg.max_stream_num = BAIDU_APP_MEDIA_PLAYER_STREAM_NUM;
+    service_cfg.max_stream_num = BAIDU_APP_MEDIA_VIDEO_PLAYER_STREAM_NUM;
     service_cfg.render_fps = fps;
     ret = esp_video_player_service_create(&service_cfg, &media->player);
     if (ret != ESP_OK) {
@@ -497,7 +452,7 @@ static esp_err_t create_audio_player(const esp_llm_baidu_cfg_t *baidu_cfg,
 
 #if BAIDU_APP_MEDIA_LCD
 #if CONFIG_ESP_BOARD_DEV_LEDC_CTRL_SUPPORT
-static void init_board_lcd_backlight(void)
+static void init_board_lcd_backlight(baidu_app_media_t *media)
 {
     if (!esp_board_manager_check_name(ESP_BOARD_DEVICE_NAME_LCD_BRIGHTNESS)) {
         return;
@@ -506,6 +461,7 @@ static void init_board_lcd_backlight(void)
         ESP_LOGW(TAG, "Init LCD backlight skipped");
         return;
     }
+    media->have_backlight = true;
     periph_ledc_handle_t *ledc = NULL;
     dev_ledc_ctrl_config_t *cfg = NULL;
     periph_ledc_config_t *periph_cfg = NULL;
@@ -524,10 +480,11 @@ static void init_board_lcd_backlight(void)
     }
 }
 
-static void deinit_board_lcd_backlight(void)
+static void deinit_board_lcd_backlight(baidu_app_media_t *media)
 {
-    if (esp_board_manager_check_name(ESP_BOARD_DEVICE_NAME_LCD_BRIGHTNESS)) {
+    if (media->have_backlight) {
         (void)esp_board_manager_deinit_device_by_name(ESP_BOARD_DEVICE_NAME_LCD_BRIGHTNESS);
+        media->have_backlight = false;
     }
 }
 #endif  /* CONFIG_ESP_BOARD_DEV_LEDC_CTRL_SUPPORT */
@@ -539,7 +496,7 @@ static void init_video_devices(baidu_app_media_t *media)
 #if BAIDU_APP_MEDIA_CAMERA
 #if CONFIG_IDF_TARGET_ESP32P4
     (void)esp_board_periph_init(ESP_BOARD_PERIPH_NAME_LDO_MIPI);
-#endif
+#endif  /* CONFIG_IDF_TARGET_ESP32P4 */
     media->have_camera = esp_board_manager_check_name(ESP_BOARD_DEVICE_NAME_CAMERA);
     if (!media->have_camera) {
         ESP_LOGW(TAG, "Camera missing from board, skip vision uplink");
@@ -550,7 +507,7 @@ static void init_video_devices(baidu_app_media_t *media)
             media->have_camera = false;
         }
     }
-#endif
+#endif  /* BAIDU_APP_MEDIA_CAMERA */
 #if BAIDU_APP_MEDIA_LCD
     media->have_lcd = esp_board_manager_check_name(ESP_BOARD_DEVICE_NAME_DISPLAY_LCD);
     if (!media->have_lcd) {
@@ -562,49 +519,95 @@ static void init_video_devices(baidu_app_media_t *media)
             media->have_lcd = false;
         } else {
 #if CONFIG_ESP_BOARD_DEV_LEDC_CTRL_SUPPORT
-            init_board_lcd_backlight();
-#endif
+            init_board_lcd_backlight(media);
+#endif  /* CONFIG_ESP_BOARD_DEV_LEDC_CTRL_SUPPORT */
         }
     }
-#endif
+#endif  /* BAIDU_APP_MEDIA_LCD */
     bool need_codecs = false;
 #if BAIDU_APP_MEDIA_CAMERA
     need_codecs = need_codecs || media->have_camera;
-#endif
+#endif  /* BAIDU_APP_MEDIA_CAMERA */
 #if BAIDU_APP_MEDIA_LCD
     need_codecs = need_codecs || media->have_lcd;
-#endif
-    if (need_codecs &&
-        esp_video_enc_register_default() == ESP_VC_ERR_OK &&
-        esp_video_dec_register_default() == ESP_VC_ERR_OK) {
-        media->video_codecs = true;
-    } else if (need_codecs) {
-        ESP_LOGW(TAG, "Register video codecs failed, skip vision");
-#if BAIDU_APP_MEDIA_CAMERA
-        media->have_camera = false;
-#endif
+#endif  /* BAIDU_APP_MEDIA_LCD */
+    if (need_codecs) {
+        bool enc_ok = (esp_video_enc_register_default() == ESP_VC_ERR_OK);
+        bool dec_ok = enc_ok && (esp_video_dec_register_default() == ESP_VC_ERR_OK);
+        if (dec_ok) {
+            media->video_codecs = true;
+        } else {
+            ESP_LOGW(TAG, "Register video codecs failed, skip vision");
+            if (enc_ok) {
+                esp_video_enc_unregister_default();
+            }
 #if BAIDU_APP_MEDIA_LCD
-        media->have_lcd = false;
-#endif
+            if (media->have_lcd) {
+#if CONFIG_ESP_BOARD_DEV_LEDC_CTRL_SUPPORT
+                deinit_board_lcd_backlight(media);
+#endif  /* CONFIG_ESP_BOARD_DEV_LEDC_CTRL_SUPPORT */
+                (void)esp_board_manager_deinit_device_by_name(ESP_BOARD_DEVICE_NAME_DISPLAY_LCD);
+                media->have_lcd = false;
+            }
+#endif  /* BAIDU_APP_MEDIA_LCD */
+#if BAIDU_APP_MEDIA_CAMERA
+            if (media->have_camera) {
+                (void)esp_board_manager_deinit_device_by_name(ESP_BOARD_DEVICE_NAME_CAMERA);
+                media->have_camera = false;
+            }
+#endif  /* BAIDU_APP_MEDIA_CAMERA */
+        }
     }
 }
 #endif  /* BAIDU_APP_MEDIA_VIDEO */
 
-static void init_board_sdcard(void)
+enum {
+    BAIDU_AUDIO_INIT_SDCARD    = 1U << 0,
+    BAIDU_AUDIO_INIT_DAC       = 1U << 1,
+    BAIDU_AUDIO_INIT_ADC       = 1U << 2,
+    BAIDU_AUDIO_INIT_ENC       = 1U << 3,
+    BAIDU_AUDIO_INIT_DEC       = 1U << 4,
+    BAIDU_AUDIO_INIT_EXTRACTOR = 1U << 5,
+};
+
+static bool init_board_sdcard(void)
 {
     if (!esp_board_manager_check_name(ESP_BOARD_DEVICE_NAME_FS_SDCARD)) {
-        return;
+        return false;
     }
     esp_err_t ret = esp_board_manager_init_device_by_name(ESP_BOARD_DEVICE_NAME_FS_SDCARD);
     if (ret != ESP_OK) {
         ESP_LOGW(TAG, "Init SD card skipped: %s", esp_err_to_name(ret));
+        return false;
     }
+    return true;
 }
 
-static void deinit_board_sdcard(void)
+static void deinit_board_audio(baidu_app_media_t *ctx)
 {
-    if (esp_board_manager_check_name(ESP_BOARD_DEVICE_NAME_FS_SDCARD)) {
+    if (ctx->audio_init & BAIDU_AUDIO_INIT_EXTRACTOR) {
+        esp_extractor_unregister_default();
+        ctx->audio_init &= ~BAIDU_AUDIO_INIT_EXTRACTOR;
+    }
+    if (ctx->audio_init & BAIDU_AUDIO_INIT_DEC) {
+        esp_audio_dec_unregister_default();
+        ctx->audio_init &= ~BAIDU_AUDIO_INIT_DEC;
+    }
+    if (ctx->audio_init & BAIDU_AUDIO_INIT_ENC) {
+        esp_audio_enc_unregister_default();
+        ctx->audio_init &= ~BAIDU_AUDIO_INIT_ENC;
+    }
+    if (ctx->audio_init & BAIDU_AUDIO_INIT_ADC) {
+        (void)esp_board_manager_deinit_device_by_name(ESP_BOARD_DEVICE_NAME_AUDIO_ADC);
+        ctx->audio_init &= ~BAIDU_AUDIO_INIT_ADC;
+    }
+    if (ctx->audio_init & BAIDU_AUDIO_INIT_DAC) {
+        (void)esp_board_manager_deinit_device_by_name(ESP_BOARD_DEVICE_NAME_AUDIO_DAC);
+        ctx->audio_init &= ~BAIDU_AUDIO_INIT_DAC;
+    }
+    if (ctx->audio_init & BAIDU_AUDIO_INIT_SDCARD) {
         (void)esp_board_manager_deinit_device_by_name(ESP_BOARD_DEVICE_NAME_FS_SDCARD);
+        ctx->audio_init &= ~BAIDU_AUDIO_INIT_SDCARD;
     }
 }
 
@@ -612,12 +615,8 @@ esp_err_t baidu_app_media_create(const esp_llm_baidu_cfg_t *baidu_cfg,
                                  const baidu_app_media_cfg_t *cfg,
                                  baidu_app_media_t **out_media)
 {
-    if (baidu_cfg == NULL || cfg == NULL || out_media == NULL || *out_media != NULL) {
-        ESP_LOGE(TAG, "Create failed: invalid argument or output is not NULL");
-        return ESP_ERR_INVALID_ARG;
-    }
-    if (cfg->output_volume > 100) {
-        ESP_LOGE(TAG, "Create failed: output volume is invalid");
+    if (baidu_cfg == NULL || cfg == NULL || out_media == NULL || *out_media != NULL ||
+        cfg->output_volume > 100) {
         return ESP_ERR_INVALID_ARG;
     }
 
@@ -633,28 +632,40 @@ esp_err_t baidu_app_media_create(const esp_llm_baidu_cfg_t *baidu_cfg,
         free(media);
         return ret;
     }
+    media->scheduler_on = true;
 
-    init_board_sdcard();
+    if (init_board_sdcard()) {
+        media->audio_init |= BAIDU_AUDIO_INIT_SDCARD;
+    }
     ret = esp_board_manager_init_device_by_name(ESP_BOARD_DEVICE_NAME_AUDIO_DAC);
     if (ret == ESP_OK) {
+        media->audio_init |= BAIDU_AUDIO_INIT_DAC;
         ret = esp_board_manager_init_device_by_name(ESP_BOARD_DEVICE_NAME_AUDIO_ADC);
     }
     if (ret == ESP_OK) {
+        media->audio_init |= BAIDU_AUDIO_INIT_ADC;
         if (esp_audio_enc_register_default() != ESP_AUDIO_ERR_OK) {
             ESP_LOGE(TAG, "Register default audio encoders failed");
             ret = ESP_FAIL;
+        } else {
+            media->audio_init |= BAIDU_AUDIO_INIT_ENC;
         }
     }
     if (ret == ESP_OK) {
         if (esp_audio_dec_register_default() != ESP_AUDIO_ERR_OK) {
             ESP_LOGE(TAG, "Register default audio decoders failed");
             ret = ESP_FAIL;
+        } else {
+            media->audio_init |= BAIDU_AUDIO_INIT_DEC;
         }
     }
     if (ret == ESP_OK) {
-        ret = esp_extractor_register_default();
-        if (ret != ESP_OK) {
-            ESP_LOGE(TAG, "Register default extractors failed: %s", esp_err_to_name(ret));
+        int ext_ret = esp_extractor_register_default();
+        if (ext_ret < 0) {
+            ret = ESP_FAIL;
+            ESP_LOGE(TAG, "Register default extractors failed: %d", ext_ret);
+        } else {
+            media->audio_init |= BAIDU_AUDIO_INIT_EXTRACTOR;
         }
     }
     if (ret == ESP_OK) {
@@ -676,14 +687,18 @@ esp_err_t baidu_app_media_create(const esp_llm_baidu_cfg_t *baidu_cfg,
             ret = ESP_OK;
         }
     }
-#endif
-#endif
+#endif  /* BAIDU_APP_MEDIA_CAMERA */
+#endif  /* BAIDU_APP_MEDIA_VIDEO */
     if (ret == ESP_OK) {
 #if BAIDU_APP_MEDIA_LCD
         if (media->have_lcd) {
             ret = create_video_player(baidu_cfg, cfg, media);
             if (ret != ESP_OK) {
                 ESP_LOGW(TAG, "LCD player skipped: %s", esp_err_to_name(ret));
+                if (media->player != NULL) {
+                    (void)esp_player_service_destroy(media->player);
+                    media->player = NULL;
+                }
                 ret = create_audio_player(baidu_cfg, cfg, media);
             }
         } else {
@@ -735,42 +750,29 @@ esp_err_t baidu_app_media_get_player(baidu_app_media_t *media,
     return ESP_OK;
 }
 
-static esp_err_t unlink_services(baidu_app_media_t *media)
+static void unlink_services(baidu_app_media_t *media)
 {
     if (media->llm == NULL) {
-        return ESP_OK;
+        return;
     }
-    esp_err_t result = ESP_OK;
-    esp_err_t ret = esp_media_service_unlink(ESP_SERVICE_BASE(media->llm),
-                                             ESP_LLM_MEDIA_STREAM_AUDIO_DN,
-                                             ESP_SERVICE_BASE(media->player),
-                                             BAIDU_APP_MEDIA_STREAM);
-    if (ret != ESP_OK) {
-        ESP_LOGW(TAG, "Unlink LLM from player failed: %s", esp_err_to_name(ret));
-        record_first_error(&result, ret);
+#if BAIDU_APP_MEDIA_VIDEO_DN
+    if (media->video_dn_linked) {
+        (void)esp_media_service_unlink(ESP_SERVICE_BASE(media->llm), ESP_LLM_MEDIA_STREAM_VIDEO_DN,
+                                       ESP_SERVICE_BASE(media->player), BAIDU_APP_MEDIA_VIDEO_STREAM);
+        media->video_dn_linked = false;
     }
+#endif  /* BAIDU_APP_MEDIA_VIDEO_DN */
+    (void)esp_media_service_unlink(ESP_SERVICE_BASE(media->llm), ESP_LLM_MEDIA_STREAM_AUDIO_DN,
+                                   ESP_SERVICE_BASE(media->player), BAIDU_APP_MEDIA_TTS_STREAM);
 #if BAIDU_APP_MEDIA_CAMERA
     if (media->video_capture != NULL) {
-        ret = esp_media_service_unlink(ESP_SERVICE_BASE(media->video_capture),
-                                       BAIDU_APP_MEDIA_STREAM,
-                                       ESP_SERVICE_BASE(media->llm),
-                                       ESP_LLM_MEDIA_STREAM_VIDEO_UP);
-        if (ret != ESP_OK) {
-            ESP_LOGW(TAG, "Unlink video capture from LLM failed: %s", esp_err_to_name(ret));
-            record_first_error(&result, ret);
-        }
+        (void)esp_media_service_unlink(ESP_SERVICE_BASE(media->video_capture), BAIDU_APP_MEDIA_STREAM,
+                                       ESP_SERVICE_BASE(media->llm), ESP_LLM_MEDIA_STREAM_VIDEO_UP);
     }
-#endif
-    ret = esp_media_service_unlink(ESP_SERVICE_BASE(media->audio_capture),
-                                   BAIDU_APP_MEDIA_STREAM,
-                                   ESP_SERVICE_BASE(media->llm),
-                                   ESP_LLM_MEDIA_STREAM_AUDIO_UP);
-    if (ret != ESP_OK) {
-        ESP_LOGW(TAG, "Unlink audio capture from LLM failed: %s", esp_err_to_name(ret));
-        record_first_error(&result, ret);
-    }
+#endif  /* BAIDU_APP_MEDIA_CAMERA */
+    (void)esp_media_service_unlink(ESP_SERVICE_BASE(media->audio_capture), BAIDU_APP_MEDIA_STREAM,
+                                   ESP_SERVICE_BASE(media->llm), ESP_LLM_MEDIA_STREAM_AUDIO_UP);
     media->llm = NULL;
-    return result;
 }
 
 static esp_err_t link_services(baidu_app_media_t *media)
@@ -786,51 +788,70 @@ static esp_err_t link_services(baidu_app_media_t *media)
                                      ESP_SERVICE_BASE(media->llm),
                                      ESP_LLM_MEDIA_STREAM_VIDEO_UP);
     }
-#endif
+#endif  /* BAIDU_APP_MEDIA_CAMERA */
     if (ret == ESP_OK) {
         ret = esp_media_service_link(ESP_SERVICE_BASE(media->llm),
                                      ESP_LLM_MEDIA_STREAM_AUDIO_DN,
                                      ESP_SERVICE_BASE(media->player),
-                                     BAIDU_APP_MEDIA_STREAM);
+                                     BAIDU_APP_MEDIA_TTS_STREAM);
     }
+#if BAIDU_APP_MEDIA_VIDEO_DN
+    if (ret == ESP_OK) {
+        esp_player_service_info_t info = {0};
+        ret = esp_player_service_get_info(media->player, &info);
+        if (ret == ESP_OK && info.video_render != NULL) {
+            ret = esp_media_service_link(ESP_SERVICE_BASE(media->llm),
+                                         ESP_LLM_MEDIA_STREAM_VIDEO_DN,
+                                         ESP_SERVICE_BASE(media->player),
+                                         BAIDU_APP_MEDIA_VIDEO_STREAM);
+            if (ret == ESP_OK) {
+                media->video_dn_linked = true;
+            }
+        }
+    }
+#endif  /* BAIDU_APP_MEDIA_VIDEO_DN */
     if (ret == ESP_OK) {
         ESP_LOGI(TAG, "Link 'media_graph': capture to LLM to player");
         return ESP_OK;
     }
     ESP_LOGE(TAG, "Link media graph failed: %s", esp_err_to_name(ret));
-    (void)unlink_services(media);
+    unlink_services(media);
     return ret;
 }
 
 esp_err_t baidu_app_media_stop(baidu_app_media_t *media)
 {
     if (media == NULL) {
-        ESP_LOGE(TAG, "Stop failed: media is NULL");
         return ESP_ERR_INVALID_ARG;
     }
-
-    esp_err_t result = ESP_OK;
 #if BAIDU_APP_MEDIA_CAMERA
-    try_stop(media->video_capture, "video capture", &result);
-#endif
-    try_stop(media->audio_capture, "audio capture", &result);
-    try_stop(media->llm, "LLM service", &result);
-    try_stop(media->player, "player", &result);
-    record_first_error(&result, unlink_services(media));
-    if (result == ESP_OK) {
-        ESP_LOGI(TAG, "Stop 'media_graph'");
-    }
-    return result;
+    stop_service_if_present(media->video_capture, "video capture");
+#endif  /* BAIDU_APP_MEDIA_CAMERA */
+    stop_service_if_present(media->audio_capture, "audio capture");
+    /* Release frames held by BLOCK before the LLM waits for its readers. */
+    stop_service_if_present(media->player, "player");
+    stop_service_if_present(media->llm, "LLM service");
+    unlink_services(media);
+    ESP_LOGI(TAG, "Stop 'media_graph'");
+    return ESP_OK;
+}
+
+bool baidu_app_media_has_video_capture(baidu_app_media_t *media)
+{
+#if BAIDU_APP_MEDIA_CAMERA
+    return media != NULL && media->video_capture != NULL;
+#else
+    (void)media;
+    return false;
+#endif  /* BAIDU_APP_MEDIA_CAMERA */
 }
 
 esp_err_t baidu_app_media_start(baidu_app_media_t *media, esp_llm_service_t *llm)
 {
     if (media == NULL || llm == NULL) {
-        ESP_LOGE(TAG, "Start failed: media or LLM service is NULL");
         return ESP_ERR_INVALID_ARG;
     }
     if (media->llm != NULL) {
-        ESP_LOGE(TAG, "Start failed: media graph is already active");
         return ESP_ERR_INVALID_STATE;
     }
 
@@ -863,55 +884,69 @@ esp_err_t baidu_app_media_start(baidu_app_media_t *media, esp_llm_service_t *llm
 esp_err_t baidu_app_media_destroy(baidu_app_media_t **media)
 {
     if (media == NULL || *media == NULL) {
-        ESP_LOGE(TAG, "Destroy failed: media handle is NULL");
         return ESP_ERR_INVALID_ARG;
     }
 
     baidu_app_media_t *ctx = *media;
-    esp_err_t result = baidu_app_media_stop(ctx);
+    (void)baidu_app_media_stop(ctx);
 
     if (ctx->player != NULL) {
-        record_first_error(&result, esp_player_service_destroy(ctx->player));
+        esp_err_t ret = esp_player_service_destroy(ctx->player);
+        if (ret != ESP_OK) {
+            ESP_LOGE(TAG, "Destroy player failed: %s", esp_err_to_name(ret));
+            return ret;
+        }
         ctx->player = NULL;
     }
 #if BAIDU_APP_MEDIA_CAMERA
     if (ctx->video_capture != NULL) {
-        record_first_error(&result, esp_capture_service_destroy(ctx->video_capture));
+        esp_err_t ret = esp_capture_service_destroy(ctx->video_capture);
+        if (ret != ESP_OK) {
+            ESP_LOGE(TAG, "Destroy video capture failed: %s", esp_err_to_name(ret));
+            return ret;
+        }
         ctx->video_capture = NULL;
     }
-#endif
+#endif  /* BAIDU_APP_MEDIA_CAMERA */
     if (ctx->audio_capture != NULL) {
-        record_first_error(&result, esp_capture_service_destroy(ctx->audio_capture));
+        esp_err_t ret = esp_capture_service_destroy(ctx->audio_capture);
+        if (ret != ESP_OK) {
+            ESP_LOGE(TAG, "Destroy audio capture failed: %s", esp_err_to_name(ret));
+            return ret;
+        }
         ctx->audio_capture = NULL;
     }
+
 #if BAIDU_APP_MEDIA_VIDEO
     if (ctx->video_codecs) {
         esp_video_dec_unregister_default();
         esp_video_enc_unregister_default();
+        ctx->video_codecs = false;
     }
-#endif
+#endif  /* BAIDU_APP_MEDIA_VIDEO */
 #if BAIDU_APP_MEDIA_LCD
     if (ctx->have_lcd) {
 #if CONFIG_ESP_BOARD_DEV_LEDC_CTRL_SUPPORT
-        deinit_board_lcd_backlight();
-#endif
+        deinit_board_lcd_backlight(ctx);
+#endif  /* CONFIG_ESP_BOARD_DEV_LEDC_CTRL_SUPPORT */
         (void)esp_board_manager_deinit_device_by_name(ESP_BOARD_DEVICE_NAME_DISPLAY_LCD);
+        ctx->have_lcd = false;
     }
-#endif
+#endif  /* BAIDU_APP_MEDIA_LCD */
 #if BAIDU_APP_MEDIA_CAMERA
     if (ctx->have_camera) {
         (void)esp_board_manager_deinit_device_by_name(ESP_BOARD_DEVICE_NAME_CAMERA);
+        ctx->have_camera = false;
     }
-#endif
-    esp_extractor_unregister_default();
-    esp_audio_dec_unregister_default();
-    esp_audio_enc_unregister_default();
-    (void)esp_board_manager_deinit_device_by_name(ESP_BOARD_DEVICE_NAME_AUDIO_ADC);
-    (void)esp_board_manager_deinit_device_by_name(ESP_BOARD_DEVICE_NAME_AUDIO_DAC);
-    deinit_board_sdcard();
+#endif  /* BAIDU_APP_MEDIA_CAMERA */
+    deinit_board_audio(ctx);
+    if (ctx->scheduler_on) {
+        (void)esp_service_scheduler_set_cb(NULL, NULL);
+        ctx->scheduler_on = false;
+    }
 
     free(ctx);
     *media = NULL;
     ESP_LOGI(TAG, "Destroy 'media_graph'");
-    return result;
+    return ESP_OK;
 }

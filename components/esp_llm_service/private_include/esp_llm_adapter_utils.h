@@ -109,6 +109,76 @@ static inline int64_t esp_llm_pts_from_video_fps(uint16_t fps, uint64_t *inout_f
     return pts;
 }
 
+/**
+ * @brief  Get the track info for an enabled stream, or NULL if disabled
+ *
+ * @param[in]  cfg     LLM service configuration, or NULL
+ * @param[in]  stream  Media stream identifier
+ *
+ * @return
+ *       - Pointer to the stream's esp_media_track_info_t when enabled
+ *       - NULL if cfg is NULL, stream is out of range, or the stream is disabled
+ */
+static inline const esp_media_track_info_t *esp_llm_stream_info(const esp_llm_service_cfg_t *cfg,
+                                                                esp_llm_media_stream_t stream)
+{
+    if (cfg == NULL || (unsigned)stream >= ESP_LLM_MEDIA_STREAM_COUNT) {
+        return NULL;
+    }
+    return cfg->streams[stream].enabled ? &cfg->streams[stream].info : NULL;
+}
+
+/**
+ * @brief  Parse the duration (in microseconds) of one RFC 6716 Opus packet
+ *
+ * @param[in]  data  Opus packet payload
+ * @param[in]  len   Payload length in bytes
+ *
+ * @return
+ *       - >0  Packet duration in microseconds
+ *       - 0   If empty or malformed
+ */
+static inline uint32_t esp_llm_opus_packet_duration_us(const uint8_t *data, size_t len)
+{
+    if (data == NULL || len == 0) {
+        return 0;
+    }
+    uint8_t toc = data[0];
+    uint8_t config = (uint8_t)(toc >> 3);
+    uint32_t frame_us;
+    if (config < 12U) {
+        static const uint32_t silk_us[4] = {10000U, 20000U, 40000U, 60000U};
+        frame_us = silk_us[config & 0x03U];
+    } else if (config < 16U) {
+        frame_us = (config & 0x01U) ? 20000U : 10000U;
+    } else {
+        static const uint32_t celt_us[4] = {2500U, 5000U, 10000U, 20000U};
+        frame_us = celt_us[config & 0x03U];
+    }
+
+    uint32_t frames;
+    switch (toc & 0x03U) {
+        case 0U:
+            frames = 1U;
+            break;
+        case 1U:
+        case 2U:
+            frames = 2U;
+            break;
+        default:
+            if (len < 2U) {
+                return 0;
+            }
+            frames = (uint32_t)(data[1] & 0x3FU);
+            if (frames == 0U) {
+                return 0;
+            }
+            break;
+    }
+    uint32_t duration_us = frame_us * frames;
+    return (duration_us <= 120000U) ? duration_us : 0U;
+}
+
 #ifdef __cplusplus
 }
 #endif  /* __cplusplus */

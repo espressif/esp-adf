@@ -193,7 +193,6 @@ TEST_CASE("build start and directive JSON", "[esp_tongyi]")
     free(stop);
 
     TEST_ASSERT_NULL(esp_tongyi_proto_build_start(NULL, NULL));
-    TEST_ASSERT_NULL(esp_tongyi_proto_build_payload_wrap("task-1", "[]"));
 }
 
 TEST_CASE("build text and image JSON", "[esp_tongyi]")

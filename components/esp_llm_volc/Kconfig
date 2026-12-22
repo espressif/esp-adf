@@ -1,12 +1,5 @@
 menu "ESP LLM Volc"
 
-    config ESP_LLM_VOLC_ENABLE
-        bool "Enable ESP LLM Volc adapter"
-        default y
-        depends on ESP_LLM_SERVICE_ENABLE
-        help
-            Build the Volc adapter as a sibling component for esp_llm_service.
-
     menu "Audio profile"
 
         choice ESP_LLM_VOLC_AUDIO_CODEC

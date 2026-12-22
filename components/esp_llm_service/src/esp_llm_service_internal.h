@@ -76,28 +76,31 @@ typedef struct {
     SemaphoreHandle_t        done;      /*!< Join semaphore given just before self-delete */
 } esp_llm_uplink_slot_t;
 
-/**
- * @brief  Shared downlink track manager for player-route streams
- */
-typedef struct {
-    esp_media_track_mngr_t *mngr;               /*!< Owned track manager; one audio and/or video track */
-    esp_media_provider_t    provider;           /*!< Exported provider for get_provider */
-    uint32_t                audio_cache_size;   /*!< Audio track cache; 0 uses ESP_LLM_AUDIO_DN_CACHE_SIZE */
-    uint32_t                video_cache_size;   /*!< Video track cache; 0 uses ESP_LLM_VIDEO_DN_CACHE_SIZE */
-    atomic_bool             provider_exported;  /*!< True after get_provider copies the shared provider */
-} esp_llm_downlink_t;
+#define ESP_LLM_DOWNLINK_COUNT  (ESP_LLM_MEDIA_STREAM_COUNT - ESP_LLM_MEDIA_STREAM_AUDIO_DN)
 
-/**
- * @brief  One of the four LLM media paths
- *
- *         Index in service->paths[] equals esp_llm_media_stream_t. up is used
- *         only for AUDIO_UP and VIDEO_UP.
- */
+/** @brief  Each downlink slot owns one manager, even when both paths share it. */
+typedef struct {
+    esp_media_track_mngr_t *mngr;         /*!< Track manager storing cached downlink frames */
+    uint16_t                track_count;  /*!< Number of enabled tracks sharing this manager */
+    atomic_bool             exported;     /*!< True after the first successful get_provider */
+} esp_llm_downlink_provider_t;
+
+/** @brief  Per-track settings survive manager rebuilds during cache sizing. */
+typedef struct {
+    esp_llm_downlink_provider_t *provider;     /*!< Owning downlink slot (shared or per-stream) */
+    uint32_t                     cache_size;   /*!< Zero selects the media type default */
+    uint16_t                     track_index;  /*!< Position in the provider, independent of track ID */
+} esp_llm_downlink_slot_t;
+
+/** @brief  Media path indexed by esp_llm_media_stream_t. */
 typedef struct {
     esp_media_track_type_t  type;     /*!< AUDIO or VIDEO */
     bool                    enabled;  /*!< True when the adapter enables this stream */
     esp_media_track_info_t  info;     /*!< Adapter-resolved stream format */
-    esp_llm_uplink_slot_t   up;       /*!< Uplink consume slot */
+    union {
+        esp_llm_uplink_slot_t    up;  /*!< Uplink capture state when type is *_UP */
+        esp_llm_downlink_slot_t  dn;  /*!< Downlink track state when type is *_DN */
+    };
 } esp_llm_media_path_t;
 
 /**
@@ -111,85 +114,36 @@ typedef struct {
  *         helper is called from the LLM service lifecycle.
  */
 struct esp_llm_service {
-    esp_media_service_t            media;                   /*!< Media service base, must stay first */
-    esp_llm_service_cfg_t          cfg;                     /*!< Copied service configuration */
-    const esp_llm_adapter_desc_t  *adapter_desc;            /*!< Borrowed adapter descriptor */
-    void                          *adapter_ctx;             /*!< Adapter context */
-    atomic_bool                    audio_uplink_enabled;    /*!< Cross-task audio uplink gate */
-    atomic_bool                    video_uplink_enabled;    /*!< Cross-task video uplink gate */
-    atomic_bool                    uplink_send_allowed;     /*!< Closed on stop; opened after adapter start */
-    atomic_bool                    accepting_calls;         /*!< Closed on stop; opened after start completes */
-    atomic_int                     active_calls;            /*!< In-flight external adapter calls */
-    atomic_bool                    wakeup_cancel_response;  /*!< Cancel current response on wake-up start */
-    esp_llm_capability_t           effective_capabilities;  /*!< Static caps intersected with current wiring */
-    esp_llm_media_path_t           paths[ESP_LLM_MEDIA_STREAM_COUNT];  /*!< Indexed by esp_llm_media_stream_t */
-    esp_llm_downlink_t             downlink;                /*!< Shared player-route track manager */
-    esp_llm_audio_ai_t            *audio_ai;                /*!< Internal AFE helper; NULL if unused */
+    esp_media_service_t           media;                               /*!< Media service base, must stay first */
+    esp_llm_service_cfg_t         cfg;                                 /*!< Copied service configuration */
+    const esp_llm_adapter_desc_t *adapter_desc;                        /*!< Borrowed adapter descriptor */
+    void                         *adapter_ctx;                         /*!< Adapter context */
+    atomic_bool                   audio_uplink_enabled;                /*!< Cross-task audio uplink gate */
+    atomic_bool                   video_uplink_enabled;                /*!< Cross-task video uplink gate */
+    atomic_bool                   uplink_send_allowed;                 /*!< Closed on stop; opened after adapter start */
+    atomic_bool                   accepting_calls;                     /*!< Closed on stop; opened after start completes */
+    atomic_int                    active_calls;                        /*!< In-flight external adapter calls */
+    atomic_bool                   wakeup_cancel_response;              /*!< Cancel current response on wake-up start */
+    esp_llm_capability_t          effective_capabilities;              /*!< Static caps intersected with current wiring */
+    esp_llm_media_path_t          paths[ESP_LLM_MEDIA_STREAM_COUNT];   /*!< Indexed by esp_llm_media_stream_t */
+    esp_llm_downlink_provider_t   downlinks[ESP_LLM_DOWNLINK_COUNT];   /*!< Shared slot[0], or AUDIO_DN/VIDEO_DN slots */
+    esp_llm_audio_ai_t           *audio_ai;                            /*!< Internal AFE helper; NULL if unused */
 };
 
-/**
- * @brief  Get the effective capability bitmask
- *
- * @param[in]  service  LLM service handle
- *
- * @return
- *       - Capability bitmask stored on the service
- */
-static inline esp_llm_capability_t esp_llm_service_caps(const esp_llm_service_t *service)
-{
-    return service->effective_capabilities;
-}
-
-/**
- * @brief  Get the adapter name used in logs and events
- *
- * @param[in]  service  LLM service handle
- *
- * @return
- *       - Adapter name string
- *       - "unknown" if service or adapter name is unavailable
- */
 static inline const char *esp_llm_adapter_name(const esp_llm_service_t *service)
 {
-    if (service == NULL || service->adapter_desc == NULL || service->adapter_desc->name == NULL) {
-        return "unknown";
-    }
-    return service->adapter_desc->name;
+    return (service != NULL && service->adapter_desc != NULL && service->adapter_desc->name != NULL) ?
+           service->adapter_desc->name : "unknown";
 }
 
-/**
- * @brief  Get the adapter operation table
- *
- * @param[in]  service  LLM service handle
- *
- * @return
- *       - Adapter ops pointer
- *       - NULL if service or adapter descriptor is unavailable
- */
 static inline const esp_llm_adapter_ops_t *esp_llm_adapter_ops(const esp_llm_service_t *service)
 {
-    if (service == NULL || service->adapter_desc == NULL) {
-        return NULL;
-    }
-    return service->adapter_desc->ops;
+    return (service != NULL && service->adapter_desc != NULL) ? service->adapter_desc->ops : NULL;
 }
 
-/**
- * @brief  Whether consume / send_frame may forward this track type
- *
- * @param[in]  service  LLM service handle
- * @param[in]  type     Audio or video track type
- *
- * @return
- *       - true   Frames of this type are sent
- *       - false  Frames of this type are discarded
- */
 static inline bool esp_llm_uplink_type_enabled(const esp_llm_service_t *service,
                                                esp_media_track_type_t type)
 {
-    if (service == NULL) {
-        return false;
-    }
     if (type == ESP_MEDIA_TRACK_TYPE_AUDIO) {
         return atomic_load(&service->audio_uplink_enabled);
     }
@@ -294,22 +248,22 @@ const char *esp_llm_event_to_name(uint16_t event_id);
 const esp_media_service_ops_t *esp_llm_media_ops(void);
 
 /**
- * @brief  Resolve the four media paths from service stream configuration
+ * @brief  Resolve media paths, downlink routing and effective capabilities at create time
  *
  *         Disabled streams, or streams the adapter does not advertise, stay
  *         off. Enabling a stream the adapter cannot advertise fails create.
  *
- * @param[in]  service  LLM service handle with cfg.streams[] already copied
+ * @param[in]  service  Non-NULL LLM service handle with cfg.streams[] already copied
  *
  * @return
  *       - ESP_OK                 On success
- *       - ESP_ERR_INVALID_ARG    If service or a configured track type is invalid
+ *       - ESP_ERR_INVALID_ARG    If a configured track type or audio/video codec is invalid
  *       - ESP_ERR_NOT_SUPPORTED  If an enabled stream is outside adapter capabilities
  */
 esp_err_t esp_llm_media_resolve_paths(esp_llm_service_t *service);
 
 /**
- * @brief  Create the shared downlink track manager for enabled DN streams
+ * @brief  Create the track managers for enabled downlinks
  *
  *         `downlink_cb` is a tap and does not skip track-manager creation.
  *         On failure, created downlink resources are destroyed.
@@ -317,13 +271,13 @@ esp_err_t esp_llm_media_resolve_paths(esp_llm_service_t *service);
  * @param[in]  service  LLM service handle
  *
  * @return
- *       - ESP_OK    On success
- *       - Others    Error returned while creating a downlink path
+ *       - ESP_OK  On success
+ *       - Others  Error returned while creating a downlink path
  */
 esp_err_t esp_llm_media_create_downlink(esp_llm_service_t *service);
 
 /**
- * @brief  Destroy the shared downlink track manager
+ * @brief  Destroy downlink managers and keep per-track settings
  *
  * @param[in]  service  LLM service handle
  */
@@ -382,8 +336,8 @@ esp_err_t esp_llm_media_stop_downlink(esp_llm_service_t *service);
  *         PTS or ESP_LLM_PTS_ABSENT so this function copies PTS. A zero dts is
  *         a real timestamp. EOS frames may omit payload data.
  *
- * @param[in]  service  LLM service handle
- * @param[in]  frame    Adapter downlink frame
+ * @param[in]  ctx    LLM service handle
+ * @param[in]  frame  Adapter downlink frame
  *
  * @return
  *       - ESP_OK                 On success
@@ -392,7 +346,7 @@ esp_err_t esp_llm_media_stop_downlink(esp_llm_service_t *service);
  *       - ESP_ERR_NOT_FOUND      If no callback or track manager is available
  *       - Others                 Error returned by the downlink sink
  */
-esp_err_t esp_llm_media_write(esp_llm_service_t *service, const esp_media_frame_t *frame);
+esp_err_t esp_llm_media_write(void *ctx, const esp_media_frame_t *frame);
 
 /**
  * @brief  Check whether audio_ai configuration requests AFE features
@@ -411,11 +365,10 @@ bool esp_llm_audio_ai_requested(const esp_llm_audio_ai_cfg_t *cfg);
  *         Capture must not be running. No-op when audio_ai is unused or already
  *         attached. On failure, callbacks and features are rolled back.
  *
- * @param[in]  service  LLM service handle
+ * @param[in]  service  Non-NULL LLM service handle with non-NULL capture when feature_mask != 0
  *
  * @return
  *       - ESP_OK                 On success, including when AI audio is unused
- *       - ESP_ERR_INVALID_ARG    If service is NULL or capture is missing
  *       - ESP_ERR_INVALID_STATE  If capture is already running
  *       - ESP_ERR_NO_MEM         If helper allocation failed
  *       - Others                 Error returned while attaching AFE features
@@ -439,11 +392,10 @@ esp_err_t esp_llm_audio_ai_detach(esp_llm_service_t *service);
 /**
  * @brief  Manually enter the AFE wakeup state on the borrowed capture
  *
- * @param[in]  service  LLM service handle
+ * @param[in]  service  Non-NULL LLM service handle
  *
  * @return
  *       - ESP_OK                 On success
- *       - ESP_ERR_INVALID_ARG    If service is NULL
  *       - ESP_ERR_INVALID_STATE  If audio AI is not attached
  *       - Others                 Error returned by capture trigger_wakeup
  */
@@ -452,11 +404,10 @@ esp_err_t esp_llm_audio_ai_trigger_wakeup(esp_llm_service_t *service);
 /**
  * @brief  Manually leave the AFE wakeup state on the borrowed capture
  *
- * @param[in]  service  LLM service handle
+ * @param[in]  service  Non-NULL LLM service handle
  *
  * @return
  *       - ESP_OK                 On success
- *       - ESP_ERR_INVALID_ARG    If service is NULL
  *       - ESP_ERR_INVALID_STATE  If audio AI is not attached
  *       - Others                 Error returned by capture trigger_sleep
  */
@@ -465,12 +416,11 @@ esp_err_t esp_llm_audio_ai_trigger_sleep(esp_llm_service_t *service);
 /**
  * @brief  Keep the AFE in wakeup state without automatic timeout
  *
- * @param[in]  service  LLM service handle
+ * @param[in]  service  Non-NULL LLM service handle
  * @param[in]  enable   True to stay awake, false to allow wakeup timeout
  *
  * @return
  *       - ESP_OK                 On success
- *       - ESP_ERR_INVALID_ARG    If service is NULL
  *       - ESP_ERR_INVALID_STATE  If audio AI is not attached
  *       - Others                 Error returned by capture keep_awake
  */

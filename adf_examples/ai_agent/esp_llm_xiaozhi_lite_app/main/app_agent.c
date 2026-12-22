@@ -38,13 +38,6 @@
 static const char *const TAG = "XZ_AGENT";
 static app_t *s_mcp_app = NULL;
 
-static void record_err(esp_err_t *first, esp_err_t err)
-{
-    if (*first == ESP_OK && err != ESP_OK) {
-        *first = err;
-    }
-}
-
 static esp_mcp_value_t mcp_get_device_status_cb(const esp_mcp_property_list_t *properties)
 {
     (void)properties;
@@ -222,7 +215,8 @@ static void audio_event(const adf_event_t *event, void *ctx)
 static void llm_event(const adf_event_t *hub_event, void *ctx)
 {
     app_t *app = ctx;
-    if (hub_event->payload == NULL || hub_event->payload_len != sizeof(esp_llm_event_t)) {
+    if (hub_event == NULL || hub_event->event_id == ESP_SERVICE_EVENT_STATE_CHANGED ||
+        hub_event->payload == NULL || hub_event->payload_len != sizeof(esp_llm_event_t)) {
         return;
     }
     const esp_llm_event_t *event = hub_event->payload;
@@ -281,11 +275,16 @@ static esp_err_t stop_session(app_t *app, bool close_channel)
     atomic_fetch_add(&app->session_epoch, 1);
     app->channel = false;
     app->speaking = false;
-    esp_err_t ret = ESP_OK;
-    record_err(&ret, gate_record(app, false));
-    record_err(&ret, esp_lite_audio_service_enable_playback(app->audio, false));
+    esp_err_t ret = gate_record(app, false);
+    esp_err_t pb_ret = esp_lite_audio_service_enable_playback(app->audio, false);
+    if (ret == ESP_OK) {
+        ret = pb_ret;
+    }
     if (close_channel && app->connected) {
-        record_err(&ret, esp_llm_xiaozhi_close_audio_channel(app->llm));
+        esp_err_t ch_ret = esp_llm_xiaozhi_close_audio_channel(app->llm);
+        if (ret == ESP_OK) {
+            ret = ch_ret;
+        }
     }
     if (ret != ESP_OK) {
         ESP_LOGW(TAG, "Stop session: %s", esp_err_to_name(ret));
@@ -390,11 +389,9 @@ esp_err_t app_audio_destroy(app_t *app)
     if (app == NULL || app->audio == NULL) {
         return ESP_OK;
     }
-    esp_err_t ret = ESP_OK;
     (void)esp_service_event_unsubscribe(ESP_SERVICE_BASE(app->audio), NULL, ADF_EVENT_ANY_ID);
-    record_err(&ret, esp_service_stop(ESP_SERVICE_BASE(app->audio)));
-    record_err(&ret, esp_lite_audio_service_destroy(&app->audio));
-    return ret;
+    (void)esp_service_stop(ESP_SERVICE_BASE(app->audio));
+    return esp_lite_audio_service_destroy(&app->audio);
 }
 
 esp_err_t app_prompt(app_t *app, const char *name)
@@ -433,13 +430,11 @@ esp_err_t app_agent_start(app_t *app)
 
     esp_llm_xiaozhi_cfg_t cfg = ESP_LLM_XIAOZHI_CFG_DEFAULT();
     cfg.service.name = "xiaozhi_lite";
+    cfg.service.audio_downlink_cache_size = APP_DOWNLINK_BYTES;
     cfg.mcp_engine = app->mcp;
     cfg.transport = app->transport;
     /* No AEC: keep AUTO_STOP and gate recording while assistant audio plays. */
     ret = esp_llm_xiaozhi_create(&cfg, &app->llm);
-    if (ret == ESP_OK) {
-        ret = esp_llm_service_set_downlink_cache_size(app->llm, ESP_MEDIA_TRACK_TYPE_AUDIO, APP_DOWNLINK_BYTES);
-    }
     if (ret == ESP_OK) {
         ret = esp_media_service_link(ESP_SERVICE_BASE(app->audio), ESP_LITE_AUDIO_STREAM_RECORD,
                                      ESP_SERVICE_BASE(app->llm), ESP_LLM_MEDIA_STREAM_AUDIO_UP);
@@ -553,7 +548,7 @@ esp_err_t app_agent_run(app_t *app)
                 }
                 __attribute__((fallthrough));
             case APP_EVENT_WAKE:
-                ESP_LOGD(TAG, "Wake 'xiaozhi': requested");
+                ESP_LOGI(TAG, "Wake 'xiaozhi': requested");
                 ret = wake_session(app);
                 break;
             case APP_EVENT_MEDIA_READY:
@@ -655,43 +650,66 @@ esp_err_t app_agent_stop(app_t *app)
         return ESP_ERR_INVALID_ARG;
     }
     atomic_store(&app->agent_running, false);
-    esp_err_t result = ESP_OK;
 
+    esp_err_t first_err = ESP_OK;
     if (app->llm != NULL) {
         (void)esp_service_event_unsubscribe(ESP_SERVICE_BASE(app->llm), NULL, ADF_EVENT_ANY_ID);
-        record_err(&result, esp_service_stop(ESP_SERVICE_BASE(app->llm)));
+        esp_err_t ret = esp_service_stop(ESP_SERVICE_BASE(app->llm));
+        if (ret != ESP_OK && first_err == ESP_OK) {
+            first_err = ret;
+        }
     }
     if (app->audio != NULL) {
         (void)esp_service_event_unsubscribe(ESP_SERVICE_BASE(app->audio), NULL, ADF_EVENT_ANY_ID);
-        record_err(&result, esp_service_stop(ESP_SERVICE_BASE(app->audio)));
+        esp_err_t ret = esp_service_stop(ESP_SERVICE_BASE(app->audio));
+        if (ret != ESP_OK && first_err == ESP_OK) {
+            first_err = ret;
+        }
     }
     if (app->linked_up && app->audio != NULL && app->llm != NULL) {
         esp_err_t ret = esp_media_service_unlink(ESP_SERVICE_BASE(app->audio), ESP_LITE_AUDIO_STREAM_RECORD,
                                                  ESP_SERVICE_BASE(app->llm), ESP_LLM_MEDIA_STREAM_AUDIO_UP);
-        record_err(&result, ret);
-        app->linked_up = ret != ESP_OK;
+        if (ret == ESP_OK) {
+            app->linked_up = false;
+        } else if (first_err == ESP_OK) {
+            first_err = ret;
+        }
     }
     if (app->linked_down && app->audio != NULL && app->llm != NULL) {
         esp_err_t ret = esp_media_service_unlink(ESP_SERVICE_BASE(app->llm), ESP_LLM_MEDIA_STREAM_AUDIO_DN,
                                                  ESP_SERVICE_BASE(app->audio), ESP_LITE_AUDIO_STREAM_PLAYBACK);
-        record_err(&result, ret);
-        app->linked_down = ret != ESP_OK;
-    }
-    if (app->llm != NULL) {
-        record_err(&result, esp_llm_service_destroy(&app->llm));
-    }
-    if (app->audio != NULL) {
-        record_err(&result, esp_lite_audio_service_destroy(&app->audio));
-    }
-    if (app->llm == NULL && app->mcp != NULL) {
-        esp_err_t ret = esp_mcp_destroy(app->mcp);
-        record_err(&result, ret);
         if (ret == ESP_OK) {
-            app->mcp = NULL;
-            if (s_mcp_app == app) {
-                s_mcp_app = NULL;
+            app->linked_down = false;
+        } else if (first_err == ESP_OK) {
+            first_err = ret;
+        }
+    }
+    if (!app->linked_up && !app->linked_down) {
+        if (app->llm != NULL) {
+            esp_err_t ret = esp_llm_service_destroy(&app->llm);
+            if (app->llm != NULL) {
+                return first_err != ESP_OK ? first_err : (ret != ESP_OK ? ret : ESP_ERR_INVALID_STATE);
+            }
+            if (first_err == ESP_OK) {
+                first_err = ret;
+            }
+        }
+        if (app->audio != NULL) {
+            esp_err_t ret = esp_lite_audio_service_destroy(&app->audio);
+            if (app->audio != NULL) {
+                return first_err != ESP_OK ? first_err : (ret != ESP_OK ? ret : ESP_ERR_INVALID_STATE);
+            }
+            if (first_err == ESP_OK) {
+                first_err = ret;
             }
         }
     }
-    return result;
+    if (app->llm == NULL && app->mcp != NULL) {
+        (void)esp_mcp_destroy(app->mcp);
+        app->mcp = NULL;
+        if (s_mcp_app == app) {
+            s_mcp_app = NULL;
+        }
+    }
+    return first_err;
 }

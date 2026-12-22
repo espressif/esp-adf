@@ -8,4 +8,5 @@ idf_component_register(
         esp_audio_codec
         esp_audio_capture_service
         esp_audio_player_service
+        gmf_ai_audio
 )

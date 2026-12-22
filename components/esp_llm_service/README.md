@@ -15,7 +15,7 @@ Applications create capture and player services, configure their media streams, 
 - `esp_llm_service_enable_uplink_track()` to gate send by media type
 - Shared dual-track downlink manager; one provider link to `esp_audio_player_service` or `esp_video_player_service` (`esp_player_service` interface)
 - Adapters must fill downlink `frame->pts`; set `dts` to PTS or `ESP_LLM_PTS_ABSENT` when DTS is not independent
-- `esp_llm_service_set_downlink_cache_size()` before link (default 16 KB audio / 128 KB video)
+- `audio_downlink_cache_size` / `video_downlink_cache_size` in `esp_llm_service_cfg_t` (or `esp_llm_service_set_downlink_cache_size()` before link; default 16 KB audio / 128 KB video)
 - `esp_llm_service_send_text()` / `send_frame()` / `send_custom_data()` / `cancel_response()`
 - Common and backend-raw events through the `esp_service` event hub
 - Audio AI: borrow the application's audio capture to attach AFE (VAD / WakeNet / DOA)
@@ -47,9 +47,10 @@ Each adapter is a separate component that implements the `esp_llm_adapter.h` con
 | Adapter | Transport | Audio | Video uplink | Video downlink | Example |
 | --- | --- | --- | --- | --- | --- |
 | [esp_llm_baidu](../esp_llm_baidu) | BRTC | OPUS or PCM 16 kHz | Scene-gated camera stream or snapshot | Generated images | [esp_llm_baidu_agent_app](../../adf_examples/ai_agent/esp_llm_baidu_agent_app) |
-| [esp_llm_coze](../esp_llm_coze) | WebSocket | OPUS 16 kHz | Not supported | Not supported | [esp_llm_coze_agent](../../adf_examples/ai_agent/esp_llm_coze_agent) |
-| [esp_llm_tongyi](../esp_llm_tongyi) | WebSocket | OPUS 16 kHz | One-shot JPEG through `send_frame()` | Not supported | [esp_llm_tongyi_agent](../../adf_examples/ai_agent/esp_llm_tongyi_agent) |
-| [esp_llm_volc](../esp_llm_volc) | Volc RTC | G.711A 8 kHz or OPUS | Supported by the adapter | Supported by the adapter | [esp_llm_volc_agent](../../adf_examples/ai_agent/esp_llm_volc_agent) |
+| [esp_llm_coze](../esp_llm_coze) | WebSocket | OPUS 16 kHz | Not supported | Not supported | [esp_llm_coze_agent_app](../../adf_examples/ai_agent/esp_llm_coze_agent_app) |
+| [esp_llm_tongyi](../esp_llm_tongyi) | WebSocket | OPUS 16 kHz | One-shot JPEG through `send_frame()` | Not supported | [esp_llm_tongyi_agent_app](../../adf_examples/ai_agent/esp_llm_tongyi_agent_app) |
+| [esp_llm_volc](../esp_llm_volc) | Volc RTC | G.711A 8 kHz or OPUS | Supported by the adapter | Supported by the adapter | [esp_llm_volc_agent_app](../../adf_examples/ai_agent/esp_llm_volc_agent_app) |
+| [esp_llm_xiaozhi](../esp_llm_xiaozhi) | WebSocket or MQTT+UDP | OPUS 16 kHz (server-negotiated downlink 8-48 kHz) | Not supported | Not supported | [esp_llm_xiaozhi_agent_app](../../adf_examples/ai_agent/esp_llm_xiaozhi_agent_app) / [esp_llm_xiaozhi_lite_app](../../adf_examples/ai_agent/esp_llm_xiaozhi_lite_app) |
 
 ## Architecture
 
@@ -113,7 +114,7 @@ ESP_LLM_MEDIA_STREAM_VIDEO_DN  /* LLM → display */
 
 ## Quick Start
 
-Prefer a typed wrapper supplied by an adapter, such as `esp_llm_volc_create()`, `esp_llm_baidu_create()`, `esp_llm_coze_create()`, or `esp_llm_tongyi_create()`.
+Prefer a typed wrapper supplied by an adapter, such as `esp_llm_volc_create()`, `esp_llm_baidu_create()`, `esp_llm_coze_create()`, `esp_llm_tongyi_create()`, or `esp_llm_xiaozhi_create()`.
 
 ```c
 esp_llm_volc_cfg_t cfg = ESP_LLM_VOLC_CFG_DEFAULT();
@@ -172,15 +173,19 @@ Link a capture source to `AUDIO_UP` and/or `VIDEO_UP` **before start**. On LLM s
 
 ### Provider downlink
 
-For each enabled downlink stream (audio and/or video), the LLM creates one shared track manager, whether or not `downlink_cb` is set. The application links that provider once, typically through `AUDIO_DN` (or `VIDEO_DN` when audio is unused), to a single player (`esp_audio_player_service` for audio-only sessions, or `esp_video_player_service` for audio + video; both implement `esp_player_service`):
+For each enabled downlink stream (audio and/or video), the LLM creates one shared track manager by default, whether or not `downlink_cb` is set. The application links that provider once, typically through `AUDIO_DN` (or `VIDEO_DN` when audio is unused), to a single player (`esp_audio_player_service` for audio-only sessions, or `esp_video_player_service` for audio + video; both implement `esp_player_service`). Shared mode assumes audio and video downlinks end EOS together; when audio and video downlinks have independent lifecycles, set `cfg.service.disable_shared_downlink_cache = true` to export separate `AUDIO_DN` and `VIDEO_DN` caches and link them to separate player streams:
 
 ```c
 esp_media_service_link(
     ESP_SERVICE_BASE(llm), ESP_LLM_MEDIA_STREAM_AUDIO_DN,
-    ESP_SERVICE_BASE(player), APP_PLAYER_STREAM);
+    ESP_SERVICE_BASE(player), APP_PLAYER_AUDIO_STREAM);
+/* When disable_shared_downlink_cache = true and VIDEO_DN is enabled: */
+esp_media_service_link(
+    ESP_SERVICE_BASE(llm), ESP_LLM_MEDIA_STREAM_VIDEO_DN,
+    ESP_SERVICE_BASE(player), APP_PLAYER_VIDEO_STREAM);
 ```
 
-Adapters must fill `frame->pts`. Use `esp_llm_pts_from_pcm()` / `esp_llm_pts_from_video_fps()`. `ESP_LLM_PTS_ABSENT` is rejected. If DTS is not independent, set `frame->dts` to PTS or `ESP_LLM_PTS_ABSENT` (the service copies PTS). A zero `dts` is a real timestamp. `ESP_MEDIA_FRAME_FLAG_KEY` marks a new TTS utterance or video stream (reset the PTS cursor). `ESP_MEDIA_FRAME_FLAG_EOS` is forwarded as an empty EOS frame. Call `esp_llm_service_set_downlink_cache_size()` before `esp_media_service_link()` if the default 16 KB / 128 KB caches are not enough. After the provider is exported, changing the cache size is rejected.
+Adapters must fill `frame->pts`. Use `esp_llm_pts_from_pcm()` / `esp_llm_pts_from_video_fps()`. `ESP_LLM_PTS_ABSENT` is rejected. If DTS is not independent, set `frame->dts` to PTS or `ESP_LLM_PTS_ABSENT` (the service copies PTS). A zero `dts` is a real timestamp. `ESP_MEDIA_FRAME_FLAG_KEY` marks a new TTS utterance or video stream (reset the PTS cursor). `ESP_MEDIA_FRAME_FLAG_EOS` is forwarded as an empty EOS frame. Set `cfg.service.audio_downlink_cache_size` / `cfg.service.video_downlink_cache_size` before create (or call `esp_llm_service_set_downlink_cache_size()` before `esp_media_service_link()`) if the default 16 KB / 128 KB caches are not enough. After any downlink provider is exported, changing the cache size is rejected. On teardown, stop capture first, then stop the LLM and downlink sinks (such as `esp_player_service`), and unlink all sinks before calling `esp_llm_service_destroy()`.
 
 ### Downlink callback tap
 
@@ -226,21 +231,21 @@ Common events include wake-up, VAD, connected, disconnected, media-ready, text, 
 - Control-plane APIs must be serialized on one application thread. `enable_uplink_track` is thread-safe and may run from an event-hub handler. Callback handlers run synchronously on the publishing thread (uplink task, AFE callback or adapter SDK thread) and must return quickly. Do not call lifecycle control APIs (`esp_service_start()`, `esp_service_stop()`, `esp_llm_service_destroy()`) or other blocking control-plane APIs from an event handler or from `downlink_cb`: reentrant lifecycle calls are rejected or may time out/deadlock because stop waits for the uplink task. Use a queue subscriber or post the request to an application thread.
 - `cancel_response` stops the current generation/TTS turn while preserving the backend connection and conversation session. With `esp_llm_service_set_wakeup_cancel_response(llm, true)` the service also calls it from the AFE callback thread, so it may overlap application `send_*` calls; adapter `cancel_response` must be thread-safe against send, its SDK callbacks and downlink writes.
 - Link media providers only while the service is `INITIALIZED`; linking in any other state returns `ESP_ERR_INVALID_STATE`.
-- Change the downlink cache size while the service is `INITIALIZED` and before `esp_media_service_link()`; once the provider is exported the call is rejected.
+- Change the downlink cache size while the service is `INITIALIZED` and before `esp_media_service_link()`; once any downlink provider is exported the call is rejected.
 
 ## Performance
 
 | Item | Value |
 | --- | --- |
-| Downlink cache, audio | 16 KB by default, set with `esp_llm_service_set_downlink_cache_size()` |
-| Downlink cache, video | 128 KB by default, set with the same API |
+| Downlink cache, audio | 16 KB by default, set via `audio_downlink_cache_size` or `esp_llm_service_set_downlink_cache_size()` |
+| Downlink cache, video | 128 KB by default, set via `video_downlink_cache_size` or the same API |
 | Uplink tasks | One task per enabled and linked uplink stream, so at most two |
 | Uplink task stack | Default 8192 bytes; tune `aud_up` / `vid_up` with `esp_service_scheduler_set_cb()` |
 | Uplink task priority | Default 5; tune with the same scheduler callback |
 | Uplink task core | Default 0; do not use `tskNO_AFFINITY` with PSRAM stacks |
 | Uplink acquire timeout | `ESP_LLM_SERVICE_UPLINK_FRAME_TIMEOUT_MS`, default 100 ms, range 10-1000 ms |
 | Uplink stop timeout | `ESP_LLM_SERVICE_UPLINK_STOP_TIMEOUT_MS`, default 5000 ms per task, range 100-15000 ms |
-| Downlink track managers | One shared manager serves both audio and video downlink |
+| Downlink track managers | One shared manager by default, or two independent managers when `disable_shared_downlink_cache` is enabled |
 | Event publish | Envelope, backend event name, and payload are deep-copied per publish |
 
 ## SoC Compatibility

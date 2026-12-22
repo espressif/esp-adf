@@ -30,25 +30,12 @@ struct app_agent {
     esp_llm_service_t      *llm;    /*!< Application-owned Tongyi LLM service */
 };
 
-static void record_first_error(esp_err_t *result, esp_err_t error)
-{
-    if (*result == ESP_OK && error != ESP_OK) {
-        *result = error;
-    }
-}
-
 static esp_err_t validate_account_config(void)
 {
-    if (strlen(CONFIG_TONGYI_API_KEY) == 0) {
-        ESP_LOGE(TAG, "Validate configuration failed: API key is empty");
-        return ESP_ERR_INVALID_STATE;
-    }
-    if (strlen(CONFIG_TONGYI_WORKSPACE_ID) == 0) {
-        ESP_LOGE(TAG, "Validate configuration failed: workspace ID is empty");
-        return ESP_ERR_INVALID_STATE;
-    }
-    if (strlen(CONFIG_TONGYI_APP_ID) == 0) {
-        ESP_LOGE(TAG, "Validate configuration failed: app ID is empty");
+    if (CONFIG_TONGYI_API_KEY[0] == '\0' ||
+        CONFIG_TONGYI_WORKSPACE_ID[0] == '\0' ||
+        CONFIG_TONGYI_APP_ID[0] == '\0') {
+        ESP_LOGE(TAG, "Validate configuration failed: Tongyi credentials are incomplete");
         return ESP_ERR_INVALID_STATE;
     }
     return ESP_OK;
@@ -69,17 +56,14 @@ static uint32_t build_audio_feature_mask(void)
 
 static const char *dialog_state_name(esp_tongyi_dialog_state_t state)
 {
-    switch (state) {
-        case ESP_TONGYI_DIALOG_STATE_LISTENING:
-            return "Listening";
-        case ESP_TONGYI_DIALOG_STATE_RESPONDING:
-            return "Responding";
-        case ESP_TONGYI_DIALOG_STATE_THINKING:
-            return "Thinking";
-        case ESP_TONGYI_DIALOG_STATE_IDLE:
-        default:
-            return "Idle";
-    }
+    static const char *const k_names[] = {
+        [ESP_TONGYI_DIALOG_STATE_IDLE]       = "Idle",
+        [ESP_TONGYI_DIALOG_STATE_LISTENING]  = "Listening",
+        [ESP_TONGYI_DIALOG_STATE_RESPONDING] = "Responding",
+        [ESP_TONGYI_DIALOG_STATE_THINKING]   = "Thinking",
+    };
+    return (unsigned)state < sizeof(k_names) / sizeof(k_names[0]) && k_names[state] != NULL
+           ? k_names[state] : "Idle";
 }
 
 static esp_err_t fill_tongyi_config(esp_llm_tongyi_cfg_t *cfg, char *task_id, size_t task_id_len)
@@ -106,7 +90,14 @@ static esp_err_t fill_tongyi_config(esp_llm_tongyi_cfg_t *cfg, char *task_id, si
 static void llm_event_handler(const adf_event_t *hub_event, void *user_ctx)
 {
     app_agent_t *agent = (app_agent_t *)user_ctx;
-    if (hub_event == NULL || hub_event->payload == NULL ||
+    if (hub_event == NULL) {
+        return;
+    }
+    /* Wildcard subscribe also sees ESP_SERVICE_EVENT_STATE_CHANGED. */
+    if (hub_event->event_id == ESP_SERVICE_EVENT_STATE_CHANGED) {
+        return;
+    }
+    if (hub_event->payload == NULL ||
         hub_event->payload_len != sizeof(esp_llm_event_t)) {
         ESP_LOGW(TAG, "Handle LLM event: invalid event payload");
         return;
@@ -138,7 +129,7 @@ static void llm_event_handler(const adf_event_t *hub_event, void *user_ctx)
             if (event->payload != NULL && event->payload_len > 0) {
                 const char *name = event->backend_event_name != NULL ? event->backend_event_name : "TEXT";
                 if (strcmp(name, "RESPONDING_CONTENT") == 0) {
-                    cJSON *root = cJSON_Parse((const char *)event->payload);
+                    cJSON *root = cJSON_ParseWithLength((const char *)event->payload, event->payload_len);
                     const cJSON *output = cJSON_GetObjectItem(cJSON_GetObjectItem(root, "payload"), "output");
                     const cJSON *spoken = cJSON_GetObjectItem(output, "spoken");
                     const cJSON *text = cJSON_GetObjectItem(output, "text");
@@ -274,19 +265,13 @@ esp_err_t app_agent_create(app_agent_t **out_agent)
     return ESP_OK;
 
 fail:
-    {
-        esp_err_t cleanup_ret = app_agent_destroy(out_agent);
-        if (cleanup_ret != ESP_OK) {
-            ESP_LOGW(TAG, "Create cleanup failed: %s", esp_err_to_name(cleanup_ret));
-        }
-    }
+    (void)app_agent_destroy(out_agent);
     return ret;
 }
 
 esp_err_t app_agent_start(app_agent_t *agent)
 {
     if (agent == NULL) {
-        ESP_LOGE(TAG, "Start failed: agent is NULL");
         return ESP_ERR_INVALID_ARG;
     }
     esp_err_t ret = tongyi_app_media_start(agent->media, agent->llm);
@@ -302,43 +287,49 @@ esp_err_t app_agent_start(app_agent_t *agent)
 esp_err_t app_agent_stop(app_agent_t *agent)
 {
     if (agent == NULL) {
-        ESP_LOGE(TAG, "Stop failed: agent is NULL");
         return ESP_ERR_INVALID_ARG;
     }
-    app_cli_stop();
-    if (agent->media == NULL) {
-        return ESP_OK;
-    }
-    return tongyi_app_media_stop(agent->media);
+    esp_err_t cli_ret = app_cli_stop();
+    esp_err_t media_ret = agent->media != NULL ? tongyi_app_media_stop(agent->media) : ESP_OK;
+    return cli_ret != ESP_OK ? cli_ret : media_ret;
 }
 
 esp_err_t app_agent_destroy(app_agent_t **agent)
 {
     if (agent == NULL || *agent == NULL) {
-        ESP_LOGE(TAG, "Destroy failed: agent handle is NULL");
         return ESP_ERR_INVALID_ARG;
     }
 
     app_agent_t *ctx = *agent;
-    esp_err_t result = app_agent_stop(ctx);
+    esp_err_t cli_ret = app_cli_stop();
+    if (cli_ret != ESP_OK) {
+        /* Keep llm and media alive while the CLI service may still reference them. */
+        return cli_ret;
+    }
     if (ctx->llm != NULL) {
         (void)esp_service_event_unsubscribe(ESP_SERVICE_BASE(ctx->llm), NULL, ADF_EVENT_ANY_ID);
-        record_first_error(&result, esp_llm_service_destroy(&ctx->llm));
+    }
+    if (ctx->media != NULL) {
+        esp_err_t media_ret = tongyi_app_media_stop(ctx->media);
+        if (media_ret != ESP_OK) {
+            return media_ret;
+        }
+    }
+    if (ctx->llm != NULL) {
+        esp_err_t ret = esp_llm_service_destroy(&ctx->llm);
         if (ctx->llm != NULL) {
-            ESP_LOGW(TAG, "Destroy deferred: LLM service retained for cleanup retry");
-            return result;
+            return ret != ESP_OK ? ret : ESP_ERR_INVALID_STATE;
         }
     }
     if (ctx->media != NULL) {
-        record_first_error(&result, tongyi_app_media_destroy(&ctx->media));
+        esp_err_t ret = tongyi_app_media_destroy(&ctx->media);
         if (ctx->media != NULL) {
-            ESP_LOGW(TAG, "Destroy deferred: media resources retained for cleanup retry");
-            return result;
+            return ret != ESP_OK ? ret : ESP_ERR_INVALID_STATE;
         }
     }
 
     free(ctx);
     *agent = NULL;
     ESP_LOGI(TAG, "Destroy 'tongyi_agent'");
-    return result;
+    return ESP_OK;
 }

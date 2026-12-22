@@ -15,7 +15,7 @@
 - `esp_llm_service_enable_uplink_track()` 按媒体类型门控上送
 - 共享双 track 下行 manager；应用只需把一条 provider link 接到 `esp_audio_player_service` 或 `esp_video_player_service`（均基于 `esp_player_service` 接口）
 - Adapter 必须填写下行 `frame->pts`；无独立 DTS 时把 `dts` 设为 PTS 或 `ESP_LLM_PTS_ABSENT`
-- `esp_llm_service_set_downlink_cache_size()` 在 link 之前调用（默认音频 16 KB、视频 128 KB）
+- 在 `esp_llm_service_cfg_t` 中配置 `audio_downlink_cache_size` / `video_downlink_cache_size`（或 link 前调用 `esp_llm_service_set_downlink_cache_size()`；默认音频 16 KB、视频 128 KB）
 - `esp_llm_service_send_text()` / `send_frame()` / `send_custom_data()` / `cancel_response()`
 - 通过 `esp_service` event hub 发布通用事件与 backend 原始事件
 - Audio AI：借用应用 audio capture 挂载 AFE（VAD / WakeNet / DOA）
@@ -47,9 +47,10 @@ esp_llm_service/
 | 适配器 | 传输 | 音频 | 视频上行 | 视频下行 | 例程 |
 | --- | --- | --- | --- | --- | --- |
 | [esp_llm_baidu](../esp_llm_baidu) | BRTC | OPUS 或 PCM 16 kHz | 按场景启用的相机流或抓拍 | 生成图像 | [esp_llm_baidu_agent_app](../../adf_examples/ai_agent/esp_llm_baidu_agent_app) |
-| [esp_llm_coze](../esp_llm_coze) | WebSocket | OPUS 16 kHz | 不支持 | 不支持 | [esp_llm_coze_agent](../../adf_examples/ai_agent/esp_llm_coze_agent) |
-| [esp_llm_tongyi](../esp_llm_tongyi) | WebSocket | OPUS 16 kHz | 通过 `send_frame()` 发送一次性 JPEG | 不支持 | [esp_llm_tongyi_agent](../../adf_examples/ai_agent/esp_llm_tongyi_agent) |
-| [esp_llm_volc](../esp_llm_volc) | Volc RTC | G.711A 8 kHz 或 OPUS | 适配器支持 | 适配器支持 | [esp_llm_volc_agent](../../adf_examples/ai_agent/esp_llm_volc_agent) |
+| [esp_llm_coze](../esp_llm_coze) | WebSocket | OPUS 16 kHz | 不支持 | 不支持 | [esp_llm_coze_agent_app](../../adf_examples/ai_agent/esp_llm_coze_agent_app) |
+| [esp_llm_tongyi](../esp_llm_tongyi) | WebSocket | OPUS 16 kHz | 通过 `send_frame()` 发送一次性 JPEG | 不支持 | [esp_llm_tongyi_agent_app](../../adf_examples/ai_agent/esp_llm_tongyi_agent_app) |
+| [esp_llm_volc](../esp_llm_volc) | Volc RTC | G.711A 8 kHz 或 OPUS | 适配器支持 | 适配器支持 | [esp_llm_volc_agent_app](../../adf_examples/ai_agent/esp_llm_volc_agent_app) |
+| [esp_llm_xiaozhi](../esp_llm_xiaozhi) | WebSocket 或 MQTT+UDP | OPUS 16 kHz（服务端下行协商支持 8-48 kHz） | 不支持 | 不支持 | [esp_llm_xiaozhi_agent_app](../../adf_examples/ai_agent/esp_llm_xiaozhi_agent_app) / [esp_llm_xiaozhi_lite_app](../../adf_examples/ai_agent/esp_llm_xiaozhi_lite_app) |
 
 ## 架构
 
@@ -113,7 +114,7 @@ ESP_LLM_MEDIA_STREAM_VIDEO_DN  /* LLM → display */
 
 ## 快速开始
 
-优先使用 adapter 提供的 typed wrapper，例如 `esp_llm_volc_create()`、`esp_llm_baidu_create()`、`esp_llm_coze_create()` 或 `esp_llm_tongyi_create()`。
+优先使用 adapter 提供的 typed wrapper，例如 `esp_llm_volc_create()`、`esp_llm_baidu_create()`、`esp_llm_coze_create()`、`esp_llm_tongyi_create()` 或 `esp_llm_xiaozhi_create()`。
 
 ```c
 esp_llm_volc_cfg_t cfg = ESP_LLM_VOLC_CFG_DEFAULT();
@@ -172,15 +173,19 @@ flowchart TD
 
 ### Provider 下行
 
-只要启用了下行流（音频和/或视频），LLM 就会创建一个共享 track manager，与是否设置 `downlink_cb` 无关。应用只需 link 一次，通常走 `AUDIO_DN`（无音频时用 `VIDEO_DN`），接到单个播放服务（纯音频接 `esp_audio_player_service`，音视频接 `esp_video_player_service`，均基于 `esp_player_service` 接口）：
+默认情况下，只要启用了下行流（音频和/或视频），LLM 就会创建一个共享 track manager，与是否设置 `downlink_cb` 无关。应用只需 link 一次，通常走 `AUDIO_DN`（无音频时用 `VIDEO_DN`），接到单个播放服务（纯音频接 `esp_audio_player_service`，音视频接 `esp_video_player_service`，均基于 `esp_player_service` 接口）。共享模式要求音视频下行在同一会话内同步结束 EOS；若音视频下行的生命周期相互独立，可设置 `cfg.service.disable_shared_downlink_cache = true`，为 `AUDIO_DN` 与 `VIDEO_DN` 分别导出独立缓存并连接到不同的播放器流：
 
 ```c
 esp_media_service_link(
     ESP_SERVICE_BASE(llm), ESP_LLM_MEDIA_STREAM_AUDIO_DN,
-    ESP_SERVICE_BASE(player), APP_PLAYER_STREAM);
+    ESP_SERVICE_BASE(player), APP_PLAYER_AUDIO_STREAM);
+/* 开启 disable_shared_downlink_cache 且启用 VIDEO_DN 时： */
+esp_media_service_link(
+    ESP_SERVICE_BASE(llm), ESP_LLM_MEDIA_STREAM_VIDEO_DN,
+    ESP_SERVICE_BASE(player), APP_PLAYER_VIDEO_STREAM);
 ```
 
-Adapter 必须填写 `frame->pts`，使用 `esp_llm_pts_from_pcm()` / `esp_llm_pts_from_video_fps()`。`ESP_LLM_PTS_ABSENT` 会被拒绝。无独立 DTS 时把 `frame->dts` 设为 PTS 或 `ESP_LLM_PTS_ABSENT`（service 会回填 PTS）。零值 `dts` 视为真实时间戳。`ESP_MEDIA_FRAME_FLAG_KEY` 标记新的 TTS 段或视频流（重置 PTS 游标），`ESP_MEDIA_FRAME_FLAG_EOS` 会转成空 EOS frame。默认 cache 为音频 16 KB、视频 128 KB，可在 `esp_media_service_link()` 之前调用 `esp_llm_service_set_downlink_cache_size()`。provider 导出之后不能再改 cache。
+Adapter 必须填写 `frame->pts`，使用 `esp_llm_pts_from_pcm()` / `esp_llm_pts_from_video_fps()`。`ESP_LLM_PTS_ABSENT` 会被拒绝。无独立 DTS 时把 `frame->dts` 设为 PTS 或 `ESP_LLM_PTS_ABSENT`（service 会回填 PTS）。零值 `dts` 视为真实时间戳。`ESP_MEDIA_FRAME_FLAG_KEY` 标记新的 TTS 段或视频流（重置 PTS 游标），`ESP_MEDIA_FRAME_FLAG_EOS` 会转成空 EOS frame。默认 cache 为音频 16 KB、视频 128 KB，可在 create 前通过 `cfg.service.audio_downlink_cache_size` / `cfg.service.video_downlink_cache_size` 配置，或在 `esp_media_service_link()` 之前调用 `esp_llm_service_set_downlink_cache_size()` 调整。任一下行 provider 导出之后不能再改 cache。退出清理时请先停 capture，再停 LLM 与下行 sink（如 `esp_player_service`），并在调用 `esp_llm_service_destroy()` 前先 unlink 所有下行 sink。
 
 ### Downlink callback 旁路
 
@@ -226,21 +231,21 @@ Adapter 用 `esp_llm_event_t` 调用 event dispatcher。Service 会深拷贝 env
 - 控制面 API 必须由一个应用线程串行调用。`enable_uplink_track` 是线程安全的，可从 event-hub handler 调用。callback 型 handler 在发布者线程（uplink task、AFE 回调或适配器 SDK 线程）上同步执行，应尽快返回。禁止在事件 handler 或 `downlink_cb` 中调用生命周期控制 API（`esp_service_start()`、`esp_service_stop()`、`esp_llm_service_destroy()`）或其他阻塞的控制面 API：重入生命周期调用会被拒绝，或因 stop 等待 uplink task 而超时或死锁。请改用 queue 订阅或投递到应用线程处理。
 - `cancel_response` 只取消当前生成/TTS 回合，保留 backend 连接与对话 session。启用 `esp_llm_service_set_wakeup_cancel_response(llm, true)` 后，服务还会在 AFE 回调线程上调用它，因此可能与应用的 `send_*` 调用并发；适配器的 `cancel_response` 必须对发送、自身 SDK 回调和下行写入保持线程安全。
 - 媒体 provider 的链接只能在服务处于 `INITIALIZED` 状态时进行；其他状态下链接会返回 `ESP_ERR_INVALID_STATE`。
-- 下行 cache 大小只能在服务处于 `INITIALIZED` 状态且在 `esp_media_service_link()` 之前修改；provider 导出之后该调用会被拒绝。
+- 下行 cache 大小只能在服务处于 `INITIALIZED` 状态且在 `esp_media_service_link()` 之前修改；任一下行 provider 导出之后该调用会被拒绝。
 
 ## 性能
 
 | 项目 | 取值 |
 | --- | --- |
-| 下行 cache（音频） | 默认 16 KB，用 `esp_llm_service_set_downlink_cache_size()` 调整 |
-| 下行 cache（视频） | 默认 128 KB，用同一 API 调整 |
+| 下行 cache（音频） | 默认 16 KB，通过 `audio_downlink_cache_size` 或 `esp_llm_service_set_downlink_cache_size()` 调整 |
+| 下行 cache（视频） | 默认 128 KB，通过 `video_downlink_cache_size` 或同一 API 调整 |
 | 上行任务数 | 每条已启用且已连接的上行流一个任务，最多两个 |
 | 上行任务栈 | 默认 8192 字节；用 `esp_service_scheduler_set_cb()` 调整 `aud_up` / `vid_up` |
 | 上行任务优先级 | 默认 5；用同一个 scheduler 回调调整 |
 | 上行任务核心 | 默认 0；PSRAM 栈不要用 `tskNO_AFFINITY` |
 | 上行 acquire 超时 | `ESP_LLM_SERVICE_UPLINK_FRAME_TIMEOUT_MS`，默认 100 ms，范围 10-1000 ms |
 | 上行停止超时 | `ESP_LLM_SERVICE_UPLINK_STOP_TIMEOUT_MS`，每个任务默认 5000 ms，范围 100-15000 ms |
-| 下行 track manager | 一个共享 manager 同时服务音频和视频下行 |
+| 下行 track manager | 默认一个共享 manager；开启 `disable_shared_downlink_cache` 时音视频各自独立 |
 | 事件发布 | 每次发布都会深拷贝 envelope、backend 事件名和 payload |
 
 ## SoC 兼容性

@@ -34,37 +34,33 @@ static bool read_efuse_serial(char *out, size_t capacity)
         return false;
     }
     size_t len = 0;
-    while (len < sizeof(raw) && raw[len] != 0) {
-        if (raw[len] < 0x20 || raw[len] > 0x7E) {
-            ESP_LOGW(TAG, "Read eFuse serial: non-textual value, using activation v1");
-            return false;
+    bool nonblank = false;
+    bool any_nonzero = false;
+    bool seen_zero = false;
+    bool valid = true;
+    for (size_t i = 0; i < sizeof(raw); i++) {
+        uint8_t c = raw[i];
+        if (c == 0) {
+            seen_zero = true;
+            continue;
+        }
+        any_nonzero = true;
+        if (seen_zero || c < 0x20 || c > 0x7E) {
+            valid = false;
+            break;
+        }
+        if (c != ' ') {
+            nonblank = true;
         }
         len++;
     }
-    bool nonblank = false;
-    for (size_t i = 0; i < len; i++) {
-        if (raw[i] != ' ') {
-            nonblank = true;
-            break;
-        }
-    }
-    bool zero_pad = true;
-    for (size_t i = len; i < sizeof(raw); i++) {
-        if (raw[i] != 0) {
-            zero_pad = false;
-            break;
-        }
-    }
-    if (len > 0 && nonblank && zero_pad && len < capacity) {
+    if (valid && len > 0 && nonblank && len < capacity) {
         memcpy(out, raw, len);
         out[len] = '\0';
         return true;
     }
-    for (size_t i = 0; i < sizeof(raw); i++) {
-        if (raw[i] != 0) {
-            ESP_LOGW(TAG, "Read eFuse serial: blank or non-textual value, using activation v1");
-            break;
-        }
+    if (any_nonzero) {
+        ESP_LOGW(TAG, "Read eFuse serial: blank or non-textual value, using activation v1");
     }
     return false;
 }
