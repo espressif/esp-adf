@@ -79,6 +79,7 @@ typedef struct {
  *
  * @note  The config pointer is valid only during synchronous callback delivery.
  *        Callback-mode subscribers may update @c config before it is applied.
+ *        Direct connect requests fail with ESP_ERR_INVALID_ARG if a subscriber changes sta.ssid.
  */
 typedef struct {
     wifi_config_t *config;  /*!< Mutable STA config that will be passed to esp_wifi_set_config() */

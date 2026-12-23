@@ -5,10 +5,24 @@
 ### Bug Fixes
 
 - Serialize network provisioning stop through the system event loop, and log while waiting for the stop sync instead of an unbounded silent take
+- Wait for an in-flight probe or throughput start/stop before provisioning or service stop frees those monitors
+- Take the direct-connect result before releasing the selector lock on GOT_IP so a later request cannot overwrite it
+- Restore automatic selection after recoverable direct-connect failures, including blocking timeout cancels with an idle driver, legacy `ESP_FAIL`, and extended exhausted-attempt, timeout, and driver failures
+- Publish `ESP_WIFI_SERVICE_EVENT_STA_GOT_IP` only for the Wi-Fi service station netif
+- End a blocking legacy direct-connect wait with `ESP_ERR_INVALID_STATE` when provisioning starts or the service stops
+- Cancel an in-flight legacy direct-connect request when another legacy request replaces it, and disconnect the previous driver attempt before starting the replacement
 
 ### Changes
 
 - Move ESP32-P4 `esp_hosted` and `esp_wifi_remote` dependencies to `wifi_service_example` and `test_apps`, and add ESP32-P4 and ESP32-S31 support for `wifi_service_example`
+- Wait for pending station TCP FINs before stopping Wi-Fi during destroy, bounded by `CONFIG_LWIP_TCP_RTO_TIME` plus one slow TCP timer interval
+- Serialize provisioning, service lifecycle, direct-connect preparation, and selector re-evaluation; calls from event callbacks during an active mode change return `ESP_ERR_INVALID_STATE`
+
+### Features
+
+- Added `esp_wifi_service_request_connect_ex()` and `esp_wifi_service_connect_cfg_t` (`ssid`, `password`, `prio`, `max_attempts`, `wait_sec`)
+- Added `ESP_WIFI_SERVICE_EVENT_DIRECT_CONNECT_RESULT` and `esp_wifi_service_direct_connect_result_t` (`result`, `ssid`)
+- Added `esp_wifi_service_prov_network_ble_t` (`service_uuid`, `mfg_data`, `mfg_data_len`) and the `ble` field of `esp_wifi_service_prov_network_config_t`
 
 ## v1.0.0-beta2
 

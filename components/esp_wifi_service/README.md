@@ -250,7 +250,7 @@ esp_wifi_service_prov_http_config_t http_cfg = {
 
 ### Network provisioning
 
-`CONFIG_WIFI_SERVICE_PROV_NETWORK_ENABLE` builds an optional agent that wraps the Component Registry `espressif/network_provisioning` manager (`network_prov_mgr_*`). `esp_wifi_service_prov_network_create()` selects the transport scheme (SoftAP or BLE), the security version (0, 1, or 2), the proof of possession for version 1, the SRP username/password or salt/verifier for version 2, and the service name (SoftAP SSID or BLE device name, `PROV_XXXXXX` from the station MAC address when NULL). An accepted credential is added as an enabled profile with `default_priority` and marked last working, and the manager stops itself once the station gets an IP address. A rejected credential dispatches a provisioning error event and resets the manager state so the next credential can be applied in the same session. Start and stop go through `esp_wifi_service_start_provisioning()` / `esp_wifi_service_stop_provisioning()` like the other agents, and `esp_wifi_service_prov_network_destroy()` releases the manager, the `IP_EVENT_STA_GOT_IP` handler and the SoftAP netif it created, keeping the instance while the manager is running so the call can be retried. A scheme or security version that is not compiled fails with `ESP_ERR_NOT_SUPPORTED`.
+`CONFIG_WIFI_SERVICE_PROV_NETWORK_ENABLE` builds an optional agent that wraps the Component Registry `espressif/network_provisioning` manager (`network_prov_mgr_*`). `esp_wifi_service_prov_network_create()` selects the transport scheme (SoftAP or BLE), the security version (0, 1, or 2), the proof of possession for version 1, the SRP username/password or salt/verifier for version 2, and the service name (SoftAP SSID or BLE device name, `PROV_XXXXXX` from the station MAC address when NULL). An accepted credential is added as an enabled profile with `default_priority` and marked last working, and the manager stops itself once the station gets an IP address. A rejected credential dispatches a provisioning error event and resets the manager state so the next credential can be applied in the same session. Start and stop go through `esp_wifi_service_start_provisioning()` / `esp_wifi_service_stop_provisioning()` like the other agents, and `esp_wifi_service_prov_network_destroy()` releases the manager, the `IP_EVENT_STA_GOT_IP` handler and the SoftAP netif it created, keeping the instance while the manager is running so the call can be retried. A scheme or security version that is not compiled fails with `ESP_ERR_NOT_SUPPORTED`. For the BLE scheme, `ble.service_uuid` replaces the default GATT service UUID, and `ble.mfg_data` with `ble.mfg_data_len` adds manufacturer-specific data to the scan response; the latter stays set for the process, so a later agent without it still advertises it.
 
 ### Custom Provisioning Flow
 
@@ -265,6 +265,7 @@ Common service APIs:
 - `esp_wifi_service_start_provisioning()` / `esp_wifi_service_stop_provisioning()`
 - `esp_wifi_service_is_provisioning_running()`
 - `esp_wifi_service_request_connect()` saves or updates one profile, stops provisioning if needed, starts the selector, and requests an immediate connection to that SSID. Set `wait_sec` to `0` to return after the request is accepted, or to a non-zero timeout to wait until STA got IP.
+- `esp_wifi_service_request_connect_ex()` sets a per-request attempt limit for the same SSID. All attempts share one deadline. A blocking call returns early when the attempts run out.
 - You can write profiles directly through `esp_wifi_service_profile_mgr_add()`, `esp_wifi_service_profile_mgr_delete()`, and related profile manager APIs.
 
 ## WiFi Selection and Switching
@@ -299,15 +300,38 @@ After candidate ranking:
 
 Applications can also bypass one scan/re-evaluation cycle by calling `esp_wifi_service_request_connect()`. This direct request still uses the shared profile manager and selector state, but applies the specified saved SSID immediately. It is useful for command-line tools, setup flows, or remote management paths where the operator already knows the target AP.
 
-### Retry Behavior
+### Bounded retries for one SSID
+
+```c
+const esp_wifi_service_connect_cfg_t cfg = {
+    .ssid = ssid,
+    .password = password,
+    .prio = 5,
+    .max_attempts = 3,
+    .wait_sec = 15,
+};
+esp_err_t ret = esp_wifi_service_request_connect_ex(service, &cfg);
+```
+
+This allows up to three attempts, including the first, within a single 15-second wait. `max_attempts` must be 1–255. The service saves the profile once. If the target disconnects before getting an IP address, the selector retries with the same STA configuration without selecting another profile. Leaving the previous AP does not count. The driver scans all channels and ranks the BSSIDs of that SSID by signal strength; a `STA_CONFIG` subscriber can set another scan method. An authentication failure reported by the AP ends the request with `ESP_ERR_WIFI_PASSWORD` without a retry, and a disconnect requested by another caller ends it with `ESP_ERR_INVALID_STATE`.
+
+If `esp_wifi_connect()` returns `ESP_ERR_WIFI_CONN` on the first attempt or a retry, the selector requests a disconnect. It retries that attempt once after the disconnect event, or after the first scan retry interval if the station is idle. A refused call does not consume an attempt or extend the deadline. A second refusal ends the request with `ESP_ERR_WIFI_CONN`, even in asynchronous mode. There is no per-attempt DHCP timeout: if neither a disconnect nor an IP event arrives after an accepted call, a blocking call waits until the deadline.
+
+- A blocking call returns `ESP_OK` when the target gets IP, `ESP_FAIL` when attempts run out, or `ESP_ERR_TIMEOUT` when the deadline expires and retries stop. Synchronous storage and driver errors are returned directly.
+- With `wait_sec = 0`, `ESP_OK` means accepted. You can release the configuration and strings on return. Observe `ESP_WIFI_SERVICE_EVENT_DIRECT_CONNECT_RESULT` for the outcome. An individual `DISCONNECTED` event is not a final failure.
+- A direct call that overlaps an active direct request returns `ESP_ERR_INVALID_STATE` without changing the profile, except that `esp_wifi_service_request_connect()` replaces a legacy request already in flight and reports the replaced one as cancelled. Explicit re-evaluation, starting provisioning or stopping the service cancels the active request, returns `ESP_ERR_INVALID_STATE` to a waiting caller and reports it through `ESP_WIFI_SERVICE_EVENT_DIRECT_CONNECT_RESULT`; a call made from an event callback while a mode change runs is rejected. Do not block in event callbacks.
+
+The original API still tries once and waits for IP or timeout even after an asynchronous connection failure; only an authentication failure returns `ESP_ERR_WIFI_PASSWORD` at once. The wait ends when the selector has finished the request with the target's IP address, or when the station gets an IP address after the request ended; an IP address of the previous AP or of another netif does not end it. After a successful direct connection, subsequent disconnects follow normal automatic selection.
+
+### Automatic selection retries
 
 When no suitable candidate is found, the selector retries scans with a backoff table. The built-in table is `1000, 5000, 10000, 20000, 30000` ms. Applications can provide `selector_policy.retry.scan_retry_ms` and `scan_retry_num` to override it; the table is copied during service creation, every interval must be non-zero, and retries beyond the table length keep using the last interval.
 
-`selector_policy.retry.max_connect_retry` limits consecutive selector-driven connection failures after a candidate has been selected. `0` keeps the previous behavior and retries indefinitely. A non-zero value stops automatic re-evaluation after that many consecutive failures; the counter is cleared after STA gets IP, explicit `esp_wifi_service_request_connect()`, explicit `esp_wifi_service_request_reeval()`, or selector stop.
+`selector_policy.retry.max_connect_retry` limits consecutive failures after automatic candidate selection, not direct connections. `0` retries indefinitely. A non-zero value stops automatic re-evaluation after that many consecutive failures. The counter resets when STA gets IP, either direct API submits a request to the selector (also when the request is then refused), the application calls `esp_wifi_service_request_reeval()`, the first scan retry interval of a cancelled direct request passes, or the selector stops or fails to start.
 
 ### Station Configuration Event
 
-Before provisioning channels or the selector call `esp_wifi_set_config()`, the service publishes `ESP_WIFI_SERVICE_EVENT_STA_CONFIG` with an `esp_wifi_service_sta_config_event_t` payload. Callback-mode subscribers can update the provided `wifi_config_t` during synchronous event delivery. This is intended for application-owned station options such as `listen_interval`, PMF policy, or other fields that should be applied consistently to HTTP provisioning, BluFi provisioning, selector switching, and direct connect requests.
+Before provisioning channels or the selector call `esp_wifi_set_config()`, the service publishes `ESP_WIFI_SERVICE_EVENT_STA_CONFIG` with an `esp_wifi_service_sta_config_event_t` payload. Callback-mode subscribers can update the provided `wifi_config_t` during synchronous event delivery. This is intended for application-owned station options such as `listen_interval`, PMF policy, or other fields that should be applied consistently to HTTP provisioning, BluFi provisioning, selector switching, and direct connect requests. For direct connect requests the SSID must not be changed, otherwise the request fails with `ESP_ERR_INVALID_ARG`.
 
 ### Network Quality Probing
 

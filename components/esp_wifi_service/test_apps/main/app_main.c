@@ -8,6 +8,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
+#include "esp_log.h"
 #include "nvs_flash.h"
 #include "unity.h"
 
@@ -46,6 +47,11 @@ static void unity_worker(void *arg)
 void app_main(void)
 {
     nvs_init_for_wifi();
+#if CONFIG_WIFI_SERVICE_TEST_FAST
+    /* Avoid printing the entire PHY rate table on every driver restart. */
+    esp_log_level_set("wifi", ESP_LOG_ERROR);
+    esp_log_level_set("wifi_init", ESP_LOG_WARN);
+#endif  /* CONFIG_WIFI_SERVICE_TEST_FAST */
     xTaskCreatePinnedToCore(unity_worker, "wifi_svc_ut", UNITY_FREERTOS_STACK_SIZE, NULL,
                             UNITY_FREERTOS_PRIORITY, NULL, UNITY_FREERTOS_CPU);
 }

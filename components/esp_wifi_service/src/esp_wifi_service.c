@@ -9,14 +9,19 @@
 #include <stdatomic.h>
 #include <string.h>
 #include "freertos/FreeRTOS.h"
-#include "freertos/event_groups.h"
 #include "freertos/idf_additions.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
 #include "esp_check.h"
 #include "esp_event.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_netif.h"
+#include "esp_netif_net_stack.h"
+#include "esp_timer.h"
+#include "lwip/priv/tcp_priv.h"
 #include "esp_wifi.h"
+#include "adf_event_hub.h"
 #include "esp_wifi_service.h"
 #include "esp_wifi_service_comm.h"
 #include "esp_wifi_service_prov.h"
@@ -26,7 +31,10 @@
 static const char *TAG = "WIFI_SERVICE";
 static const char *DEFAULT_SERVICE_NAME = "wifi_service";
 static const char *DEFAULT_STA_NETIF_IFKEY = "WIFI_STA_DEF";
-#define WIFI_SERVICE_CONNECT_GOT_IP_BIT  BIT0
+/* One initial retransmission interval and one coarse timer tick for its acknowledgement */
+#define WIFI_SERVICE_FIN_TIMEOUT_MS  (LWIP_TCP_RTO_TIME + TCP_SLOW_INTERVAL)
+#define WIFI_SERVICE_FIN_POLL_MS     10
+#define WIFI_SERVICE_FIN_POLL_TICKS  (pdMS_TO_TICKS(WIFI_SERVICE_FIN_POLL_MS) + 1)  /* At least one tick */
 
 typedef struct {
     struct esp_wifi_service *svc;
@@ -39,18 +47,36 @@ typedef struct {
     size_t             num;
 } wifi_agent_ctx_t;
 
+/**
+ * @brief  One blocking legacy connect call
+ */
+typedef struct wifi_connect_waiter {
+    uint32_t                    id;       /*!< Selector request id */
+    esp_err_t                   result;   /*!< Latched return status */
+    bool                        settled;  /*!< True once a terminal outcome is latched */
+    bool                        ended;    /*!< True after the request failed without IP */
+    SemaphoreHandle_t           sem;      /*!< Binary semaphore given when settled */
+    struct wifi_connect_waiter *next;     /*!< Next blocking waiter */
+} wifi_connect_waiter_t;
+
+/**
+ * @brief  Wi-Fi service instance
+ */
 struct esp_wifi_service {
-    esp_service_t                       base;
-    esp_wifi_service_profile_mgr_t      profile_manager;
-    esp_wifi_service_selector_handle_t  selector;
-    esp_wifi_service_scan_handle_t      scan_agent;
-    wifi_agent_ctx_t                    prov;
-    esp_netif_t                        *netif_sta;
-    esp_event_handler_instance_t        wifi_sta_connected_inst;
-    esp_event_handler_instance_t        wifi_sta_disconnected_inst;
-    esp_event_handler_instance_t        ip_sta_got_ip_inst;
-    esp_event_handler_instance_t        ip_sta_lost_ip_inst;
-    EventGroupHandle_t                  connect_wait_group;
+    esp_service_t                       base;                        /*!< Base service object */
+    esp_wifi_service_profile_mgr_t      profile_manager;             /*!< Shared profile store */
+    esp_wifi_service_selector_handle_t  selector;                    /*!< Selector handle */
+    esp_wifi_service_scan_handle_t      scan_agent;                  /*!< Shared scan agent */
+    wifi_agent_ctx_t                    prov;                        /*!< Provisioning agents */
+    esp_netif_t                        *netif_sta;                   /*!< Default station netif */
+    esp_event_handler_instance_t        wifi_sta_connected_inst;     /*!< STA connected handler */
+    esp_event_handler_instance_t        wifi_sta_disconnected_inst;  /*!< STA disconnected handler */
+    esp_event_handler_instance_t        ip_sta_got_ip_inst;          /*!< STA got-IP handler */
+    esp_event_handler_instance_t        ip_sta_lost_ip_inst;         /*!< STA lost-IP handler */
+    SemaphoreHandle_t                   wait_lock;                   /*!< Protects connect_waiters */
+    wifi_connect_waiter_t              *connect_waiters;             /*!< Blocking legacy connect waiters */
+    SemaphoreHandle_t                   mode_lock;                   /*!< Serialises provisioning, selector and direct
+                                                                         request mode changes */
 };
 
 static const char *wifi_prov_event_to_name(esp_wifi_service_prov_event_id_t event_id)
@@ -105,6 +131,8 @@ static const char *wifi_selector_event_to_name(esp_wifi_service_selector_event_t
             return "SELECTOR_THROUGHPUT_DEGRADED";
         case ESP_WIFI_SERVICE_SELECTOR_EVT_STA_CONFIG:
             return "SELECTOR_STA_CONFIG";
+        case ESP_WIFI_SERVICE_SELECTOR_EVT_DIRECT_CONNECT_RESULT:
+            return "SELECTOR_DIRECT_CONNECT_RESULT";
         default:
             return "SELECTOR_UNKNOWN";
     }
@@ -239,6 +267,29 @@ static esp_err_t wifi_service_publish_prov_event(esp_wifi_service_t *service, ui
     return wifi_service_publish_owned(service, event_id, buf, sizeof(*copy));
 }
 
+static void wifi_service_unlink_waiter_locked(esp_wifi_service_t *service, wifi_connect_waiter_t *waiter)
+{
+    wifi_connect_waiter_t **link = &service->connect_waiters;
+    while (*link) {
+        if (*link == waiter) {
+            *link = waiter->next;
+            waiter->next = NULL;
+            return;
+        }
+        link = &(*link)->next;
+    }
+}
+
+static void wifi_service_settle_waiter_locked(wifi_connect_waiter_t *waiter, esp_err_t result)
+{
+    if (waiter->settled) {
+        return;
+    }
+    waiter->settled = true;
+    waiter->result = result;
+    xSemaphoreGive(waiter->sem);
+}
+
 static void wifi_service_on_selector_event(esp_wifi_service_selector_event_t evt, void *data, void *user_data)
 {
     esp_wifi_service_t *service = (esp_wifi_service_t *)user_data;
@@ -286,6 +337,36 @@ static void wifi_service_on_selector_event(esp_wifi_service_selector_event_t evt
             service_event_id = ESP_WIFI_SERVICE_EVENT_STA_CONFIG;
             payload_len = sizeof(esp_wifi_service_sta_config_event_t);
             break;
+        case ESP_WIFI_SERVICE_SELECTOR_EVT_DIRECT_CONNECT_RESULT:
+            service_event_id = ESP_WIFI_SERVICE_EVENT_DIRECT_CONNECT_RESULT;
+            payload_len = sizeof(esp_wifi_service_direct_connect_result_t);
+            /* The request is finished by now, so a woken caller cannot cancel it on return */
+            if (data) {
+                const esp_wifi_service_sel_direct_result_t *res =
+                    (const esp_wifi_service_sel_direct_result_t *)data;
+                if (service->wait_lock) {
+                    xSemaphoreTake(service->wait_lock, portMAX_DELAY);
+                    for (wifi_connect_waiter_t *waiter = service->connect_waiters; waiter; waiter = waiter->next) {
+                        if (waiter->settled) {
+                            continue;
+                        }
+                        if (res->pub.result == ESP_OK) {
+                            if (waiter->id == res->id || waiter->ended) {
+                                wifi_service_settle_waiter_locked(waiter, ESP_OK);
+                            }
+                        } else if (res->pub.result == ESP_FAIL) {
+                            if (waiter->id == res->id) {
+                                waiter->ended = true;
+                            }
+                        } else if (waiter->id == res->id) {
+                            wifi_service_settle_waiter_locked(waiter, res->pub.result);
+                        }
+                    }
+                    xSemaphoreGive(service->wait_lock);
+                }
+                data = (void *)&res->pub;
+            }
+            break;
         default:
             ESP_LOGW(TAG, "Selector event handling failed: unsupported event=%u", (unsigned)evt);
             return;
@@ -321,6 +402,26 @@ static bool wifi_service_has_enabled_profile(esp_wifi_service_t *service)
     return found;
 }
 
+static esp_err_t wifi_service_lock_mode(esp_wifi_service_t *service)
+{
+    bool dispatching = false;
+    esp_err_t ret = adf_event_hub_is_dispatching(&dispatching);
+    if (ret != ESP_OK) {
+        return ret;
+    }
+    /* A callback published by the running mode change runs on the holder's task; the recursive mutex re-grants it */
+    if (dispatching && xSemaphoreGetMutexHolder(service->mode_lock) == xTaskGetCurrentTaskHandle()) {
+        ESP_LOGW(TAG, "Lock mode failed: called from a callback of the running mode change");
+        return ESP_ERR_INVALID_STATE;
+    }
+    /* The holder may wait for the task that runs an agent or timer callback, so a callback must not block here */
+    if (xSemaphoreTakeRecursive(service->mode_lock, dispatching ? 0 : portMAX_DELAY) != pdTRUE) {
+        ESP_LOGW(TAG, "Lock mode failed: busy and called from an event callback");
+        return ESP_ERR_INVALID_STATE;
+    }
+    return ESP_OK;
+}
+
 static esp_err_t wifi_service_start_selector(esp_wifi_service_t *service)
 {
     ESP_RETURN_ON_FALSE(service, ESP_ERR_INVALID_ARG, TAG, "Start selector failed: service is NULL");
@@ -343,6 +444,15 @@ static void wifi_service_stop_selector(esp_wifi_service_t *service)
         return;
     }
     esp_wifi_service_selector_stop(service->selector);
+    if (service->wait_lock) {
+        xSemaphoreTake(service->wait_lock, portMAX_DELAY);
+        for (wifi_connect_waiter_t *waiter = service->connect_waiters; waiter; waiter = waiter->next) {
+            if (!waiter->settled) {
+                wifi_service_settle_waiter_locked(waiter, ESP_ERR_INVALID_STATE);
+            }
+        }
+        xSemaphoreGive(service->wait_lock);
+    }
 }
 
 static void wifi_service_on_wifi_event(void *arg, esp_event_base_t event_base, int32_t event_id, void *event_data)
@@ -358,15 +468,25 @@ static void wifi_service_on_wifi_event(void *arg, esp_event_base_t event_base, i
                                        sizeof(wifi_event_sta_connected_t));
             break;
         case WIFI_EVENT_STA_DISCONNECTED:
-            if (service->connect_wait_group) {
-                xEventGroupClearBits(service->connect_wait_group, WIFI_SERVICE_CONNECT_GOT_IP_BIT);
-            }
             wifi_service_publish_event(service, ESP_WIFI_SERVICE_EVENT_DISCONNECTED, event_data,
                                        sizeof(wifi_event_sta_disconnected_t));
             break;
         default:
             break;
     }
+}
+
+/* A GOT IP while a direct request runs is judged by the selector and reported as the request result */
+static bool wifi_service_ip_ends_connect_wait(esp_wifi_service_t *service)
+{
+    return !service->selector || esp_wifi_service_selector_direct_idle(service->selector);
+}
+
+/* An address of another interface is neither the result of a direct request nor this station's address */
+static bool wifi_service_got_ip_is_sta(const esp_wifi_service_t *service, const void *event_data)
+{
+    const ip_event_got_ip_t *got_ip = event_data;
+    return got_ip && service->netif_sta && got_ip->esp_netif == service->netif_sta;
 }
 
 static void wifi_service_on_ip_event(void *arg, esp_event_base_t event_base, int32_t event_id, void *event_data)
@@ -378,16 +498,22 @@ static void wifi_service_on_ip_event(void *arg, esp_event_base_t event_base, int
 
     switch (event_id) {
         case IP_EVENT_STA_GOT_IP:
-            if (service->connect_wait_group) {
-                xEventGroupSetBits(service->connect_wait_group, WIFI_SERVICE_CONNECT_GOT_IP_BIT);
+            if (!wifi_service_got_ip_is_sta(service, event_data)) {
+                break;
+            }
+            if (wifi_service_ip_ends_connect_wait(service) && service->wait_lock) {
+                xSemaphoreTake(service->wait_lock, portMAX_DELAY);
+                for (wifi_connect_waiter_t *waiter = service->connect_waiters; waiter; waiter = waiter->next) {
+                    if (!waiter->settled && waiter->ended) {
+                        wifi_service_settle_waiter_locked(waiter, ESP_OK);
+                    }
+                }
+                xSemaphoreGive(service->wait_lock);
             }
             wifi_service_publish_event(service, ESP_WIFI_SERVICE_EVENT_STA_GOT_IP, event_data,
                                        sizeof(ip_event_got_ip_t));
             break;
         case IP_EVENT_STA_LOST_IP:
-            if (service->connect_wait_group) {
-                xEventGroupClearBits(service->connect_wait_group, WIFI_SERVICE_CONNECT_GOT_IP_BIT);
-            }
             wifi_service_publish_event(service, ESP_WIFI_SERVICE_EVENT_STA_LOST_IP, NULL, 0);
             break;
         default:
@@ -453,11 +579,65 @@ static esp_err_t wifi_service_register_sta_event_handlers(esp_wifi_service_t *se
     return ESP_OK;
 }
 
+bool esp_wifi_service_tcp_fin_pending(struct netif *sta, const struct tcp_pcb *pcb)
+{
+    if (pcb->state != FIN_WAIT_1 && pcb->state != CLOSING && pcb->state != LAST_ACK &&
+        !tcp_is_flag_set(pcb, TF_CLOSEPEND)) {
+        return false;
+    }
+    if (pcb->netif_idx != NETIF_NO_INDEX) {
+        return pcb->netif_idx == netif_get_index(sta);
+    }
+#if LWIP_IPV6
+    if (IP_IS_V6_VAL(pcb->local_ip)) {
+        return netif_get_ip6_addr_match(sta, ip_2_ip6(&pcb->local_ip)) >= 0;
+    }
+#endif  /* LWIP_IPV6 */
+    return ip_addr_cmp(&pcb->local_ip, netif_ip_addr4(sta));
+}
+
+/* close() returns before lwIP completes the FIN exchange, so the active list is polled in the TCP/IP context */
+static esp_err_t wifi_service_check_fin(void *ctx)
+{
+    struct netif *sta = esp_netif_get_netif_impl(ctx);
+    if (sta && netif_is_up(sta) && netif_is_link_up(sta)) {
+        for (const struct tcp_pcb *pcb = tcp_active_pcbs; pcb; pcb = pcb->next) {
+            if (esp_wifi_service_tcp_fin_pending(sta, pcb)) {
+                return ESP_ERR_NOT_FINISHED;
+            }
+        }
+    }
+    return ESP_OK;
+}
+
+static void wifi_service_wait_fin(esp_netif_t *sta)
+{
+    if (!sta || sys_thread_tcpip(LWIP_CORE_LOCK_QUERY_HOLDER)) {
+        return;
+    }
+    const TickType_t start = xTaskGetTickCount();
+    while (esp_netif_tcpip_exec(wifi_service_check_fin, sta) == ESP_ERR_NOT_FINISHED) {
+        if (xTaskGetTickCount() - start >= pdMS_TO_TICKS(WIFI_SERVICE_FIN_TIMEOUT_MS)) {
+            ESP_LOGW(TAG, "Teardown: station FIN not acknowledged within %d ms", WIFI_SERVICE_FIN_TIMEOUT_MS);
+            break;
+        }
+        vTaskDelay(WIFI_SERVICE_FIN_POLL_TICKS);
+    }
+}
+
 static void wifi_service_teardown_wifi(esp_wifi_service_t *service)
 {
     if (!service) {
         return;
     }
+    if (service->selector) {
+        esp_wifi_service_selector_set_sta_netif(service->selector, NULL);
+    }
+    wifi_service_wait_fin(service->netif_sta);
+#if CONFIG_ESP_WIFI_REMOTE_ENABLED
+    /* The remote station would keep its association across esp_wifi_stop(), so end it while the host still runs */
+    esp_wifi_disconnect();
+#endif  /* CONFIG_ESP_WIFI_REMOTE_ENABLED */
     (void)esp_wifi_stop();
     (void)esp_wifi_deinit();
     if (service->netif_sta) {
@@ -494,12 +674,20 @@ static esp_err_t wifi_service_init_wifi_default(esp_wifi_service_t *service)
         return ESP_FAIL;
     }
     service->netif_sta = netif;
+    ret = esp_wifi_service_selector_set_sta_netif(service->selector, netif);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Init wifi failed: set selector station netif returned %s", esp_err_to_name(ret));
+        esp_netif_destroy_default_wifi(service->netif_sta);
+        service->netif_sta = NULL;
+        return ret;
+    }
 
     wifi_init_config_t init_cfg = WIFI_INIT_CONFIG_DEFAULT();
     ret = esp_wifi_init(&init_cfg);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Init wifi failed: esp_wifi_init returned %s", esp_err_to_name(ret));
         /* The driver was not initialized here, so only the netif created above is undone */
+        esp_wifi_service_selector_set_sta_netif(service->selector, NULL);
         esp_netif_destroy_default_wifi(service->netif_sta);
         service->netif_sta = NULL;
         return ret;
@@ -731,10 +919,15 @@ static esp_err_t wifi_service_on_deinit(esp_service_t *service)
     ESP_RETURN_ON_FALSE(service, ESP_ERR_INVALID_ARG, TAG, "Deinit failed: service is NULL");
     esp_wifi_service_t *wifi_service = (esp_wifi_service_t *)service;
     ESP_LOGI(TAG, "Deinit 'wifi_service': begin");
+    esp_err_t lock_ret = wifi_service_lock_mode(wifi_service);
+    if (lock_ret != ESP_OK) {
+        return lock_ret;
+    }
     /* Provisioning can also be started independently of base start/stop.
      * Keep all callback targets intact if such an agent cannot detach. */
     esp_err_t stop_ret = wifi_service_stop_all_agents(wifi_service);
     if (stop_ret != ESP_OK) {
+        xSemaphoreGiveRecursive(wifi_service->mode_lock);
         return stop_ret;
     }
     if (wifi_service->selector) {
@@ -749,6 +942,7 @@ static esp_err_t wifi_service_on_deinit(esp_service_t *service)
         esp_err_t cb_ret = esp_wifi_service_prov_set_cb(wifi_service->prov.items[i].handle, NULL, NULL);
         if (cb_ret != ESP_OK) {
             ESP_LOGW(TAG, "Deinit callback clear: index=%u, err=%s", (unsigned)i, esp_err_to_name(cb_ret));
+            xSemaphoreGiveRecursive(wifi_service->mode_lock);
             return cb_ret;
         }
         esp_wifi_service_prov_set_scan_agent(wifi_service->prov.items[i].handle, NULL);
@@ -761,13 +955,16 @@ static esp_err_t wifi_service_on_deinit(esp_service_t *service)
     }
     wifi_service->profile_manager = NULL;
     wifi_service_teardown_wifi(wifi_service);
-    if (wifi_service->connect_wait_group) {
-        vEventGroupDeleteWithCaps(wifi_service->connect_wait_group);
-        wifi_service->connect_wait_group = NULL;
+    if (wifi_service->wait_lock) {
+        vSemaphoreDeleteWithCaps(wifi_service->wait_lock);
+        wifi_service->wait_lock = NULL;
     }
     heap_caps_free(wifi_service->prov.items);
     wifi_service->prov.items = NULL;
     wifi_service->prov.num = 0;
+    xSemaphoreGiveRecursive(wifi_service->mode_lock);
+    vSemaphoreDeleteWithCaps(wifi_service->mode_lock);
+    wifi_service->mode_lock = NULL;
     ESP_LOGI(TAG, "Deinit 'wifi_service': done");
     return ESP_OK;
 }
@@ -777,9 +974,13 @@ static esp_err_t wifi_service_on_start(esp_service_t *service)
     ESP_RETURN_ON_FALSE(service, ESP_ERR_INVALID_ARG, TAG, "Start failed: service is NULL");
     esp_wifi_service_t *wifi_service = (esp_wifi_service_t *)service;
     ESP_LOGI(TAG, "Start 'wifi_service': begin");
-    esp_err_t ret = ESP_OK;
+    esp_err_t ret = wifi_service_lock_mode(wifi_service);
+    if (ret != ESP_OK) {
+        return ret;
+    }
     if (wifi_service_has_enabled_profile(wifi_service)) {
         ret = wifi_service_start_selector(wifi_service);
+        xSemaphoreGiveRecursive(wifi_service->mode_lock);
         if (ret != ESP_OK) {
             return ret;
         }
@@ -787,6 +988,7 @@ static esp_err_t wifi_service_on_start(esp_service_t *service)
         return ESP_OK;
     }
     ret = wifi_service_start_all_agents(wifi_service);
+    xSemaphoreGiveRecursive(wifi_service->mode_lock);
     if (ret != ESP_OK) {
         return ret;
     }
@@ -799,8 +1001,13 @@ static esp_err_t wifi_service_on_stop(esp_service_t *service)
     ESP_RETURN_ON_FALSE(service, ESP_ERR_INVALID_ARG, TAG, "Stop failed: service is NULL");
     esp_wifi_service_t *wifi_service = (esp_wifi_service_t *)service;
     ESP_LOGI(TAG, "Stop 'wifi_service': begin");
+    esp_err_t lock_ret = wifi_service_lock_mode(wifi_service);
+    if (lock_ret != ESP_OK) {
+        return lock_ret;
+    }
     wifi_service_stop_selector(wifi_service);
     esp_err_t first_error = wifi_service_stop_all_agents(wifi_service);
+    xSemaphoreGiveRecursive(wifi_service->mode_lock);
     ESP_LOGI(TAG, "Stop 'wifi_service': done");
     return first_error;
 }
@@ -872,6 +1079,8 @@ static const char *wifi_service_event_to_name(uint16_t event_id)
             return "SELECTOR_LATENCY_DEGRADED";
         case ESP_WIFI_SERVICE_EVENT_SELECTOR_THROUGHPUT_DEGRADED:
             return "SELECTOR_THROUGHPUT_DEGRADED";
+        case ESP_WIFI_SERVICE_EVENT_DIRECT_CONNECT_RESULT:
+            return "DIRECT_CONNECT_RESULT";
         default:
             return NULL;
     }
@@ -905,10 +1114,13 @@ esp_err_t esp_wifi_service_create(const esp_wifi_service_config_t *cfg, esp_wifi
     service = heap_caps_calloc_prefer(1, sizeof(*service), 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_DEFAULT);
     ESP_GOTO_ON_FALSE(service, ESP_ERR_NO_MEM, err, TAG, "Create failed: no memory");
 
+    service->mode_lock = xSemaphoreCreateRecursiveMutexWithCaps(ESP_WIFI_SERVICE_CAPS);
+    ESP_GOTO_ON_FALSE(service->mode_lock, ESP_ERR_NO_MEM, err, TAG, "Create failed: no memory for mode lock");
+
     service->profile_manager = cfg->profile_manager;
-    service->connect_wait_group = xEventGroupCreateWithCaps(ESP_WIFI_SERVICE_CAPS);
-    ESP_GOTO_ON_FALSE(service->connect_wait_group, ESP_ERR_NO_MEM, err, TAG,
-                      "Create failed: no memory for connect wait group");
+    service->wait_lock = xSemaphoreCreateMutexWithCaps(ESP_WIFI_SERVICE_CAPS);
+    ESP_GOTO_ON_FALSE(service->wait_lock, ESP_ERR_NO_MEM, err, TAG,
+                      "Create failed: no memory for connect wait lock");
 
     esp_wifi_service_selector_config_t selector_cfg = {
         .profile_manager = service->profile_manager,
@@ -958,9 +1170,13 @@ err:
             esp_wifi_service_selector_deinit(service->selector);
             service->selector = NULL;
         }
-        if (service->connect_wait_group) {
-            vEventGroupDeleteWithCaps(service->connect_wait_group);
-            service->connect_wait_group = NULL;
+        if (service->wait_lock) {
+            vSemaphoreDeleteWithCaps(service->wait_lock);
+            service->wait_lock = NULL;
+        }
+        if (service->mode_lock) {
+            vSemaphoreDeleteWithCaps(service->mode_lock);
+            service->mode_lock = NULL;
         }
         heap_caps_free(service->prov.items);
         heap_caps_free(service);
@@ -1002,21 +1218,32 @@ esp_err_t esp_wifi_service_get_scan_handle(esp_wifi_service_t *service,
 esp_err_t esp_wifi_service_start_provisioning(esp_wifi_service_t *service)
 {
     ESP_RETURN_ON_FALSE(service, ESP_ERR_INVALID_ARG, TAG, "Start provisioning failed: service is NULL");
+    esp_err_t ret = wifi_service_lock_mode(service);
+    if (ret != ESP_OK) {
+        return ret;
+    }
     wifi_service_stop_selector(service);
     esp_wifi_disconnect();
-    return wifi_service_start_all_agents(service);
+    ret = wifi_service_start_all_agents(service);
+    xSemaphoreGiveRecursive(service->mode_lock);
+    return ret;
 }
 
 esp_err_t esp_wifi_service_stop_provisioning(esp_wifi_service_t *service)
 {
     ESP_RETURN_ON_FALSE(service, ESP_ERR_INVALID_ARG, TAG, "Stop provisioning failed: service is NULL");
-    esp_err_t ret = wifi_service_stop_all_agents(service);
+    esp_err_t ret = wifi_service_lock_mode(service);
+    if (ret != ESP_OK) {
+        return ret;
+    }
+    ret = wifi_service_stop_all_agents(service);
     if (wifi_service_has_enabled_profile(service)) {
         esp_err_t selector_ret = wifi_service_start_selector(service);
         if (ret == ESP_OK) {
             ret = selector_ret;
         }
     }
+    xSemaphoreGiveRecursive(service->mode_lock);
     return ret;
 }
 
@@ -1034,13 +1261,11 @@ esp_err_t esp_wifi_service_is_provisioning_running(esp_wifi_service_t *service, 
     return ESP_OK;
 }
 
-esp_err_t esp_wifi_service_request_connect(esp_wifi_service_t *service, char *ssid, char *password, uint8_t prio,
-                                           uint32_t wait_sec)
+static esp_err_t wifi_service_validate_connect(const esp_wifi_service_connect_cfg_t *cfg)
 {
-    ESP_RETURN_ON_FALSE(service && ssid, ESP_ERR_INVALID_ARG, TAG, "Request connect failed: invalid arguments");
-    ESP_RETURN_ON_FALSE(service->profile_manager, ESP_ERR_INVALID_STATE, TAG,
-                        "Request connect failed: profile manager is NULL");
-    ESP_RETURN_ON_FALSE(service->selector, ESP_ERR_INVALID_STATE, TAG, "Request connect failed: selector is NULL");
+    const char *ssid = cfg->ssid;
+    const char *password = cfg->password;
+    const uint8_t prio = cfg->prio;
     ESP_RETURN_ON_FALSE(prio <= ESP_WIFI_SERVICE_PROFILE_PRIORITY_MAX, ESP_ERR_INVALID_ARG, TAG,
                         "Request connect failed: priority out of range");
 
@@ -1053,27 +1278,41 @@ esp_err_t esp_wifi_service_request_connect(esp_wifi_service_t *service, char *ss
                             "Request connect failed: invalid password");
     }
 
-    esp_wifi_service_profile_t profile = {
-        .flags = ESP_WIFI_SERVICE_PROFILE_FLAG_ENABLED,
-        .priority = prio,
-    };
-    strlcpy(profile.ssid, ssid, sizeof(profile.ssid));
-    strlcpy(profile.password, password ? password : "", sizeof(profile.password));
+    return ESP_OK;
+}
 
-    esp_err_t ret = esp_wifi_service_profile_mgr_add(service->profile_manager, &profile);
+static esp_err_t wifi_service_prepare_connect(esp_wifi_service_t *service, const esp_wifi_service_connect_cfg_t *cfg,
+                                              const esp_wifi_service_sel_connect_t *request,
+                                              esp_wifi_service_profile_t *profile)
+{
+    *profile = (esp_wifi_service_profile_t) {
+        .flags = ESP_WIFI_SERVICE_PROFILE_FLAG_ENABLED,
+        .priority = cfg->prio,
+    };
+    strlcpy(profile->ssid, cfg->ssid, sizeof(profile->ssid));
+    strlcpy(profile->password, cfg->password ? cfg->password : "", sizeof(profile->password));
+
+    esp_err_t ret = esp_wifi_service_profile_mgr_add(service->profile_manager, profile);
     if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "Request connect failed: save profile ssid='%s', err=%s", ssid, esp_err_to_name(ret));
+        ESP_LOGE(TAG, "Request connect failed: save profile ssid='%s', err=%s", cfg->ssid, esp_err_to_name(ret));
         return ret;
     }
-    ESP_LOGI(TAG, "Request connect: profile saved ssid='%s' priority=%u", ssid, (unsigned)prio);
-
-    if (wait_sec && service->connect_wait_group) {
-        xEventGroupClearBits(service->connect_wait_group, WIFI_SERVICE_CONNECT_GOT_IP_BIT);
-    }
+    ESP_LOGI(TAG, "Request connect: profile saved ssid='%s' priority=%u", cfg->ssid, (unsigned)cfg->prio);
 
     ret = wifi_service_stop_all_agents(service);
     if (ret != ESP_OK) {
         return ret;
+    }
+
+    bool preparing = false;
+    ret = esp_wifi_service_selector_is_connect_preparing(service->selector, request->id, &preparing);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Request connect failed: query reservation, err=%s", esp_err_to_name(ret));
+        return ret;
+    }
+    if (!preparing) {
+        ESP_LOGW(TAG, "Request connect failed: request cancelled during preparation");
+        return ESP_ERR_INVALID_STATE;
     }
 
     bool selector_started = false;
@@ -1088,39 +1327,139 @@ esp_err_t esp_wifi_service_request_connect(esp_wifi_service_t *service, char *ss
             return ret;
         }
     }
+    return ESP_OK;
+}
 
-    ret = esp_wifi_service_selector_request_connect(service->selector, profile.ssid);
-    if (ret != ESP_OK) {
+static esp_err_t wifi_service_submit_connect(esp_wifi_service_t *service, const esp_wifi_service_connect_cfg_t *cfg,
+                                             const esp_wifi_service_sel_connect_t *request,
+                                             const esp_wifi_service_profile_t *profile)
+{
+    const uint32_t wait_sec = cfg->wait_sec;
+    const bool blocking_legacy = !request->extended && wait_sec;
+    wifi_connect_waiter_t waiter = {0};
+
+    if (!blocking_legacy) {
+        esp_err_t ret = esp_wifi_service_selector_request_connect(service->selector, profile, request);
+        if (ret == ESP_OK && !request->extended) {
+            esp_wifi_service_selector_release_connect(service->selector, request->id);
+        }
         return ret;
     }
-    if (wait_sec == 0) {
-        return ESP_OK;
-    }
 
-    ESP_RETURN_ON_FALSE(service->connect_wait_group, ESP_ERR_INVALID_STATE, TAG,
-                        "Request connect failed: wait group is NULL");
+    ESP_RETURN_ON_FALSE(service->wait_lock, ESP_ERR_INVALID_STATE, TAG,
+                        "Request connect failed: wait lock is NULL");
+    waiter.sem = xSemaphoreCreateBinary();
+    ESP_RETURN_ON_FALSE(waiter.sem, ESP_ERR_NO_MEM, TAG, "Request connect failed: no waiter semaphore");
+    waiter.id = request->id;
+    waiter.result = ESP_ERR_TIMEOUT;
+    xSemaphoreTake(service->wait_lock, portMAX_DELAY);
+    waiter.next = service->connect_waiters;
+    service->connect_waiters = &waiter;
+    xSemaphoreGive(service->wait_lock);
+
+    esp_err_t ret = esp_wifi_service_selector_request_connect(service->selector, profile, request);
+    if (ret != ESP_OK) {
+        xSemaphoreTake(service->wait_lock, portMAX_DELAY);
+        wifi_service_unlink_waiter_locked(service, &waiter);
+        xSemaphoreGive(service->wait_lock);
+        vSemaphoreDelete(waiter.sem);
+        return ret;
+    }
+    esp_wifi_service_selector_release_connect(service->selector, request->id);
+
     /* pdMS_TO_TICKS() casts its argument to the 32-bit TickType_t before scaling, which wraps for long waits */
     const uint64_t wait_ticks64 = (uint64_t)wait_sec * (uint64_t)configTICK_RATE_HZ;
     const TickType_t wait_ticks = (wait_ticks64 >= (uint64_t)portMAX_DELAY) ? portMAX_DELAY : (TickType_t)wait_ticks64;
-    EventBits_t bits = xEventGroupWaitBits(service->connect_wait_group, WIFI_SERVICE_CONNECT_GOT_IP_BIT, pdTRUE,
-                                           pdFALSE, wait_ticks);
-    if ((bits & WIFI_SERVICE_CONNECT_GOT_IP_BIT) == 0) {
-        ESP_LOGW(TAG, "Request connect timed out: ssid='%s', timeout=%" PRIu32 "s", ssid, wait_sec);
+    const BaseType_t taken = xSemaphoreTake(waiter.sem, wait_ticks);
+    xSemaphoreTake(service->wait_lock, portMAX_DELAY);
+    wifi_service_unlink_waiter_locked(service, &waiter);
+    const bool settled = waiter.settled;
+    const esp_err_t wait_result = waiter.result;
+    xSemaphoreGive(service->wait_lock);
+    vSemaphoreDelete(waiter.sem);
+    if (taken != pdTRUE && !settled) {
+        ESP_LOGW(TAG, "Request connect timed out: ssid='%s', timeout=%" PRIu32 "s", cfg->ssid, wait_sec);
         return ESP_ERR_TIMEOUT;
     }
-    return ESP_OK;
+    if (wait_result == ESP_ERR_WIFI_PASSWORD) {
+        ESP_LOGW(TAG, "Request connect failed: ssid='%s' rejected the password", cfg->ssid);
+    } else if (wait_result == ESP_ERR_INVALID_STATE) {
+        ESP_LOGW(TAG, "Request connect cancelled: ssid='%s'", cfg->ssid);
+    }
+    return wait_result;
+}
+
+static esp_err_t wifi_service_request_connect(esp_wifi_service_t *service, const esp_wifi_service_connect_cfg_t *cfg,
+                                              bool extended)
+{
+    ESP_RETURN_ON_FALSE(service && cfg && cfg->ssid && cfg->max_attempts, ESP_ERR_INVALID_ARG, TAG,
+                        "Request connect failed: invalid arguments");
+    ESP_RETURN_ON_FALSE(service->profile_manager && service->selector, ESP_ERR_INVALID_STATE, TAG,
+                        "Request connect failed: missing profile manager or selector");
+    esp_err_t ret = wifi_service_validate_connect(cfg);
+    if (ret != ESP_OK) {
+        return ret;
+    }
+    esp_wifi_service_profile_t *profile = calloc(1, sizeof(*profile));
+    ESP_RETURN_ON_FALSE(profile, ESP_ERR_NO_MEM, TAG, "Request connect failed: out of memory");
+    ret = wifi_service_lock_mode(service);
+    if (ret != ESP_OK) {
+        free(profile);
+        return ret;
+    }
+    esp_wifi_service_sel_connect_t request = {
+        .extended = extended,
+        .max_attempts = cfg->max_attempts,
+        .deadline_us = extended && cfg->wait_sec ? esp_timer_get_time() + cfg->wait_sec * WIFI_SEL_US_PER_SECOND : 0,
+    };
+    ret = esp_wifi_service_selector_reserve_connect(service->selector, &request);
+    const bool reserved = ret == ESP_OK;
+    if (reserved) {
+        ret = wifi_service_prepare_connect(service, cfg, &request, profile);
+    }
+    xSemaphoreGiveRecursive(service->mode_lock);
+    if (reserved) {
+        if (ret == ESP_OK) {
+            ret = wifi_service_submit_connect(service, cfg, &request, profile);
+        }
+        esp_wifi_service_selector_release_connect(service->selector, request.id);
+    }
+    free(profile);
+    return ret;
+}
+
+esp_err_t esp_wifi_service_request_connect(esp_wifi_service_t *service, char *ssid, char *password, uint8_t prio,
+                                           uint32_t wait_sec)
+{
+    const esp_wifi_service_connect_cfg_t cfg = {
+        .ssid = ssid,
+        .password = password,
+        .prio = prio,
+        .max_attempts = 1,
+        .wait_sec = wait_sec,
+    };
+    return wifi_service_request_connect(service, &cfg, false);
+}
+
+esp_err_t esp_wifi_service_request_connect_ex(esp_wifi_service_t *service, const esp_wifi_service_connect_cfg_t *cfg)
+{
+    return wifi_service_request_connect(service, cfg, true);
 }
 
 esp_err_t esp_wifi_service_request_reeval(esp_wifi_service_t *service)
 {
     ESP_RETURN_ON_FALSE(service, ESP_ERR_INVALID_ARG, TAG, "Request re-eval failed: service is NULL");
     ESP_RETURN_ON_FALSE(service->selector, ESP_ERR_INVALID_STATE, TAG, "Request re-eval failed: selector is NULL");
+    esp_err_t ret = wifi_service_lock_mode(service);
+    if (ret != ESP_OK) {
+        return ret;
+    }
 
     bool selector_started = false;
-    esp_err_t ret = esp_wifi_service_selector_is_started(service->selector, &selector_started);
+    ret = esp_wifi_service_selector_is_started(service->selector, &selector_started);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Request re-eval failed: query selector state, err=%s", esp_err_to_name(ret));
-        return ret;
+        goto unlock;
     }
 
     if (!selector_started) {
@@ -1128,22 +1467,27 @@ esp_err_t esp_wifi_service_request_reeval(esp_wifi_service_t *service)
         ret = esp_wifi_service_profile_mgr_count(service->profile_manager, &profile_count);
         if (ret != ESP_OK) {
             ESP_LOGE(TAG, "Request re-eval failed: query profile count, err=%s", esp_err_to_name(ret));
-            return ret;
+            goto unlock;
         }
         if (profile_count == 0) {
             ESP_LOGW(TAG, "Request re-eval skipped: no Wi-Fi profile");
-            return ESP_ERR_NOT_FOUND;
+            ret = ESP_ERR_NOT_FOUND;
+            goto unlock;
         }
         ESP_LOGI(TAG, "Request re-eval: selector not started, starting with %u profile(s)", (unsigned)profile_count);
         ret = wifi_service_stop_all_agents(service);
         if (ret != ESP_OK) {
-            return ret;
+            goto unlock;
         }
         ret = wifi_service_start_selector(service);
         if (ret != ESP_OK) {
-            return ret;
+            goto unlock;
         }
     }
 
-    return esp_wifi_service_selector_request_reeval(service->selector);
+    ret = esp_wifi_service_selector_request_reeval(service->selector);
+
+unlock:
+    xSemaphoreGiveRecursive(service->mode_lock);
+    return ret;
 }

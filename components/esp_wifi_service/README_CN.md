@@ -250,7 +250,7 @@ esp_wifi_service_prov_http_config_t http_cfg = {
 
 ### Network Provisioning
 
-`CONFIG_WIFI_SERVICE_PROV_NETWORK_ENABLE` 会编译一个可选的 Network Provisioning agent，封装 Component Registry 组件 `espressif/network_provisioning` 的 manager（`network_prov_mgr_*`）。`esp_wifi_service_prov_network_create()` 选择传输 scheme（SoftAP 或 BLE）、安全版本（0、1 或 2）、版本 1 的 PoP、版本 2 的 SRP 用户名/密码或 salt/verifier，以及 service name（SoftAP SSID 或 BLE 设备名，为 NULL 时使用 `PROV_XXXXXX`，来自 station MAC 地址）。被接受的凭据会以 `default_priority` 作为已启用 profile 添加并标记为最近可用，station 获取 IP 后 manager 自行停止。被拒绝的凭据会派发配网错误事件，并重置 manager 状态，以便在同一会话中应用下一条凭据。启动和停止与其他 agent 一样通过 `esp_wifi_service_start_provisioning()` / `esp_wifi_service_stop_provisioning()` 进行；`esp_wifi_service_prov_network_destroy()` 释放 manager、`IP_EVENT_STA_GOT_IP` handler 和它创建的 SoftAP netif，并在 manager 仍在运行时保留实例，以便重试调用。未编译的 scheme 或安全版本会以 `ESP_ERR_NOT_SUPPORTED` 失败。
+`CONFIG_WIFI_SERVICE_PROV_NETWORK_ENABLE` 会编译一个可选的 Network Provisioning agent，封装 Component Registry 组件 `espressif/network_provisioning` 的 manager（`network_prov_mgr_*`）。`esp_wifi_service_prov_network_create()` 选择传输 scheme（SoftAP 或 BLE）、安全版本（0、1 或 2）、版本 1 的 PoP、版本 2 的 SRP 用户名/密码或 salt/verifier，以及 service name（SoftAP SSID 或 BLE 设备名，为 NULL 时使用 `PROV_XXXXXX`，来自 station MAC 地址）。被接受的凭据会以 `default_priority` 作为已启用 profile 添加并标记为最近可用，station 获取 IP 后 manager 自行停止。被拒绝的凭据会派发配网错误事件，并重置 manager 状态，以便在同一会话中应用下一条凭据。启动和停止与其他 agent 一样通过 `esp_wifi_service_start_provisioning()` / `esp_wifi_service_stop_provisioning()` 进行；`esp_wifi_service_prov_network_destroy()` 释放 manager、`IP_EVENT_STA_GOT_IP` handler 和它创建的 SoftAP netif，并在 manager 仍在运行时保留实例，以便重试调用。未编译的 scheme 或安全版本会以 `ESP_ERR_NOT_SUPPORTED` 失败。对于 BLE scheme，`ble.service_uuid` 替换默认的 GATT service UUID，`ble.mfg_data` 配合 `ble.mfg_data_len` 在 scan response 中加入制造商数据；后者在进程内保持生效，之后未设置它的 agent 仍会广播该数据。
 
 ### 自定义配网流程
 
@@ -265,6 +265,7 @@ esp_wifi_service_prov_http_config_t http_cfg = {
 - `esp_wifi_service_start_provisioning()` / `esp_wifi_service_stop_provisioning()`
 - `esp_wifi_service_is_provisioning_running()`
 - `esp_wifi_service_request_connect()` 会保存或更新指定 profile，按需停止配网、启动 selector，并请求立即连接该 SSID。`wait_sec` 设为 `0` 时在请求被接受后返回，设为非零值时会等待 STA 获取 IP 直到超时。
+- `esp_wifi_service_request_connect_ex()` 可为每次直连指定总尝试次数。所有尝试共用一个等待时限，次数耗尽时提前返回。
 - 可以通过 `esp_wifi_service_profile_mgr_add()`、`esp_wifi_service_profile_mgr_delete()` 及相关 profile manager API 直接写入配置
 
 ## WiFi 选择与切换
@@ -299,15 +300,38 @@ WiFi 选择与切换用于解决设备在多网络环境中的自动连接问题
 
 应用也可以调用 `esp_wifi_service_request_connect()` 跳过一次扫描和重新评估流程。该直接连接请求仍然使用共享 profile manager 和 selector 状态，但会立即应用指定的已保存 SSID。它适用于命令行工具、配置流程，或远程管理侧已经明确目标 AP 的场景。
 
-### 重试行为
+### 指定 SSID 的有限重试
+
+```c
+const esp_wifi_service_connect_cfg_t cfg = {
+    .ssid = ssid,
+    .password = password,
+    .prio = 5,
+    .max_attempts = 3,
+    .wait_sec = 15,
+};
+esp_err_t ret = esp_wifi_service_request_connect_ex(service, &cfg);
+```
+
+这里最多尝试 3 次（含首次），总共等待 15 秒。`max_attempts` 范围为 1–255，不能为 0。每个请求只保存一次 profile。获取 IP 前收到目标网络断连事件时，selector 沿用同一 STA 配置重试，不重新选网。主动断开原 AP 不计入失败。驱动会扫描全部信道，并按信号强度对同名 BSSID 排序；`STA_CONFIG` 订阅者可以改设其他扫描方式。目标 AP 报告认证失败时请求以 `ESP_ERR_WIFI_PASSWORD` 结束且不重试，其他调用方主动断开 STA 时以 `ESP_ERR_INVALID_STATE` 结束。
+
+首次连接或重试时，若 `esp_wifi_connect()` 返回 `ESP_ERR_WIFI_CONN`，selector 会请求断开 STA，收到断连事件后重新发起本次尝试。若没有断连事件，则在首个扫描重试间隔到期、确认 STA 空闲后重新发起。被拒绝的调用不消耗尝试次数，也不延长总时限。每次尝试只允许这样恢复一次，若再次被拒绝，即使是异步请求也会以 `ESP_ERR_WIFI_CONN` 结束。没有单次 DHCP 超时；驱动接受连接后，若一直未收到断连或获取 IP 事件，阻塞调用等到总时限。
+
+- 目标网络获取 IP 返回 `ESP_OK`，次数耗尽返回 `ESP_FAIL`，总时限先到返回 `ESP_ERR_TIMEOUT` 并停止重试。保存配置或提交驱动请求时的同步错误原样返回。
+- `wait_sec = 0` 时，`ESP_OK` 只表示已受理。调用返回后即可释放配置和字符串。通过 `ESP_WIFI_SERVICE_EVENT_DIRECT_CONNECT_RESULT` 判断结果；单次 `DISCONNECTED` 不代表最终失败。
+- 与活动中的直连请求重叠的调用返回 `ESP_ERR_INVALID_STATE`，不会改写 profile，但 `esp_wifi_service_request_connect()` 会接管仍在进行中的旧版请求，并把被接管的请求以取消（`ESP_ERR_INVALID_STATE`）上报。显式重新选网、启动配网或停止服务会取消活动中的请求，阻塞调用返回 `ESP_ERR_INVALID_STATE`，并通过 `ESP_WIFI_SERVICE_EVENT_DIRECT_CONNECT_RESULT` 上报；在模式切换进行期间从事件回调发起的调用会被拒绝。不要在事件回调中阻塞等待。
+
+原接口仍只尝试一次，异步连接失败不会让阻塞调用提前返回，只有认证失败会立即返回 `ESP_ERR_WIFI_PASSWORD`。等待在 selector 以目标 AP 的 IP 地址结束该请求时返回，请求结束之后 STA 拿到 IP 地址也会返回；旧 AP 或其他网卡的 IP 地址不会结束等待。直连成功后再掉线，恢复正常自动选网。
+
+### 自动选网的重试行为
 
 当没有找到可用候选网络时，selector 会按照退避表重试扫描。内置退避表为 `1000, 5000, 10000, 20000, 30000` ms。应用可以通过 `selector_policy.retry.scan_retry_ms` 和 `scan_retry_num` 覆盖该表；配置会在服务创建时被拷贝，每个间隔必须非 0，重试次数超过表长度后会继续使用最后一个间隔。
 
-`selector_policy.retry.max_connect_retry` 用于限制 selector 已选中候选网络后的连续连接失败次数。`0` 保持原有行为，即持续重试。非 0 值表示连续失败达到该次数后停止自动重新评估；计数会在 STA 获取 IP、显式调用 `esp_wifi_service_request_connect()`、显式调用 `esp_wifi_service_request_reeval()` 或 selector 停止时清零。
+`selector_policy.retry.max_connect_retry` 仅限制自动选网选中候选后连续失败的次数，不控制直连。`0` 表示持续重试。非 0 值表示连续失败达到该次数后停止自动重新评估；计数会在 STA 获取 IP、向 selector 提交直连请求（即使随后被拒绝）、显式调用 `esp_wifi_service_request_reeval()`、被取消的直连请求等满首个扫描重试间隔、selector 停止或启动失败时清零。
 
 ### STA 配置事件
 
-在配网通道或 selector 调用 `esp_wifi_set_config()` 前，服务会发布 `ESP_WIFI_SERVICE_EVENT_STA_CONFIG`，payload 为 `esp_wifi_service_sta_config_event_t`。使用 callback 方式订阅的应用可以在同步事件分发期间修改其中的 `wifi_config_t`。该事件适合统一设置应用侧持有的 STA 参数，例如 `listen_interval`、PMF 策略，或其他需要同时作用于 HTTP 配网、BluFi 配网、selector 切换和直接连接请求的字段。
+在配网通道或 selector 调用 `esp_wifi_set_config()` 前，服务会发布 `ESP_WIFI_SERVICE_EVENT_STA_CONFIG`，payload 为 `esp_wifi_service_sta_config_event_t`。使用 callback 方式订阅的应用可以在同步事件分发期间修改其中的 `wifi_config_t`。该事件适合统一设置应用侧持有的 STA 参数，例如 `listen_interval`、PMF 策略，或其他需要同时作用于 HTTP 配网、BluFi 配网、selector 切换和直接连接请求的字段。直接连接请求不得修改其中的 SSID，否则请求会以 `ESP_ERR_INVALID_ARG` 失败。
 
 ### 网络质量探测
 

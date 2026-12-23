@@ -7,11 +7,13 @@
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "esp_check.h"
 #include "esp_err.h"
 #include "esp_event.h"
+#include "esp_heap_caps.h"
 #include "esp_idf_version.h"
 #include "esp_log.h"
 #include "esp_mac.h"
@@ -57,6 +59,7 @@ static const char *TAG = "WIFI_PROV_NET";
 #define NET_PROV_BIT_END            BIT5
 #define NET_PROV_SM_RESET_DELAY_US  1000
 #define NET_PROV_EVT_STOP_SYNC      1
+#define NET_PROV_EVT_STOP_FLUSH     2
 #define NET_PROV_STOP_SYNC_WAIT_MS  5000
 
 ESP_EVENT_DEFINE_BASE(WIFI_PROV_NET_INTERNAL_EVENT);
@@ -67,20 +70,36 @@ ESP_EVENT_DEFINE_BASE(WIFI_PROV_NET_INTERNAL_EVENT);
 #define NET_PROV_SUPPORTS_KEEP_BLE_ON  0
 #endif  /* ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 4, 0) */
 
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0)
+#define NET_PROV_PROTOCOMM_COPIES_BLE_MFG_DATA  1
+#else
+#define NET_PROV_PROTOCOMM_COPIES_BLE_MFG_DATA  0
+#endif  /* ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0) */
+
 /**
  * @brief  Runtime state for the network provisioning agent
  */
 typedef struct {
-    struct esp_wifi_service_prov_base         base;               /*!< Common provisioning base; must be first */
-    esp_wifi_service_profile_mgr_t            profile_manager;    /*!< Profile manager for credential storage */
-    esp_wifi_service_prov_network_scheme_t    scheme;             /*!< Selected transport scheme */
-    esp_wifi_service_prov_network_security_t  security;           /*!< Selected security version */
-    const char                               *pop;                /*!< PoP string for security 1 */
-    const char                               *service_name;       /*!< SoftAP SSID or BLE device name */
-    const char                               *service_key;        /*!< SoftAP WPA2 password */
-    esp_netif_t                              *ap_netif;           /*!< AP netif created for the SoftAP scheme */
-    bool                                      ap_netif_owned;     /*!< True when this agent created ap_netif */
-    bool                                      keep_ble_on;        /*!< Keep BLE stack on after provisioning */
+    struct esp_wifi_service_prov_base         base;             /*!< Common provisioning base; must be first */
+    esp_wifi_service_profile_mgr_t            profile_manager;  /*!< Profile manager for credential storage */
+    esp_wifi_service_prov_network_scheme_t    scheme;           /*!< Selected transport scheme */
+    esp_wifi_service_prov_network_security_t  security;         /*!< Selected security version */
+    const char                               *pop;              /*!< PoP string for security 1 */
+    const char                               *service_name;     /*!< SoftAP SSID or BLE device name */
+    const char                               *service_key;      /*!< SoftAP WPA2 password */
+    esp_netif_t                              *ap_netif;         /*!< AP netif created for the SoftAP scheme */
+    bool                                      ap_netif_owned;   /*!< True when this agent created ap_netif */
+    bool                                      keep_ble_on;      /*!< Keep BLE stack on after provisioning */
+#if CONFIG_WIFI_SERVICE_PROV_NETWORK_SCHEME_BLE
+    /** Custom 128-bit GATT service UUID */
+    uint8_t  ble_service_uuid[ESP_WIFI_SERVICE_PROV_NETWORK_BLE_UUID_LEN];
+    bool     has_uuid;          /*!< True when ble_service_uuid is set */
+    uint8_t *ble_mfg_data;      /*!< Custom BLE manufacturer data */
+    size_t   ble_mfg_data_len;  /*!< Length of ble_mfg_data in bytes */
+#if !NET_PROV_PROTOCOMM_COPIES_BLE_MFG_DATA
+    bool  ble_start_attempted;                                    /*!< True once BLE start was attempted */
+#endif                                                            /* !NET_PROV_PROTOCOMM_COPIES_BLE_MFG_DATA */
+#endif                                                            /* CONFIG_WIFI_SERVICE_PROV_NETWORK_SCHEME_BLE */
     uint8_t                                   default_priority;   /*!< Default credential priority */
     /** Generated PROV_XXXXXX */
     char                                      service_name_buf[NET_PROV_SERVICE_NAME_MAX];
@@ -101,6 +120,22 @@ typedef struct {
     /** Password from CRED_RECV */
     char                                      recv_pass[ESP_WIFI_SERVICE_PROFILE_PASS_MAX_LEN + 1];
 } wifi_prov_network_t;
+
+#if CONFIG_WIFI_SERVICE_PROV_NETWORK_SCHEME_BLE
+static const uint8_t s_ble_default_service_uuid[ESP_WIFI_SERVICE_PROV_NETWORK_BLE_UUID_LEN] = {
+    0x07, 0xed, 0x9b, 0x2d, 0x0f, 0x06, 0x7c, 0x87,
+    0x9b, 0x43, 0x43, 0x6b, 0x4d, 0x24, 0x75, 0x17,
+};
+/* The BLE scheme keeps this pointer for the life of the process, so the storage must outlive every agent */
+static uint8_t s_ble_service_uuid[ESP_WIFI_SERVICE_PROV_NETWORK_BLE_UUID_LEN];
+/* The BLE scheme allocates a new copy on every set and never frees the previous one, so record what it holds */
+static uint8_t *s_ble_mfg_data;
+static size_t s_ble_mfg_data_len;
+#if !NET_PROV_PROTOCOMM_COPIES_BLE_MFG_DATA
+/* IDF < 6.0 protocomm frees custom_manufacturer_data on stop while scheme_ble keeps the dangling pointer */
+static bool s_ble_mfg_data_consumed;
+#endif  /* !NET_PROV_PROTOCOMM_COPIES_BLE_MFG_DATA */
+#endif  /* CONFIG_WIFI_SERVICE_PROV_NETWORK_SCHEME_BLE */
 
 static void net_reset_sm_timer_cb(void *arg)
 {
@@ -333,11 +368,10 @@ static void net_release_softap_netif(wifi_prov_network_t *prov)
 
 static void net_stop_sync_handler(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
-    (void)arg;
-    (void)base;
-    (void)id;
     SemaphoreHandle_t *done = (SemaphoreHandle_t *)data;
-    network_prov_mgr_stop_provisioning();
+    if (id == NET_PROV_EVT_STOP_SYNC) {
+        network_prov_mgr_stop_provisioning();
+    }
     if (done && *done) {
         xSemaphoreGive(*done);
     }
@@ -356,24 +390,34 @@ static void net_stop_provisioning_serialized(wifi_prov_network_t *prov)
     }
 
     esp_event_handler_instance_t inst = NULL;
-    if (esp_event_handler_instance_register(WIFI_PROV_NET_INTERNAL_EVENT, NET_PROV_EVT_STOP_SYNC,
+    if (esp_event_handler_instance_register(WIFI_PROV_NET_INTERNAL_EVENT, ESP_EVENT_ANY_ID,
                                             net_stop_sync_handler, NULL, &inst) != ESP_OK) {
         network_prov_mgr_stop_provisioning();
         return;
     }
 
-    (void)xSemaphoreTake(prov->stop_sync_sem, 0);
+    xSemaphoreTake(prov->stop_sync_sem, 0);
     if (esp_event_post(WIFI_PROV_NET_INTERNAL_EVENT, NET_PROV_EVT_STOP_SYNC,
                        &prov->stop_sync_sem, sizeof(prov->stop_sync_sem),
                        pdMS_TO_TICKS(NET_PROV_STOP_SYNC_WAIT_MS)) == ESP_OK) {
         while (xSemaphoreTake(prov->stop_sync_sem, pdMS_TO_TICKS(NET_PROV_STOP_SYNC_WAIT_MS)) != pdTRUE) {
             ESP_LOGW(TAG, "Still waiting for network provisioning stop on sys_evt");
         }
+        /* Flush deferred esp_event_handler_cleanup events queued by stop on sys_evt */
+        if (esp_event_post(WIFI_PROV_NET_INTERNAL_EVENT, NET_PROV_EVT_STOP_FLUSH,
+                           &prov->stop_sync_sem, sizeof(prov->stop_sync_sem),
+                           pdMS_TO_TICKS(NET_PROV_STOP_SYNC_WAIT_MS)) == ESP_OK) {
+            while (xSemaphoreTake(prov->stop_sync_sem, pdMS_TO_TICKS(NET_PROV_STOP_SYNC_WAIT_MS)) != pdTRUE) {
+                ESP_LOGW(TAG, "Still waiting for network provisioning cleanup flush on sys_evt");
+            }
+        } else {
+            ESP_LOGW(TAG, "Post stop flush event failed");
+        }
     } else {
         ESP_LOGW(TAG, "Post stop sync event failed, stopping network provisioning directly");
         network_prov_mgr_stop_provisioning();
     }
-    esp_event_handler_instance_unregister(WIFI_PROV_NET_INTERNAL_EVENT, NET_PROV_EVT_STOP_SYNC, inst);
+    esp_event_handler_instance_unregister(WIFI_PROV_NET_INTERNAL_EVENT, ESP_EVENT_ANY_ID, inst);
 }
 
 static void net_release_runtime(wifi_prov_network_t *prov)
@@ -389,8 +433,62 @@ static void net_release_runtime(wifi_prov_network_t *prov)
     esp_event_handler_unregister(IP_EVENT, IP_EVENT_STA_GOT_IP, net_ip_handler);
     network_prov_mgr_deinit();
     net_release_softap_netif(prov);
+#if CONFIG_WIFI_SERVICE_PROV_NETWORK_SCHEME_BLE && !NET_PROV_PROTOCOMM_COPIES_BLE_MFG_DATA
+    if (prov->ble_start_attempted) {
+        if (s_ble_mfg_data) {
+            s_ble_mfg_data_consumed = true;
+        }
+        prov->ble_start_attempted = false;
+    }
+#endif  /* CONFIG_WIFI_SERVICE_PROV_NETWORK_SCHEME_BLE && !NET_PROV_PROTOCOMM_COPIES_BLE_MFG_DATA */
     prov->mgr_live = false;
 }
+
+#if CONFIG_WIFI_SERVICE_PROV_NETWORK_SCHEME_BLE
+static bool net_ble_mfg_data_applied(const wifi_prov_network_t *prov)
+{
+#if !NET_PROV_PROTOCOMM_COPIES_BLE_MFG_DATA
+    if (s_ble_mfg_data_consumed) {
+        return false;
+    }
+#endif  /* !NET_PROV_PROTOCOMM_COPIES_BLE_MFG_DATA */
+    if (!s_ble_mfg_data || s_ble_mfg_data_len != prov->ble_mfg_data_len) {
+        return false;
+    }
+    return memcmp(s_ble_mfg_data, prov->ble_mfg_data, s_ble_mfg_data_len) == 0;
+}
+
+static esp_err_t net_ble_apply_mfg_data(const uint8_t *data, size_t len)
+{
+    uint8_t *applied = heap_caps_malloc_prefer(len, 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_DEFAULT);
+    if (!applied) {
+        return ESP_ERR_NO_MEM;
+    }
+    memcpy(applied, data, len);
+    esp_err_t ret = network_prov_scheme_ble_set_mfg_data((uint8_t *)data, (ssize_t)len);
+    if (ret != ESP_OK) {
+        heap_caps_free(applied);
+        if (ret == ESP_ERR_NO_MEM) {
+            /* network_provisioning 1.5.0 assigns custom_manufacturer_data from malloc before the NULL check,
+             * so a failed set drops the previous library data. */
+            heap_caps_free(s_ble_mfg_data);
+            s_ble_mfg_data = NULL;
+            s_ble_mfg_data_len = 0;
+#if !NET_PROV_PROTOCOMM_COPIES_BLE_MFG_DATA
+            s_ble_mfg_data_consumed = false;
+#endif  /* !NET_PROV_PROTOCOMM_COPIES_BLE_MFG_DATA */
+        }
+        return ret;
+    }
+    heap_caps_free(s_ble_mfg_data);
+    s_ble_mfg_data = applied;
+    s_ble_mfg_data_len = len;
+#if !NET_PROV_PROTOCOMM_COPIES_BLE_MFG_DATA
+    s_ble_mfg_data_consumed = false;
+#endif  /* !NET_PROV_PROTOCOMM_COPIES_BLE_MFG_DATA */
+    return ESP_OK;
+}
+#endif  /* CONFIG_WIFI_SERVICE_PROV_NETWORK_SCHEME_BLE */
 
 static esp_err_t net_start(esp_wifi_service_prov_t handle)
 {
@@ -476,6 +574,38 @@ static esp_err_t net_start(esp_wifi_service_prov_t handle)
         return ret;
     }
 
+#if CONFIG_WIFI_SERVICE_PROV_NETWORK_SCHEME_BLE
+    if (prov->scheme == ESP_WIFI_SERVICE_PROV_NETWORK_SCHEME_BLE) {
+        memcpy(s_ble_service_uuid, prov->has_uuid ? prov->ble_service_uuid : s_ble_default_service_uuid,
+               sizeof(s_ble_service_uuid));
+        ret = network_prov_scheme_ble_set_service_uuid(s_ble_service_uuid);
+        if (ret != ESP_OK) {
+            ESP_LOGE(TAG, "Set BLE service UUID failed: %s", esp_err_to_name(ret));
+            net_release_runtime(prov);
+            return ret;
+        }
+        if (prov->ble_mfg_data && !net_ble_mfg_data_applied(prov)) {
+            ret = net_ble_apply_mfg_data(prov->ble_mfg_data, prov->ble_mfg_data_len);
+            if (ret != ESP_OK) {
+                ESP_LOGE(TAG, "Set BLE mfg data failed: %s", esp_err_to_name(ret));
+                net_release_runtime(prov);
+                return ret;
+            }
+        }
+#if !NET_PROV_PROTOCOMM_COPIES_BLE_MFG_DATA
+        else if (!prov->ble_mfg_data && s_ble_mfg_data && s_ble_mfg_data_consumed) {
+            ret = net_ble_apply_mfg_data(s_ble_mfg_data, s_ble_mfg_data_len);
+            if (ret != ESP_OK) {
+                ESP_LOGE(TAG, "Refresh BLE mfg data failed: %s", esp_err_to_name(ret));
+                net_release_runtime(prov);
+                return ret;
+            }
+        }
+        prov->ble_start_attempted = true;
+#endif  /* !NET_PROV_PROTOCOMM_COPIES_BLE_MFG_DATA */
+    }
+#endif  /* CONFIG_WIFI_SERVICE_PROV_NETWORK_SCHEME_BLE */
+
     ret = network_prov_mgr_start_provisioning(sec, sec_params, prov->service_name, prov->service_key);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Start provisioning failed: %s", esp_err_to_name(ret));
@@ -554,6 +684,14 @@ esp_err_t esp_wifi_service_prov_network_create(const esp_wifi_service_prov_netwo
         return ESP_ERR_NOT_SUPPORTED;
     }
 #endif  /* !CONFIG_ESP_PROTOCOMM_SUPPORT_SECURITY_VERSION_1 */
+#if CONFIG_WIFI_SERVICE_PROV_NETWORK_SCHEME_BLE
+    if (config->scheme == ESP_WIFI_SERVICE_PROV_NETWORK_SCHEME_BLE
+        && ((config->ble.mfg_data && config->ble.mfg_data_len == 0)
+            || (!config->ble.mfg_data && config->ble.mfg_data_len > 0))) {
+        ESP_LOGE(TAG, "Create failed: BLE mfg_data and mfg_data_len do not match");
+        return ESP_ERR_INVALID_ARG;
+    }
+#endif  /* CONFIG_WIFI_SERVICE_PROV_NETWORK_SCHEME_BLE */
 
     wifi_prov_network_t *prov = calloc(1, sizeof(wifi_prov_network_t));
     ESP_RETURN_ON_FALSE(prov, ESP_ERR_NO_MEM, TAG, "Create failed: out of memory");
@@ -568,9 +706,31 @@ esp_err_t esp_wifi_service_prov_network_create(const esp_wifi_service_prov_netwo
     prov->default_priority = config->default_priority;
     atomic_init(&prov->running, 0);
 
+#if CONFIG_WIFI_SERVICE_PROV_NETWORK_SCHEME_BLE
+    if (config->scheme == ESP_WIFI_SERVICE_PROV_NETWORK_SCHEME_BLE) {
+        if (config->ble.service_uuid) {
+            memcpy(prov->ble_service_uuid, config->ble.service_uuid, sizeof(prov->ble_service_uuid));
+            prov->has_uuid = true;
+        }
+        if (config->ble.mfg_data) {
+            prov->ble_mfg_data = malloc(config->ble.mfg_data_len);
+            if (!prov->ble_mfg_data) {
+                ESP_LOGE(TAG, "Create failed: BLE mfg_data allocation failed");
+                free(prov);
+                return ESP_ERR_NO_MEM;
+            }
+            memcpy(prov->ble_mfg_data, config->ble.mfg_data, config->ble.mfg_data_len);
+            prov->ble_mfg_data_len = config->ble.mfg_data_len;
+        }
+    }
+#endif  /* CONFIG_WIFI_SERVICE_PROV_NETWORK_SCHEME_BLE */
+
     if (config->security == ESP_WIFI_SERVICE_PROV_NETWORK_SEC_2) {
         esp_err_t ret = net_prepare_sec2(prov, config);
         if (ret != ESP_OK) {
+#if CONFIG_WIFI_SERVICE_PROV_NETWORK_SCHEME_BLE
+            free(prov->ble_mfg_data);
+#endif  /* CONFIG_WIFI_SERVICE_PROV_NETWORK_SCHEME_BLE */
             free(prov);
             return ret;
         }
@@ -590,6 +750,9 @@ esp_err_t esp_wifi_service_prov_network_create(const esp_wifi_service_prov_netwo
             free(prov->sec2_salt);
             free(prov->sec2_verifier);
         }
+#if CONFIG_WIFI_SERVICE_PROV_NETWORK_SCHEME_BLE
+        free(prov->ble_mfg_data);
+#endif  /* CONFIG_WIFI_SERVICE_PROV_NETWORK_SCHEME_BLE */
         free(prov);
         return ESP_ERR_NO_MEM;
     }
@@ -608,6 +771,9 @@ esp_err_t esp_wifi_service_prov_network_create(const esp_wifi_service_prov_netwo
             free(prov->sec2_salt);
             free(prov->sec2_verifier);
         }
+#if CONFIG_WIFI_SERVICE_PROV_NETWORK_SCHEME_BLE
+        free(prov->ble_mfg_data);
+#endif  /* CONFIG_WIFI_SERVICE_PROV_NETWORK_SCHEME_BLE */
         free(prov);
         return timer_ret;
     }
@@ -627,6 +793,9 @@ esp_err_t esp_wifi_service_prov_network_create(const esp_wifi_service_prov_netwo
             free(prov->sec2_salt);
             free(prov->sec2_verifier);
         }
+#if CONFIG_WIFI_SERVICE_PROV_NETWORK_SCHEME_BLE
+        free(prov->ble_mfg_data);
+#endif  /* CONFIG_WIFI_SERVICE_PROV_NETWORK_SCHEME_BLE */
         free(prov);
         return ret;
     }
@@ -675,6 +844,9 @@ esp_err_t esp_wifi_service_prov_network_destroy(esp_wifi_service_prov_t prov_han
         free(prov->sec2_salt);
         free(prov->sec2_verifier);
     }
+#if CONFIG_WIFI_SERVICE_PROV_NETWORK_SCHEME_BLE
+    free(prov->ble_mfg_data);
+#endif  /* CONFIG_WIFI_SERVICE_PROV_NETWORK_SCHEME_BLE */
     free(prov);
     return ESP_OK;
 }

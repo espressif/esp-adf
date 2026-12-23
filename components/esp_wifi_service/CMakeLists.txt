@@ -9,7 +9,7 @@ set(srcs
 
 set(reqs esp_http_server esp_netif esp_wifi)
 
-set(priv_reqs mbedtls esp_hw_support wpa_supplicant esp_http_client)
+set(priv_reqs mbedtls esp_hw_support wpa_supplicant esp_http_client lwip)
 set(priv_includes "private_inc")
 set(embed_txtfiles)
 set(embed_files)
