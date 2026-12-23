@@ -17,7 +17,7 @@ dependencies:
   espressif/esp_audio_simple_player:
     version: "~1.2"
   espressif/esp_board_manager:
-    version: "*"
+    version: "~1.0.0-beta2"
   joltwallet/littlefs:
     version: "~=1.20.0"
   espressif/mqtt:

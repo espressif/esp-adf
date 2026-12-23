@@ -8,4 +8,4 @@ dependencies:
   esp_playlist:
     version: "*"
     override_path: "../../../"
-  espressif/esp_board_manager: "*"
+  espressif/esp_board_manager: "~1.0.0-beta2"

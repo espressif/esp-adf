@@ -5,7 +5,7 @@ dependencies:
     override_path: "../.."
   espressif/esp_board_manager:
     require: public
-    version: "*"
+    version: "~1.0.0-beta2"
   espressif/cjson:
     require: private
     version: "^1.7.19"

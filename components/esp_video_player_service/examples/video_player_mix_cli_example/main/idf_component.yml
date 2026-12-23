@@ -9,4 +9,4 @@ dependencies:
   espressif/esp_cli_service:
     version: "~1.0.0-beta1"
     override_path: "../../../../esp_cli_service"
-  espressif/esp_board_manager: "~0.7"
+  espressif/esp_board_manager: "~1.0.0-beta2"

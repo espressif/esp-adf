@@ -31,4 +31,4 @@ dependencies:
     override_path: "../../../../esp_audio_capture_service"
   espressif/esp_board_manager:
     require: public
-    version: "~0.7"
+    version: "~1.0.0-beta2"

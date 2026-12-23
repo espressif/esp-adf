@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.0.0-beta3
+
+### Changes
+
+- Update the `esp_board_manager` dependency to `~1.0.0-beta2` in the service and the `audio_capture` example
+
 ## v1.0.0-beta2
 
 ### Bug Fixes

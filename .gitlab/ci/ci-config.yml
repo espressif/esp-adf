@@ -62,7 +62,7 @@ SUPPORT_BOARDS:
       idf_version: ">=5.4,<=${LATEST_IDF_VERSION}"
   - ESP32_P4_FUNCTION_EV:
       chip: "esp32p4"
-      board_name: "esp32_p4_function_ev_board"
+      board_name: "esp32_p4x_function_ev_board"
       idf_version: ">=5.4,<=${LATEST_IDF_VERSION}"
       parallel:
         build_examples: 4

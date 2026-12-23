@@ -2,5 +2,5 @@ dependencies:
   espressif/esp_lite_audio_service:
     version: "*"
     override_path: "../.."
-  espressif/esp_board_manager: "*"
+  espressif/esp_board_manager: "~1.0.0-beta2"
   espressif/esp_extractor: "^1.0"

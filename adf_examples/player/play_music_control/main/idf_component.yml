@@ -2,7 +2,7 @@ dependencies:
   espressif/esp_audio_simple_player:
     version: "~1.2"
   espressif/esp_board_manager:
-    version: "*"
+    version: "~1.0.0-beta2"
   espressif/esp_playlist:
     version: ~1.0.0-beta1
     override_path: ../../../../components/esp_playlist

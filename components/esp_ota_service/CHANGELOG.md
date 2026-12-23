@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.0.0-beta3
+
+### Changes
+
+- Update the `esp_board_manager` dependency to `~1.0.0-beta2` in the `ota_fs` example and the `sdcard_writer` tool
+- Raise the default ESP32-P4 CPU frequency from 360 MHz to 400 MHz in `ota_fs`
+
 ## v1.0.0-beta2
 
 ### Changes

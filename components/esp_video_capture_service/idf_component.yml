@@ -1,4 +1,4 @@
-version: "1.0.0-beta2"
+version: "1.0.0-beta3"
 description: Video capture service with encoding and storage support
 url: https://github.com/espressif/esp-adf/tree/master/components/esp_video_capture_service
 documentation: "https://github.com/espressif/esp-adf/blob/master/components/esp_video_capture_service/README.md"
@@ -20,7 +20,7 @@ dependencies:
     override_path: "../esp_audio_capture_service"
     require: public
   espressif/esp_board_manager:
-    version: "~0.7"
+    version: "~1.0.0-beta2"
     require: public
   espressif/esp_capture:
     require: public

@@ -3,7 +3,7 @@
 # an explicit REQUIRES entry in CMakeLists.txt (see
 # .cursor/rules/esp-board-manager.mdc).
 dependencies:
-  espressif/esp_board_manager: "*"
+  espressif/esp_board_manager: "~1.0.0-beta2"
   espressif/esp_service:
     override_path: "../../../components/esp_service"
   espressif/adf_event_hub:

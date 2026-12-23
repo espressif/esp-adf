@@ -5,4 +5,4 @@ dependencies:
   espressif/esp_button_service:
     version: "~1.0.0-beta1"
     override_path: "../../../"
-  espressif/esp_board_manager: ">=0.6.1"
+  espressif/esp_board_manager: "~1.0.0-beta2"

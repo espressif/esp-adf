@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.0.0-beta3
+
+### Changes
+
+- Update the `esp_board_manager` dependency to `~1.0.0-beta2` in examples that use Board Manager
+- Remove the redundant direct dependency on `esp_boards` from `esp_llm_xiaozhi_agent_app`
+- Rename the `av_record_live_display` overlay to `esp32_p4x_function_ev_board` and update the board selection commands in both READMEs
+
 ## v1.0.0-beta2
 
 ### Bug Fixes

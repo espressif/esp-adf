@@ -18,7 +18,7 @@ dependencies:
   espressif/esp_ota_service:
     version: "*"
     override_path: "../../../../components/esp_ota_service"
-  espressif/esp_board_manager: "*"
+  espressif/esp_board_manager: "~1.0.0-beta2"
   espressif/esp_xiaozhi: "^0.2.0"
   espressif/mcp-c-sdk: "^2.2.0"
   espressif/esp_extractor: "^1.0"
