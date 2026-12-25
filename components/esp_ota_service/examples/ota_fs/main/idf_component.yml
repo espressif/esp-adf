@@ -1,5 +1,5 @@
 dependencies:
-  espressif/esp_board_manager: "*"
+  espressif/esp_board_manager: "~1.0.0-beta2"
   espressif/esp_ota_service:
     override_path: "../../../"
   # USB Host Mass Storage Class driver — consumed by ota_fs_example_usb.c

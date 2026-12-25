@@ -2,7 +2,7 @@ dependencies:
   idf:
     version: ">=5.5.3"
   espressif/esp_board_manager:
-    version: "0.7.3~1"
+    version: "~1.0.0-beta2"
   espressif/esp_cam_sensor:
     version: "2.6.0"
   espressif/esp_video:

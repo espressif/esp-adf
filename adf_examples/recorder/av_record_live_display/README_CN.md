@@ -122,7 +122,7 @@ idf.py bmgr -l
     [2] esp32_lyrat_4_3
     [3] esp32_lyrat_mini_1_1
     [4] esp32_p4_eye
-    [5] esp32_p4_function_ev_board
+    [5] esp32_p4x_function_ev_board
     [6] esp32_s31_function_coreboard_1
     [7] esp32_s31_korvo_1
     [8] esp32_s3_box_3
@@ -141,18 +141,18 @@ idf.py bmgr -l
 idf.py bmgr -b <board_index|board_name>
 ```
 
-例如选择 `esp32_p4_function_ev_board`：
+例如选择 `esp32_p4x_function_ev_board`：
 
 ```bash
 idf.py bmgr -b 5
 # 或
-idf.py bmgr -b esp32_p4_function_ev_board
+idf.py bmgr -b esp32_p4x_function_ev_board
 ```
 
 为获得最佳性能，本工程为部分开发板提供了板级配置覆盖。选择开发板时，请通过 -c 指定 overlay 根目录，Board Manager 将根据开发板名称自动发现并应用对应的 amend 配置：
 
 ```bash
-idf.py bmgr -b esp32_p4_function_ev_board -c board_overlays
+idf.py bmgr -b esp32_p4x_function_ev_board -c board_overlays
 ```
 
 首次执行 `idf.py bmgr` 时，组件会根据本工程 `main/idf_component.yml` 中声明的 `espressif/esp_board_manager` 依赖自动下载，并在 `components/gen_bmgr_codes/` 下生成板级代码。
@@ -470,7 +470,7 @@ I (19590) AV_REC_DISPLAY: Display fps=29.98, frames=514, pts=17400
 
 ### LCD 无实时显示画面
 
-- 确认执行 `idf.py bmgr -b` 时选择的板型包含 `display_lcd`（如 `esp32_s3_korvo_2_3`、`esp32_p4_function_ev_board`）。
+- 确认执行 `idf.py bmgr -b` 时选择的板型包含 `display_lcd`（如 `esp32_s3_korvo_2_3`、`esp32_p4x_function_ev_board`）。
 - 确认开发板的 LCD 屏幕与摄像头可同时正常初始化。
 
 ### 未生成 MP4 文件
@@ -488,7 +488,7 @@ I (19590) AV_REC_DISPLAY: Display fps=29.98, frames=514, pts=17400
 
 - 确认摄像头已正确连接并与所选开发板匹配。
 - 对 `ESP32-S3`，建议使用仓库中已验证的 `esp32_s3_korvo_2_3` 板级配置。
-- 对 `ESP32-P4`，建议使用 `esp32_p4_function_ev_board` 并确保 MIPI 相关硬件连接正常。
+- 对 `ESP32-P4`，建议使用 `esp32_p4x_function_ev_board` 并确保 MIPI 相关硬件连接正常。
 
 ### 文件写入速度偏慢或录像卡顿
 

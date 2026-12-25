@@ -1,7 +1,7 @@
 # Local example component; use the source directory directly in another ESP-IDF project.
 dependencies:
   idf: ">=5.5"
-  espressif/esp_board_manager: "*"
+  espressif/esp_board_manager: "~1.0.0-beta2"
   espressif/esp_efc_codec: "^1.0"
   espressif/esp_extractor: "^1.0"
   espressif/esp_jpeg: "^1.3"

@@ -8,7 +8,7 @@ dependencies:
     version: "~1.0"
   espressif/esp_board_manager:
     require: public
-    version: "~0.7"
+    version: "~1.0.0-beta2"
   esp_cli_service:
     require: public
     override_path: "../../../../esp_cli_service"

@@ -10,7 +10,7 @@ dependencies:
   espressif/esp_video_codec:
     version: "~0.5"
   espressif/esp_board_manager:
-    version: "*"
+    version: "~1.0.0-beta2"
   espressif/gmf_app_utils:
     version: "~1.2"
   espressif/media_lib_sal:

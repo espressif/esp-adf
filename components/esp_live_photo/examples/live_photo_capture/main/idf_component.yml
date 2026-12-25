@@ -3,5 +3,5 @@ description: Live Photo Capture
 dependencies:
   esp_live_photo:
     path: ../../../../esp_live_photo
-  espressif/esp_board_manager: '*'
+  espressif/esp_board_manager: "~1.0.0-beta2"
   espressif/esp_capture: "~1.2"

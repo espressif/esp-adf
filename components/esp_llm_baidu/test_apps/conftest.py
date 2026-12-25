@@ -12,7 +12,7 @@ _PROJECT_DIR = Path(__file__).resolve().parent
 _BOARD_FOR_TARGET = {
     'esp32s3': 'esp32_s3_korvo_2_3',
     'esp32s31': 'esp32_s31_korvo_1',
-    'esp32p4': 'esp32_p4_function_ev_board',
+    'esp32p4': 'esp32_p4x_function_ev_board',
 }
 
 

@@ -122,7 +122,7 @@ Example output:
     [2] esp32_lyrat_4_3
     [3] esp32_lyrat_mini_1_1
     [4] esp32_p4_eye
-    [5] esp32_p4_function_ev_board
+    [5] esp32_p4x_function_ev_board
     [6] esp32_s31_function_coreboard_1
     [7] esp32_s31_korvo_1
     [8] esp32_s3_box_3
@@ -141,18 +141,18 @@ The example output above is based on the board list and ordering from `esp_board
 idf.py bmgr -b <board_index|board_name>
 ```
 
-For example, to select `esp32_p4_function_ev_board`:
+For example, to select `esp32_p4x_function_ev_board`:
 
 ```bash
 idf.py bmgr -b 5
 # or
-idf.py bmgr -b esp32_p4_function_ev_board
+idf.py bmgr -b esp32_p4x_function_ev_board
 ```
 
 For best performance, this example provides board-level configuration overlays for some boards. When selecting a board, pass the overlay root with `-c`. Board Manager will auto-discover and apply the matching amend configuration by board name:
 
 ```bash
-idf.py bmgr -b esp32_p4_function_ev_board -c board_overlays
+idf.py bmgr -b esp32_p4x_function_ev_board -c board_overlays
 ```
 
 On first invocation, `espressif/esp_board_manager` is downloaded from `main/idf_component.yml`, and board code is generated under `components/gen_bmgr_codes/`.
@@ -470,7 +470,7 @@ I (19590) AV_REC_DISPLAY: Display fps=29.98, frames=514, pts=17400
 
 ### No LCD live display
 
-- Make sure the board selected with `idf.py bmgr -b` includes `display_lcd` (for example `esp32_s3_korvo_2_3` or `esp32_p4_function_ev_board`).
+- Make sure the board selected with `idf.py bmgr -b` includes `display_lcd` (for example `esp32_s3_korvo_2_3` or `esp32_p4x_function_ev_board`).
 - Make sure the board LCD and camera can both initialize successfully.
 
 ### No MP4 file generated
@@ -488,7 +488,7 @@ I (19590) AV_REC_DISPLAY: Display fps=29.98, frames=514, pts=17400
 
 - Make sure the camera is connected correctly and matches the selected board.
 - For `ESP32-S3`, use the validated `esp32_s3_korvo_2_3` board configuration when possible.
-- For `ESP32-P4`, use `esp32_p4_function_ev_board` and verify the MIPI hardware connection.
+- For `ESP32-P4`, use `esp32_p4x_function_ev_board` and verify the MIPI hardware connection.
 
 ### Slow file write or recording stutter
 

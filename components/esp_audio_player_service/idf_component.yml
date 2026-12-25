@@ -1,4 +1,4 @@
-version: "1.0.0-beta2"
+version: "1.0.0-beta3"
 description: >-
   Board-aware audio player subclass: attaches DAC lookup to esp_player_service
 url: https://github.com/espressif/esp-adf/tree/master/components/esp_audio_player_service
@@ -29,7 +29,7 @@ dependencies:
     version: "~2.0.0-beta1"
   espressif/esp_board_manager:
     require: public
-    version: "~0.7"
+    version: "~1.0.0-beta2"
   espressif/cjson:
     require: private
     version: "^1.7.19"

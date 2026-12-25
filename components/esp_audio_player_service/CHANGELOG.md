@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.0.0-beta3
+
+### Changes
+
+- Update the `esp_board_manager` dependency to `~1.0.0-beta2` in the service, `audio_player_mcp_example`, `audio_player_mix_cli_example`, and the test app
+
 ## v1.0.0-beta2
 
 ### Changes
