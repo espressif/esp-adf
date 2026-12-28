@@ -41,27 +41,23 @@ static const esp_service_mcp_trans_ops_t http_ops = {
 
 /* ─── HTTP handlers ─── */
 
-static esp_err_t send_cors_headers(httpd_req_t *req, const esp_service_mcp_http_config_t *config)
-{
-    if (!config->enable_cors) {
-        return ESP_OK;
-    }
-    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
-    httpd_resp_set_hdr(req, "Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-    httpd_resp_set_hdr(req, "Access-Control-Allow-Headers", "Content-Type, Authorization");
-    httpd_resp_set_hdr(req, "Access-Control-Max-Age", "86400");
-    return ESP_OK;
-}
-
 static esp_err_t http_options_handler(httpd_req_t *req)
 {
     http_impl_t *http = (http_impl_t *)req->user_ctx;
-    send_cors_headers(req, &http->config);
     if (mcp_httpd_reject_body(req)) {
         return ESP_FAIL;
     }
+    bool allowed = false;
+    char *cors_origin = mcp_httpd_accept_origin(req, http->config.allowed_origins, http->config.enable_cors,
+                                                "Content-Type, Authorization", &allowed);
+    if (!allowed) {
+        httpd_resp_set_status(req, "403 Forbidden");
+        httpd_resp_send(req, NULL, 0);
+        return ESP_OK;
+    }
     httpd_resp_set_status(req, "204 No Content");
     httpd_resp_send(req, NULL, 0);
+    free(cors_origin);
     return ESP_OK;
 }
 
@@ -70,21 +66,25 @@ static esp_err_t http_post_handler(httpd_req_t *req)
     http_impl_t *http = (http_impl_t *)req->user_ctx;
     char *request_buf = NULL;
 
-    /* Set before any response so a browser can read the error statuses too */
-    send_cors_headers(req, &http->config);
+    /* Origin is checked first so an allowed page can read 413, 500, 408 and 400.
+     * The 403 itself waits until the body is drained. */
+    bool allowed = false;
+    char *cors_origin = mcp_httpd_accept_origin(req, http->config.allowed_origins, http->config.enable_cors,
+                                                "Content-Type, Authorization", &allowed);
 
-    /* The size cap is checked first and answered with ESP_FAIL: an error return
-     * makes httpd close the socket, so its purge loop (httpd_req_delete) never
-     * drains content_len bytes of a rejected body with no total deadline. */
+    /* The size cap is answered with ESP_FAIL: an error return makes httpd close
+     * the socket, so its purge loop never drains content_len bytes of a rejected
+     * body with no total deadline. */
     if (req->content_len > http->config.max_request_size) {
         ESP_LOGE(TAG, "Request too large: %zu bytes", (size_t)req->content_len);
         httpd_resp_set_status(req, "413 Payload Too Large");
         httpd_resp_set_hdr(req, "Connection", "close");
         httpd_resp_send(req, NULL, 0);
+        free(cors_origin);
         return ESP_FAIL;
     }
 
-    /* The body is read before the 401/415 decisions so that a rejected
+    /* The body is read before the 403/401/415 decisions so that a rejected
      * request leaves httpd nothing to purge and the body deadline is the only
      * budget on every path. */
     request_buf = malloc(req->content_len + 1);
@@ -93,6 +93,7 @@ static esp_err_t http_post_handler(httpd_req_t *req)
         httpd_resp_set_status(req, "500 Internal Server Error");
         httpd_resp_set_hdr(req, "Connection", "close");
         httpd_resp_send(req, NULL, 0);
+        free(cors_origin);
         return ESP_FAIL;
     }
 
@@ -108,8 +109,17 @@ static esp_err_t http_post_handler(httpd_req_t *req)
             httpd_resp_set_status(req, "400 Bad Request");
         }
         httpd_resp_send(req, NULL, 0);
+        free(cors_origin);
         /* The body is incomplete; returning an error makes httpd close the socket */
         return ESP_FAIL;
+    }
+
+    if (!allowed) {
+        free(request_buf);
+        httpd_resp_set_status(req, "403 Forbidden");
+        httpd_resp_send(req, NULL, 0);
+        free(cors_origin);
+        return ESP_OK;
     }
 
     if (!mcp_httpd_check_bearer(req, http->config.auth_token)) {
@@ -118,6 +128,7 @@ static esp_err_t http_post_handler(httpd_req_t *req)
         httpd_resp_set_hdr(req, "WWW-Authenticate", "Bearer");
         httpd_resp_set_status(req, "401 Unauthorized");
         httpd_resp_send(req, NULL, 0);
+        free(cors_origin);
         return ESP_OK;
     }
 
@@ -129,6 +140,7 @@ static esp_err_t http_post_handler(httpd_req_t *req)
         ESP_LOGW(TAG, "Rejected request: Content-Type is not application/json");
         httpd_resp_set_status(req, "415 Unsupported Media Type");
         httpd_resp_send(req, NULL, 0);
+        free(cors_origin);
         return ESP_OK;
     }
 
@@ -143,6 +155,7 @@ static esp_err_t http_post_handler(httpd_req_t *req)
         ESP_LOGE(TAG, "MCP request handling failed");
         httpd_resp_set_status(req, "500 Internal Server Error");
         httpd_resp_send(req, NULL, 0);
+        free(cors_origin);
         return ESP_OK;
     }
 
@@ -150,6 +163,7 @@ static esp_err_t http_post_handler(httpd_req_t *req)
         /* JSON-RPC notification: accepted, nothing to return */
         httpd_resp_set_status(req, "202 Accepted");
         httpd_resp_send(req, NULL, 0);
+        free(cors_origin);
         return ESP_OK;
     }
 
@@ -158,6 +172,7 @@ static esp_err_t http_post_handler(httpd_req_t *req)
     httpd_resp_set_status(req, "200 OK");
     httpd_resp_send(req, response_str, strlen(response_str));
 
+    free(cors_origin);
     free(response_str);
     ESP_LOGI(TAG, "MCP response sent");
     return ESP_OK;
@@ -256,6 +271,7 @@ static esp_err_t http_destroy(esp_service_mcp_trans_t *transport)
 
     free((char *)http->config.uri_path);
     free((char *)http->config.auth_token);
+    free((char *)http->config.allowed_origins);
     free(http);
     ESP_LOGI(TAG, "HTTP transport destroyed");
     return ESP_OK;
@@ -305,6 +321,17 @@ esp_err_t esp_service_mcp_trans_http_create(const esp_service_mcp_http_config_t 
         }
     } else {
         http->config.auth_token = NULL;
+    }
+    if (http->config.allowed_origins && http->config.allowed_origins[0] != '\0') {
+        http->config.allowed_origins = strdup(http->config.allowed_origins);
+        if (!http->config.allowed_origins) {
+            free((char *)http->config.auth_token);
+            free((char *)http->config.uri_path);
+            free(http);
+            return ESP_ERR_NO_MEM;
+        }
+    } else {
+        http->config.allowed_origins = NULL;
     }
 
     http->running = false;

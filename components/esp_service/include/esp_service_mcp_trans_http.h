@@ -26,18 +26,23 @@ extern "C" {
     .max_uri_handlers = 8,                        \
     .max_open_sockets = 7,                        \
     .enable_cors      = false,                    \
+    .allowed_origins  = NULL,                     \
     .auth_token       = NULL,                     \
 }
 
 /**
  * @brief  HTTP transport configuration
  *
- * @note  Security defaults: CORS is off, so browsers refuse to read responses
- *        from other origins, and requests without `Content-Type: application/json`
- *        are rejected so no-preflight "simple requests" cannot reach the server.
- *        Set auth_token to additionally require `Authorization: Bearer <token>`
- *        on every request; without it any host on the network can invoke tools.
- *        The scheme is matched case-insensitively, the token byte for byte.
+ * @note  Security defaults: a request with no Origin is accepted, and a request
+ *        whose Origin does not match Host is answered 403. Host may be an IP
+ *        address or a name, and allowed_origins can stay NULL. CORS is off.
+ *        Requests without `Content-Type: application/json` are rejected. Set
+ *        allowed_origins only when a browser page is served from another
+ *        origin, or to "*" to accept any Origin. Set enable_cors to echo an
+ *        allowed Origin. A client can forge Origin and Host, so this check is
+ *        not authentication. For a strict deployment set auth_token and require
+ *        `Authorization: Bearer <token>` on every request. The scheme is
+ *        matched case-insensitively, the token byte for byte.
  *
  * @note  A request body must arrive within CONFIG_ESP_MCP_HTTPD_BODY_TIMEOUT_MS
  *        (default 15 s) or the POST is answered 408 and the socket closed;
@@ -59,7 +64,9 @@ typedef struct {
     size_t      stack_size;        /*!< HTTP server task stack size (default: 4096) */
     uint16_t    max_uri_handlers;  /*!< Max URI handlers (default: 8) */
     uint16_t    max_open_sockets;  /*!< Max open sockets (default: 7) */
-    bool        enable_cors;       /*!< Send `Access-Control-Allow-Origin: *` (default: false) */
+    bool        enable_cors;       /*!< Echo an allowed Origin in CORS headers (default: false) */
+    const char *allowed_origins;   /*!< Comma-separated browser Origins, or "*". NULL: Origin must match Host.
+                                    * Copied at create. A request with no Origin is accepted either way */
     const char *auth_token;        /*!< Optional bearer token required on every request; NULL disables auth
                                     * (default: NULL). At most 152 bytes, create() rejects longer with
                                     * ESP_ERR_INVALID_ARG. Copied at create */

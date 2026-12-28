@@ -1,5 +1,16 @@
 # Changelog
 
+## v1.0.0-beta4
+
+### Bugfix
+
+- Rejected MCP HTTP, SSE and WebSocket requests whose browser `Origin` does not match `Host`, and added `allowed_origins`
+- Treated an omitted HTTP or HTTPS port as 80 or 443 when comparing `Origin` with `Host`
+
+### Breaking changes
+
+- `enable_cors` no longer sends `Access-Control-Allow-Origin: *`. HTTP and SSE echo only an allowed `Origin`. A browser `Origin` that does not match `Host`, or is absent from `allowed_origins` when that list is set, is rejected. WebSocket `enable_cors` no longer changes the Origin check
+
 ## v1.0.0-beta3
 
 ### Changes

@@ -75,6 +75,7 @@ extern "C" {
     .max_uri_handlers      = 8,                  \
     .max_open_sockets      = 7,                  \
     .enable_cors           = false,              \
+    .allowed_origins       = NULL,               \
     .max_clients           = 4,                  \
     .keepalive_interval_ms = 25000,              \
     .auth_token            = NULL,               \
@@ -83,13 +84,18 @@ extern "C" {
 /**
  * @brief  SSE transport configuration
  *
- * @note  Security defaults: CORS is off, POSTs without
- *        `Content-Type: application/json` are rejected, a POST is only
- *        executed when its sessionId belongs to a live SSE channel, and
- *        session IDs are 128-bit random values. Set auth_token to
- *        additionally require `Authorization: Bearer <token>` on both the
- *        GET (subscribe) and POST (message) endpoints. The scheme is matched
- *        case-insensitively, the token byte for byte.
+ * @note  Security defaults: a request with no Origin is accepted, and a request
+ *        whose Origin does not match Host is answered 403. Host may be an IP
+ *        address or a name, and allowed_origins can stay NULL. CORS is off,
+ *        POSTs without `Content-Type: application/json` are rejected, a POST
+ *        is only executed when its sessionId belongs to a live SSE channel,
+ *        and session IDs are 128-bit random values. Set allowed_origins only
+ *        when a browser page is served from another origin, or to "*". Set
+ *        enable_cors to echo an allowed Origin. A client can forge Origin and
+ *        Host, so this check is not authentication. For a strict deployment
+ *        set auth_token and require `Authorization: Bearer <token>` on both
+ *        the GET and POST endpoints. The scheme is matched case-insensitively,
+ *        the token byte for byte.
  *
  * @note  A POST body must arrive within CONFIG_ESP_MCP_HTTPD_BODY_TIMEOUT_MS
  *        (default 15 s) or the request is answered 408 and the socket closed.
@@ -105,7 +111,9 @@ typedef struct {
     size_t      keepalive_stack_size;   /*!< Keepalive task stack size in bytes (default: 4096) */
     uint16_t    max_uri_handlers;       /*!< Max registered URI handlers (default: 8) */
     uint16_t    max_open_sockets;       /*!< Max open sockets (default: 7) */
-    bool        enable_cors;            /*!< Send `Access-Control-Allow-Origin: *` (default: false) */
+    bool        enable_cors;            /*!< Echo an allowed Origin in CORS headers (default: false) */
+    const char *allowed_origins;        /*!< Comma-separated browser Origins, or "*". NULL: Origin must match Host.
+                                         * Copied at create. A request with no Origin is accepted either way */
     uint8_t     max_clients;            /*!< Max concurrent SSE sessions (default: 4) */
     uint32_t    keepalive_interval_ms;  /*!< Keepalive comment interval ms (default: 25000) */
     const char *auth_token;             /*!< Optional bearer token required on every request; NULL disables auth

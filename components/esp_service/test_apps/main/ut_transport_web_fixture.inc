@@ -64,6 +64,8 @@ static ssize_t stub_recv(int fd, void *buf, size_t len, int flags);
 /* ─── Scripted esp_http_server stub ─── */
 
 #define STUB_MAX_HDRS      8
+#define STUB_MAX_RESP_HDRS 12
+#define STUB_RESP_HDR_LEN  192
 #define STUB_MAX_CHUNKS    16
 #define STUB_RECV_TIMEOUT  (-1)  /* chunk length meaning "deliver a timeout" */
 #define STUB_RECV_CLOSED   (-2)  /* chunk length meaning "peer closed" */
@@ -101,6 +103,9 @@ typedef struct {
     size_t           last_frame_len;
     char             last_frame[256];
     char             status[64];   /* last httpd_resp_set_status() */
+    char             resp_names[STUB_MAX_RESP_HDRS][48];
+    char             resp_values[STUB_MAX_RESP_HDRS][STUB_RESP_HDR_LEN];
+    int              resp_hdr_count;
     int              sends;        /* httpd_resp_send() calls */
     int              chunks_sent;  /* httpd_resp_send_chunk() calls with data */
     char             first_chunk[256];
@@ -173,6 +178,16 @@ static void stub_hdr(stub_req_t *s, const char *name, const char *value)
 static void stub_chunk(stub_req_t *s, int len)
 {
     s->chunks[s->chunk_count++] = len;
+}
+
+static const char *stub_resp_hdr(const stub_req_t *s, const char *name)
+{
+    for (int i = 0; i < s->resp_hdr_count; i++) {
+        if (strcasecmp(s->resp_names[i], name) == 0) {
+            return s->resp_values[i];
+        }
+    }
+    return NULL;
 }
 
 /* recv() as seen by ws_recv_bounded(): the scripted chunks of the request
@@ -389,8 +404,8 @@ static void section_t2_upgrade_check(void)
     stub_req_reset(&s, &req, HTTP_GET, 0);
     stub_hdr(&s, "Authorization", "Bearer secret");
     stub_hdr(&s, "Host", "device.local:8081");
-    stub_hdr(&s, "Origin", "HTTP://DEVICE.LOCAL:8081/");
-    EXPECT(ws_check_upgrade(ws, &req) == ESP_OK, "same-origin is case-insensitive and tolerates a trailing slash");
+    stub_hdr(&s, "Origin", "HTTP://DEVICE.LOCAL:8081");
+    EXPECT(ws_check_upgrade(ws, &req) == ESP_OK, "same-origin is case-insensitive");
 
     stub_req_reset(&s, &req, HTTP_GET, 0);
     stub_hdr(&s, "Authorization", "Bearer secret");
@@ -398,7 +413,7 @@ static void section_t2_upgrade_check(void)
     stub_hdr(&s, "Origin", "http://evil.example");
     EXPECT(ws_check_upgrade(ws, &req) == ESP_ERR_NOT_ALLOWED, "cross-origin rejected");
 
-    /* B-06: an Origin that does not fit the 128-byte buffer is not "absent" */
+    /* A long Origin is read in full and still has to match Host */
     char long_origin[200];
     memset(long_origin, 'a', sizeof(long_origin) - 1);
     long_origin[sizeof(long_origin) - 1] = '\0';
@@ -407,7 +422,7 @@ static void section_t2_upgrade_check(void)
     stub_hdr(&s, "Authorization", "Bearer secret");
     stub_hdr(&s, "Host", "device.local:8081");
     stub_hdr(&s, "Origin", long_origin);
-    EXPECT(ws_check_upgrade(ws, &req) == ESP_ERR_NOT_ALLOWED, "truncated (199-byte) Origin rejected");
+    EXPECT(ws_check_upgrade(ws, &req) == ESP_ERR_NOT_ALLOWED, "199-byte Origin that does not match Host rejected");
 
     char origin_128[129];
     memset(origin_128, 'b', 128);
@@ -417,7 +432,7 @@ static void section_t2_upgrade_check(void)
     stub_hdr(&s, "Authorization", "Bearer secret");
     stub_hdr(&s, "Host", "device.local:8081");
     stub_hdr(&s, "Origin", origin_128);
-    EXPECT(ws_check_upgrade(ws, &req) == ESP_ERR_NOT_ALLOWED, "exactly-128-byte Origin rejected");
+    EXPECT(ws_check_upgrade(ws, &req) == ESP_ERR_NOT_ALLOWED, "128-byte Origin that does not match Host rejected");
 
     /* Host missing while Origin is present: nothing to compare against */
     stub_req_reset(&s, &req, HTTP_GET, 0);
@@ -425,13 +440,13 @@ static void section_t2_upgrade_check(void)
     stub_hdr(&s, "Origin", "http://device.local:8081");
     EXPECT(ws_check_upgrade(ws, &req) == ESP_ERR_NOT_ALLOWED, "Origin without Host rejected");
 
-    /* enable_cors: any Origin accepted, bearer still enforced */
+    /* enable_cors does not widen the Origin check; the bearer is still required */
     ws_impl_t *ws_cors = make_ws("secret", true);
     stub_req_reset(&s, &req, HTTP_GET, 0);
     stub_hdr(&s, "Authorization", "Bearer secret");
     stub_hdr(&s, "Host", "device.local:8081");
     stub_hdr(&s, "Origin", "http://evil.example");
-    EXPECT(ws_check_upgrade(ws_cors, &req) == ESP_OK, "enable_cors accepts cross-origin");
+    EXPECT(ws_check_upgrade(ws_cors, &req) == ESP_ERR_NOT_ALLOWED, "enable_cors still rejects cross-origin");
     stub_req_reset(&s, &req, HTTP_GET, 0);
     stub_hdr(&s, "Origin", "http://evil.example");
     EXPECT(ws_check_upgrade(ws_cors, &req) == ESP_ERR_INVALID_STATE, "enable_cors still requires the bearer");
@@ -1205,6 +1220,47 @@ static void section_t7_reject_order(void)
            "SSE dribble without bearer: 408 + ESP_FAIL");
     EXPECT(s.conn_close && s.recv_calls == 2, "SSE dribble: closed at the deadline");
 
+    /* A browser Origin must match Host. The body is drained first, and the
+     * request is not dispatched. No Origin keeps the native-client path. */
+    stub_req_reset(&s, &req, HTTP_POST, strlen(rpc));
+    req.user_ctx = http;
+    stub_hdr(&s, "Authorization", "Bearer secret");
+    stub_hdr(&s, "Content-Type", "application/json");
+    stub_hdr(&s, "Host", "192.168.1.10:8080");
+    stub_hdr(&s, "Origin", "http://evil.example");
+    stub_chunk(&s, (int)strlen(rpc));
+    EXPECT(http_post_handler(&req) == ESP_OK && strncmp(s.status, "403", 3) == 0, "HTTP foreign Origin: 403");
+    EXPECT(s.recv_calls == 1 && s_dispatch_calls == 0, "HTTP foreign Origin: body drained, not dispatched");
+
+    stub_req_reset(&s, &req, HTTP_OPTIONS, 0);
+    req.user_ctx = http;
+    stub_hdr(&s, "Host", "192.168.1.10:8080");
+    stub_hdr(&s, "Origin", "http://evil.example");
+    EXPECT(http_options_handler(&req) == ESP_OK && strncmp(s.status, "403", 3) == 0,
+           "HTTP preflight with a foreign Origin: 403");
+
+    stub_req_reset(&s, &req, HTTP_POST, strlen(rpc));
+    req.user_ctx = sse;
+    s.query = query;
+    stub_hdr(&s, "Authorization", "Bearer secret");
+    stub_hdr(&s, "Content-Type", "application/json");
+    stub_hdr(&s, "Host", "192.168.1.10:8080");
+    stub_hdr(&s, "Origin", "http://evil.example");
+    stub_chunk(&s, (int)strlen(rpc));
+    EXPECT(handle_messages_post(&req) == ESP_OK && strncmp(s.status, "403", 3) == 0, "SSE foreign Origin: 403");
+    EXPECT(s.recv_calls == 1 && s_dispatch_calls == 0, "SSE foreign Origin: body drained, not dispatched");
+
+    stub_req_reset(&s, &req, HTTP_POST, strlen(rpc));
+    req.user_ctx = http;
+    stub_hdr(&s, "Authorization", "Bearer secret");
+    stub_hdr(&s, "Content-Type", "application/json");
+    stub_hdr(&s, "Host", "192.168.1.10:8080");
+    stub_hdr(&s, "Origin", "http://192.168.1.10:8080");
+    stub_chunk(&s, (int)strlen(rpc));
+    EXPECT(http_post_handler(&req) == ESP_OK && strncmp(s.status, "200", 3) == 0,
+           "HTTP Origin matching Host: 200");
+    EXPECT(s_dispatch_calls == 1, "HTTP Origin matching Host dispatched");
+
     /* the accepted path is unchanged */
     stub_req_reset(&s, &req, HTTP_POST, strlen(rpc));
     req.user_ctx = http;
@@ -1212,7 +1268,7 @@ static void section_t7_reject_order(void)
     stub_hdr(&s, "Content-Type", "application/json");
     stub_chunk(&s, (int)strlen(rpc));
     EXPECT(http_post_handler(&req) == ESP_OK && strncmp(s.status, "200", 3) == 0, "HTTP valid request: 200");
-    EXPECT(s_dispatch_calls == 1 && strlen(s_last_request) == strlen(rpc), "HTTP valid request dispatched whole");
+    EXPECT(s_dispatch_calls == 2 && strlen(s_last_request) == strlen(rpc), "HTTP valid request dispatched whole");
 
     stub_req_reset(&s, &req, HTTP_POST, strlen(rpc));
     req.user_ctx = sse;
@@ -1221,10 +1277,158 @@ static void section_t7_reject_order(void)
     stub_hdr(&s, "Content-Type", "application/json");
     stub_chunk(&s, (int)strlen(rpc));
     EXPECT(handle_messages_post(&req) == ESP_OK && strncmp(s.status, "202", 3) == 0, "SSE valid request: 202");
-    EXPECT(s_dispatch_calls == 2 && sa.chunks_sent == 1, "SSE valid request dispatched and pushed");
+    EXPECT(s_dispatch_calls == 3 && sa.chunks_sent == 1, "SSE valid request dispatched and pushed");
 
     esp_service_mcp_trans_destroy(&http->base);
     destroy_sse(sse);
+    TEST_END();
+}
+
+static http_impl_t *make_http_origin(const char *token, bool enable_cors, const char *allowed_origins)
+{
+    esp_service_mcp_http_config_t cfg = ESP_SERVICE_MCP_HTTP_CONFIG_DEFAULT();
+    cfg.auth_token = token;
+    cfg.enable_cors = enable_cors;
+    cfg.allowed_origins = allowed_origins;
+    esp_service_mcp_trans_t *t = NULL;
+    if (esp_service_mcp_trans_http_create(&cfg, &t) != ESP_OK) {
+        return NULL;
+    }
+    esp_service_mcp_trans_set_request_handler(t, count_dispatch, NULL);
+    return (http_impl_t *)t;
+}
+
+static sse_impl_t *make_sse_origin(const char *token, bool enable_cors, const char *allowed_origins)
+{
+    esp_service_mcp_sse_config_t cfg = ESP_SERVICE_MCP_SSE_CONFIG_DEFAULT();
+    cfg.auth_token = token;
+    cfg.enable_cors = enable_cors;
+    cfg.allowed_origins = allowed_origins;
+    esp_service_mcp_trans_t *t = NULL;
+    if (esp_service_mcp_trans_sse_create(&cfg, &t) != ESP_OK) {
+        return NULL;
+    }
+    esp_service_mcp_trans_set_request_handler(t, count_dispatch, NULL);
+    sse_impl_t *sse = (sse_impl_t *)t;
+    sse->running = true;
+    return sse;
+}
+
+static void post_origin(http_impl_t *http, stub_req_t *s, httpd_req_t *req, const char *body, const char *host,
+                        const char *origin)
+{
+    stub_req_reset(s, req, HTTP_POST, strlen(body));
+    req->user_ctx = http;
+    stub_hdr(s, "Authorization", "Bearer secret");
+    stub_hdr(s, "Content-Type", "application/json");
+    if (host) {
+        stub_hdr(s, "Host", host);
+    }
+    if (origin) {
+        stub_hdr(s, "Origin", origin);
+    }
+    stub_chunk(s, (int)strlen(body));
+}
+
+static void section_t7b_origin_list(void)
+{
+    TEST_BEGIN("T7b Origin allow list, IPv6, and CORS headers on early errors");
+    const char *rpc = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}";
+    stub_req_t s;
+    httpd_req_t req;
+    const char *acao;
+    const char *vary;
+
+    http_impl_t *listed = make_http_origin("secret", true, "http://app.example, http://other.example");
+    EXPECT(listed != NULL, "allow-list transport created");
+    if (!listed) {
+        TEST_END();
+        return;
+    }
+    post_origin(listed, &s, &req, rpc, "192.168.1.10:8080", "HTTP://APP.EXAMPLE");
+    EXPECT(http_post_handler(&req) == ESP_OK && strncmp(s.status, "200", 3) == 0,
+           "allow list accepts a listed Origin, ignoring case and spaces");
+    acao = stub_resp_hdr(&s, "Access-Control-Allow-Origin");
+    vary = stub_resp_hdr(&s, "Vary");
+    EXPECT(acao && strcmp(acao, "HTTP://APP.EXAMPLE") == 0, "enable_cors echoes the allowed Origin");
+    EXPECT(vary && strcmp(vary, "Origin") == 0, "enable_cors sets Vary: Origin");
+
+    post_origin(listed, &s, &req, rpc, "192.168.1.10:8080", "http://192.168.1.10:8080");
+    EXPECT(http_post_handler(&req) == ESP_OK && strncmp(s.status, "403", 3) == 0,
+           "allow list replaces the same-origin Host match");
+    EXPECT(stub_resp_hdr(&s, "Access-Control-Allow-Origin") == NULL, "rejected Origin is not echoed");
+    esp_service_mcp_trans_destroy(&listed->base);
+
+    http_impl_t *any = make_http_origin("secret", true, "*");
+    EXPECT(any != NULL, "wildcard transport created");
+    if (any) {
+        post_origin(any, &s, &req, rpc, "192.168.1.10:8080", "http://evil.example");
+        EXPECT(http_post_handler(&req) == ESP_OK && strncmp(s.status, "200", 3) == 0,
+               "allowed_origins * accepts any Origin");
+        acao = stub_resp_hdr(&s, "Access-Control-Allow-Origin");
+        EXPECT(acao && strcmp(acao, "http://evil.example") == 0, "wildcard CORS still echoes the request Origin");
+        esp_service_mcp_trans_destroy(&any->base);
+    }
+
+    http_impl_t *same = make_http_origin("secret", true, NULL);
+    EXPECT(same != NULL, "same-origin transport created");
+    if (same) {
+        post_origin(same, &s, &req, rpc, "[::1]:8080", "http://[::1]:8080");
+        EXPECT(http_post_handler(&req) == ESP_OK && strncmp(s.status, "200", 3) == 0,
+               "bracketed IPv6 Origin matching Host is accepted");
+        post_origin(same, &s, &req, rpc, "192.168.1.10:8080", "http://192.168.1.10:9090");
+        EXPECT(http_post_handler(&req) == ESP_OK && strncmp(s.status, "403", 3) == 0,
+               "Origin port must match Host");
+        post_origin(same, &s, &req, rpc, "device.local:80", "http://device.local");
+        EXPECT(http_post_handler(&req) == ESP_OK && strncmp(s.status, "200", 3) == 0,
+               "omitted HTTP port matches Host :80");
+        post_origin(same, &s, &req, rpc, "device.local", "https://device.local:443");
+        EXPECT(http_post_handler(&req) == ESP_OK && strncmp(s.status, "200", 3) == 0,
+               "omitted HTTPS port matches Host without :443");
+        post_origin(same, &s, &req, rpc, "device.local:443", "http://device.local");
+        EXPECT(http_post_handler(&req) == ESP_OK && strncmp(s.status, "403", 3) == 0,
+               "HTTP Origin does not match an HTTPS default port");
+        post_origin(same, &s, &req, rpc, "192.168.1.1", "http://192.168.1.1[x]");
+        EXPECT(http_post_handler(&req) == ESP_OK && strncmp(s.status, "403", 3) == 0,
+               "Origin with trailing bracket junk is rejected");
+
+        stub_req_reset(&s, &req, HTTP_POST, same->config.max_request_size + 1);
+        req.user_ctx = same;
+        stub_hdr(&s, "Host", "192.168.1.10:8080");
+        stub_hdr(&s, "Origin", "http://192.168.1.10:8080");
+        EXPECT(http_post_handler(&req) == ESP_FAIL && strncmp(s.status, "413", 3) == 0,
+               "allowed Origin still answers 413");
+        acao = stub_resp_hdr(&s, "Access-Control-Allow-Origin");
+        EXPECT(acao && strcmp(acao, "http://192.168.1.10:8080") == 0, "413 keeps CORS for an allowed Origin");
+
+        stub_req_reset(&s, &req, HTTP_POST, 10);
+        req.user_ctx = same;
+        stub_hdr(&s, "Host", "192.168.1.10:8080");
+        stub_hdr(&s, "Origin", "http://192.168.1.10:8080");
+        for (int i = 0; i < 10; i++) {
+            stub_chunk(&s, STUB_RECV_SLOW);
+        }
+        EXPECT(http_post_handler(&req) == ESP_FAIL && strncmp(s.status, "408", 3) == 0,
+               "allowed Origin still answers 408");
+        acao = stub_resp_hdr(&s, "Access-Control-Allow-Origin");
+        EXPECT(acao && strcmp(acao, "http://192.168.1.10:8080") == 0, "408 keeps CORS for an allowed Origin");
+        esp_service_mcp_trans_destroy(&same->base);
+    }
+
+    sse_impl_t *sse = make_sse_origin("secret", true, NULL);
+    EXPECT(sse != NULL, "SSE same-origin transport created");
+    if (sse) {
+        stub_req_reset(&s, &req, HTTP_POST, sse->config.max_request_size + 1);
+        req.user_ctx = sse;
+        stub_hdr(&s, "Host", "192.168.1.10:8080");
+        stub_hdr(&s, "Origin", "http://192.168.1.10:8080");
+        EXPECT(handle_messages_post(&req) == ESP_FAIL && strncmp(s.status, "413", 3) == 0,
+               "SSE allowed Origin still answers 413");
+        acao = stub_resp_hdr(&s, "Access-Control-Allow-Origin");
+        EXPECT(acao && strcmp(acao, "http://192.168.1.10:8080") == 0, "SSE 413 keeps CORS for an allowed Origin");
+        destroy_sse(sse);
+    }
+
     TEST_END();
 }
 
@@ -1412,6 +1616,18 @@ int httpd_req_recv(httpd_req_t *r, char *buf, size_t buf_len)
     return len;
 }
 
+/* Absent header and empty value both report length 0, as esp_http_server does. */
+size_t httpd_req_get_hdr_value_len(httpd_req_t *r, const char *field)
+{
+    stub_req_t *s = (stub_req_t *)r->aux;
+    for (int i = 0; i < s->hdr_count; i++) {
+        if (strcasecmp(s->hdrs[i].name, field) == 0) {
+            return strlen(s->hdrs[i].value);
+        }
+    }
+    return 0;
+}
+
 /* Reproduces the real contract: ESP_ERR_NOT_FOUND when absent, the value
  * truncated plus ESP_ERR_HTTPD_RESULT_TRUNC when it does not fit. */
 esp_err_t httpd_req_get_hdr_value_str(httpd_req_t *r, const char *field, char *val, size_t val_size)
@@ -1434,8 +1650,14 @@ esp_err_t httpd_req_get_hdr_value_str(httpd_req_t *r, const char *field, char *v
 
 esp_err_t httpd_resp_set_hdr(httpd_req_t *r, const char *field, const char *value)
 {
+    stub_req_t *s = (stub_req_t *)r->aux;
     if (strcasecmp(field, "Connection") == 0 && strcasecmp(value, "close") == 0) {
-        ((stub_req_t *)r->aux)->conn_close = true;
+        s->conn_close = true;
+    }
+    if (s->resp_hdr_count < STUB_MAX_RESP_HDRS) {
+        snprintf(s->resp_names[s->resp_hdr_count], sizeof(s->resp_names[0]), "%s", field);
+        snprintf(s->resp_values[s->resp_hdr_count], sizeof(s->resp_values[0]), "%s", value ? value : "");
+        s->resp_hdr_count++;
     }
     return ESP_OK;
 }

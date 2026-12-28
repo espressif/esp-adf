@@ -184,6 +184,7 @@ static void http_transport_smoke_body(void)
     http_cfg.port = 8080;
     http_cfg.uri_path = "/mcp";
     http_cfg.enable_cors = true;
+    /* Default Origin check: no Origin, or Origin matching Host. */
     if (CONFIG_ESP_SVC_TEST_MCP_AUTH_TOKEN[0] != '\0') {
         http_cfg.auth_token = CONFIG_ESP_SVC_TEST_MCP_AUTH_TOKEN;
     }

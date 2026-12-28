@@ -18,8 +18,9 @@ python3 scripts/test_mcp.py uart <serial-port> [baud]
 | UART | `pyserial` | 115200 baud |
 
 Set `MCP_AUTH_TOKEN` to the device token to enable bearer checks. HTTP expects
-CORS on by default; WebSocket expects it off. Set `MCP_CORS` to `0` or `1`
-to match the firmware. For HTTP, `MCP_SKIP_408=1` skips the slow-body check.
+`enable_cors` on by default. Set `MCP_CORS` to `0` or `1` to match the
+firmware. WebSocket ignores `enable_cors`. For HTTP, `MCP_SKIP_408=1` skips
+the slow-body check.
 
 On ESP32-S3 UART0, the default TX/RX pins are GPIO43/GPIO44. Cross TX/RX and
 share GND if using an external adapter, or set the test pins in menuconfig.

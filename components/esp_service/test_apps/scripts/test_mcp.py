@@ -36,7 +36,6 @@ except ImportError:
 AUTH_TOKEN = os.environ.get('MCP_AUTH_TOKEN', '')
 AUTH_HEADERS = {'Authorization': 'Bearer ' + AUTH_TOKEN} if AUTH_TOKEN else {}
 HTTP_CORS_ENABLED = os.environ.get('MCP_CORS', '1') != '0'
-WS_CORS_ENABLED = os.environ.get('MCP_CORS', '0') != '0'
 
 
 def report_suite(results):
@@ -199,15 +198,36 @@ def check_transport_rules(mcp_url, host, port):
 
     r = requests.options(mcp_url, headers={'Origin': 'http://example.com',
                                            'Access-Control-Request-Method': 'POST'}, timeout=5)
-    check(r.status_code == 204, 'OPTIONS preflight -> 204', f'got {r.status_code}')
+    check(r.status_code == 403, 'OPTIONS with a foreign Origin -> 403', f'got {r.status_code}')
+    check(r.headers.get('Access-Control-Allow-Origin') is None,
+          'foreign Origin is not echoed', repr(r.headers.get('Access-Control-Allow-Origin')))
+
+    same_origin = f'http://{host}:{port}'
+    r = requests.options(mcp_url, headers={'Origin': same_origin,
+                                           'Access-Control-Request-Method': 'POST'}, timeout=5)
+    check(r.status_code == 204, 'OPTIONS with Origin matching Host -> 204', f'got {r.status_code}')
     acao = r.headers.get('Access-Control-Allow-Origin')
     if HTTP_CORS_ENABLED:
-        check(acao == '*', 'CORS enabled: Access-Control-Allow-Origin: *', repr(acao))
-        r = requests.post(mcp_url, data=body, headers={'Origin': 'http://example.com', **AUTH_HEADERS}, timeout=5)
-        check(r.status_code == 415 and r.headers.get('Access-Control-Allow-Origin') == '*',
+        check(acao == same_origin, 'CORS enabled: ACAO echoes the allowed Origin', repr(acao))
+        check(acao != '*', 'CORS enabled: ACAO is not *', repr(acao))
+        r = requests.post(mcp_url, data=body,
+                          headers={'Origin': same_origin, 'Content-Type': 'text/plain', **AUTH_HEADERS}, timeout=5)
+        check(r.status_code == 415 and r.headers.get('Access-Control-Allow-Origin') == same_origin,
               'CORS headers present on a 415 rejection', f'{r.status_code} {dict(r.headers)}')
     else:
         check(acao is None, 'CORS disabled: no Access-Control-Allow-Origin', repr(acao))
+
+    r = requests.post(mcp_url, data=body,
+                      headers={'Origin': 'http://example.com', **json_hdr}, timeout=5)
+    check(r.status_code == 403, 'POST with a foreign Origin -> 403', f'got {r.status_code}')
+
+    r = requests.post(mcp_url, data=body, headers={'Origin': same_origin, **json_hdr}, timeout=5)
+    check(r.status_code == 200, 'POST with Origin matching Host -> 200', f'got {r.status_code}')
+
+    # Host is whatever the client sent. A name is enough; it does not have to be an IP.
+    r = requests.post(mcp_url, data=body,
+                      headers={'Host': 'device.local', 'Origin': 'http://device.local', **json_hdr}, timeout=5)
+    check(r.status_code == 200, 'POST with Origin matching a Host name -> 200', f'got {r.status_code}')
 
     if os.environ.get('MCP_SKIP_408') == '1':
         print('  [SKIP] MCP_SKIP_408=1: slow-body timeout check skipped')
@@ -498,6 +518,19 @@ def run_sse(host, port):
                  lambda: requests.get(f'{sess.base}/mcp/sse', stream=True, timeout=15).status_code == 401)
     else:
         print('  [SKIP] MCP_AUTH_TOKEN not set: 401 checks skipped')
+
+    def sse_foreign_origin_rejected() -> bool:
+        r = requests.get(f'{sess.base}/mcp/sse', headers={'Origin': 'http://example.com', **AUTH_HEADERS},
+                         stream=True, timeout=15)
+        ok = r.status_code == 403
+        r.close()
+        if not ok:
+            print(f'    expected HTTP 403, got {r.status_code}')
+        return ok
+
+    run_case('GET /mcp/sse with a foreign Origin -> 403', sse_foreign_origin_rejected)
+    expect_status('POST with a foreign Origin -> 403', 403, url=sess._post_url, data=body,
+                  headers={'Origin': 'http://example.com', **json_hdr})
     expect_status('POST without sessionId -> 400', 400, url=messages_url, data=body, headers=json_hdr)
     expect_status('POST with unknown sessionId -> 404', 404,
                   url=f'{messages_url}?sessionId=00000000000000000000000000000000', data=body, headers=json_hdr)
@@ -643,18 +676,11 @@ async def ws_test_upgrade_rules(ws_url):
         print('  [SKIP] MCP_AUTH_TOKEN not set: 401 checks skipped')
 
     status = await _upgrade_status(ws_url, AUTH_HEADERS, origin='http://evil.example')
-    if WS_CORS_ENABLED:
-        if status == 101:
-            print('  [PASS] CORS enabled: cross-origin upgrade accepted')
-        else:
-            print(f'  [FAIL] CORS enabled: cross-origin upgrade -> {status}, expected 101')
-            ok = False
+    if status == 403:
+        print('  [PASS] cross-origin upgrade -> 403')
     else:
-        if status == 403:
-            print('  [PASS] CORS disabled: cross-origin upgrade -> 403')
-        else:
-            print(f'  [FAIL] CORS disabled: cross-origin upgrade -> {status}, expected 403')
-            ok = False
+        print(f'  [FAIL] cross-origin upgrade -> {status}, expected 403')
+        ok = False
 
     host = ws_url.split('://', 1)[1].split('/', 1)[0]
     status = await _upgrade_status(ws_url, AUTH_HEADERS, origin='http://' + host)

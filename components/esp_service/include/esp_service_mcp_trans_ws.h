@@ -26,6 +26,7 @@ extern "C" {
     .max_uri_handlers = 8,                      \
     .max_open_sockets = 7,                      \
     .enable_cors      = false,                  \
+    .allowed_origins  = NULL,                   \
     .max_clients      = 4,                      \
     .auth_token       = NULL,                   \
 }
@@ -33,26 +34,23 @@ extern "C" {
 /**
  * @brief  WebSocket transport configuration
  *
- * @note  Security defaults: with enable_cors = false an upgrade request that
- *        carries an Origin header must match the Host header, which blocks
- *        cross-site WebSocket hijacking from other web pages; non-browser
- *        clients (no Origin) are always accepted, an Origin that cannot be
- *        read (longer than 127 bytes) is rejected. The Origin check only
- *        defends against browsers: it does not stop a non-browser client on
- *        the network, and an attacker who controls DNS for a name the device
- *        is reached by can make a browser's Origin match the Host header
- *        (DNS rebinding). Set auth_token to require
- *        `Authorization: Bearer <token>` on the upgrade request whenever the
- *        network is not trusted; the scheme is matched case-insensitively,
- *        the token byte for byte.
+ * @note  Security defaults: an upgrade with no Origin is accepted, and an
+ *        upgrade whose Origin does not match Host is rejected with 403. Host
+ *        may be an IP address or a name, and allowed_origins can stay NULL.
+ *        Set allowed_origins only when a browser page is served from another
+ *        origin, or to "*" to accept any Origin. enable_cors does not widen
+ *        this check. An Origin that cannot be read is rejected. A client can
+ *        forge Origin and Host, so this check is not authentication. For a
+ *        strict deployment set auth_token and require
+ *        `Authorization: Bearer <token>` on the upgrade request. The scheme
+ *        is matched case-insensitively, the token byte for byte.
  *
  * @note  esp_http_server answers the upgrade without invoking the URI handler,
  *        so these checks run from the handshake callbacks, which
  *        CONFIG_ESP_MCP_TRANSPORT_WS selects (CONFIG_HTTPD_WS_PRE_HANDSHAKE_CB_SUPPORT
  *        rejects with 401/403 before the 101, CONFIG_HTTPD_WS_POST_HANDSHAKE_CB_SUPPORT
  *        registers the client for broadcast). If both are disabled, start fails
- *        with ESP_ERR_NOT_SUPPORTED when auth_token is set or enable_cors is false,
- *        instead of accepting every upgrade unchecked.
+ *        with ESP_ERR_NOT_SUPPORTED, instead of accepting every upgrade unchecked.
  *
  * @note  Only TEXT frames are dispatched; BINARY, CONTINUE and PONG frames
  *        are read and dropped, fragmented messages are not reassembled. PING
@@ -82,7 +80,9 @@ typedef struct {
     size_t      stack_size;        /*!< HTTP server task stack size (default: 4096) */
     uint16_t    max_uri_handlers;  /*!< Max URI handlers (default: 8) */
     uint16_t    max_open_sockets;  /*!< Max open sockets (default: 7) */
-    bool        enable_cors;       /*!< Accept upgrades from any Origin (default: false = same-origin only) */
+    bool        enable_cors;       /*!< Unused by the Origin check. Kept so existing configs still compile */
+    const char *allowed_origins;   /*!< Comma-separated browser Origins, or "*". NULL: Origin must match Host.
+                                    * Copied at create. An upgrade with no Origin is accepted either way */
     uint8_t     max_clients;       /*!< Max concurrent WebSocket clients (default: 4) */
     const char *auth_token;        /*!< Optional bearer token required on the upgrade request; NULL disables auth
                                     * (default: NULL). At most 152 bytes, create() rejects longer with
