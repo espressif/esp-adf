@@ -148,14 +148,21 @@ static int gfh_bind(esp_cf_t *font, const uint8_t *file, size_t len)
     esp_cf_free(font, scratch);
     scratch = NULL;
 
-    index = esp_cf_malloc(font, index_n);
-    if (!index || !esp_cf_read(font, hdr.index_off, index, index_n) ||
-        esp_cf_index_load(font, index, hdr.count, hdr.data_off, len,
-                          (int)hdr.px, entry) != 0) {
-        goto fail;
+    if (font->direct_index) {
+        if (esp_cf_index_bind_direct(font, hdr.index_off, hdr.count,
+                                     hdr.data_off, len, (int)hdr.px, entry) != 0) {
+            goto fail;
+        }
+    } else {
+        index = esp_cf_malloc(font, index_n);
+        if (!index || !esp_cf_read(font, hdr.index_off, index, index_n) ||
+            esp_cf_index_load(font, index, hdr.count, hdr.data_off, len,
+                              (int)hdr.px, entry) != 0) {
+            goto fail;
+        }
+        esp_cf_free(font, index);
+        index = NULL;
     }
-    esp_cf_free(font, index);
-    index = NULL;
     priv = esp_cf_malloc(font, sizeof(*priv));
     if (!priv) {
         goto fail;

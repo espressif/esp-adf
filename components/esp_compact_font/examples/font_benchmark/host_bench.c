@@ -166,17 +166,23 @@ static void benchmark(const char *dir, int bpp, uint8_t *alpha)
 {
     char lv_path[512];
     char gf_path[512];
+    char gt_path[512];
     result_t lv;
     result_t gf;
+    result_t gt;
 
     snprintf(lv_path, sizeof(lv_path), "%s/lvgl_%dbpp.bin", dir, bpp);
     snprintf(gf_path, sizeof(gf_path), "%s/gfh_%dbpp.gfh", dir, bpp);
+    snprintf(gt_path, sizeof(gt_path), "%s/gft_%dbpp.gft", dir, bpp);
     memset(&lv, 0, sizeof(lv));
     memset(&gf, 0, sizeof(gf));
+    memset(&gt, 0, sizeof(gt));
     lv.codec = "lvgl";
     lv.bpp = bpp;
     gf.codec = "gfh";
     gf.bpp = bpp;
+    gt.codec = "gft";
+    gt.bpp = bpp;
     if (open_copy(lv_path, &lv) != 0) {
         printf("BENCH bit=%d codec=lvgl missing\n", bpp);
     } else {
@@ -189,13 +195,19 @@ static void benchmark(const char *dir, int bpp, uint8_t *alpha)
         decode_all(&gf, alpha);
         log_bench(&gf);
     }
+    if (open_copy(gt_path, &gt) == 0) {
+        decode_all(&gt, alpha);
+        log_bench(&gt);
+    }
     if (lv.font && gf.font) {
         log_compare(&lv, &gf);
     }
     esp_compact_font_close(lv.font);
     esp_compact_font_close(gf.font);
+    esp_compact_font_close(gt.font);
     free(lv.buf);
     free(gf.buf);
+    free(gt.buf);
 }
 
 int main(int argc, char **argv)

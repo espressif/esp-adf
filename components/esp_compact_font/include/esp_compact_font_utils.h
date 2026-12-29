@@ -49,6 +49,12 @@ int esp_compact_font_utf8_next(const char *text, size_t *offset, uint32_t *cp);
  *
  *         color is little-endian RGB565. Each destination pixel is mixed
  *         with color by the matching coverage byte.
+ *
+ * @param[in,out]  row    Start of the destination row
+ * @param[in]      x      First destination pixel index
+ * @param[in]      alpha  A8 coverage bytes
+ * @param[in]      w      Span width in pixels
+ * @param[in]      color  Little-endian RGB565 ink color
  */
 void esp_compact_font_blend_rgb565(uint16_t *row, int x, const uint8_t *alpha,
                                    int w, uint16_t color);
@@ -57,6 +63,12 @@ void esp_compact_font_blend_rgb565(uint16_t *row, int x, const uint8_t *alpha,
  * @brief  Blend an A8 span onto an RGB888 row
  *
  *         color is 0x00RRGGBB. The row stores R, G, B bytes in that order.
+ *
+ * @param[in,out]  row    Start of the destination row
+ * @param[in]      x      First destination pixel index
+ * @param[in]      alpha  A8 coverage bytes
+ * @param[in]      w      Span width in pixels
+ * @param[in]      color  0x00RRGGBB ink color
  */
 void esp_compact_font_blend_rgb888(uint8_t *row, int x, const uint8_t *alpha,
                                    int w, uint32_t color);
@@ -65,6 +77,12 @@ void esp_compact_font_blend_rgb888(uint8_t *row, int x, const uint8_t *alpha,
  * @brief  Blend an A8 span onto a gray row
  *
  *         ink is one byte, 0 black and 255 white.
+ *
+ * @param[in,out]  row    Start of the destination row
+ * @param[in]      x      First destination pixel index
+ * @param[in]      alpha  A8 coverage bytes
+ * @param[in]      w      Span width in pixels
+ * @param[in]      ink    Target gray level (0..255)
  */
 void esp_compact_font_blend_gray(uint8_t *row, int x, const uint8_t *alpha,
                                  int w, uint8_t ink);
@@ -74,6 +92,12 @@ void esp_compact_font_blend_gray(uint8_t *row, int x, const uint8_t *alpha,
  *
  *         The most significant bit of each byte is the leftmost pixel.
  *         A nonzero ink sets covered bits. Zero clears them.
+ *
+ * @param[in,out]  row    Start of the destination row
+ * @param[in]      x      First destination pixel index
+ * @param[in]      alpha  A8 coverage bytes
+ * @param[in]      w      Span width in pixels
+ * @param[in]      ink    Nonzero to set covered bits, 0 to clear them
  */
 void esp_compact_font_blend_mono(uint8_t *row, int x, const uint8_t *alpha,
                                  int w, int ink);

@@ -2,6 +2,37 @@ menu "ESP Compact Font"
 
     comment "GFH is always built"
 
+    config ESP_COMPACT_FONT_GFT
+        bool "GFT tile codebook atlas"
+        default y
+        help
+            Accept a .gft file: 1/2/4-bit 4x4 (or 2x4) tile codebook + RLE +
+            canonical Huffman atlas with zero-RAM block-delta index.
+
+    choice ESP_COMPACT_FONT_GFT_LUT_MODE
+        prompt "GFT decode speed / RAM profile"
+        depends on ESP_COMPACT_FONT_GFT
+        default ESP_COMPACT_FONT_GFT_LUT_FAST
+        help
+            Controls the per-font Huffman lookup table expanded in RAM at open
+            time. No font regeneration is needed when changing this option.
+            Measured on 95 glyphs @ 36 px (host -O2, 1/2/4-bpp):
+              - Fast (12-bit, 8 KB LUT):     0.16 us/gl (4.9x-8.8x vs GFH)
+              - Balanced (10-bit, 2 KB LUT): 0.17-0.22 us/gl (-6 KB RAM)
+              - Low RAM (8-bit, 512 B LUT):  0.31-0.48 us/gl (-7.5 KB RAM)
+
+        config ESP_COMPACT_FONT_GFT_LUT_FAST
+            bool "Fast (8 KB LUT per font, required for ESP32-P4 PIE)"
+
+        config ESP_COMPACT_FONT_GFT_LUT_BALANCED
+            bool "Balanced (2 KB LUT per font, saves 6 KB RAM)"
+            depends on !SOC_CPU_HAS_PIE
+
+        config ESP_COMPACT_FONT_GFT_LUT_LOW_RAM
+            bool "Low RAM (512 B LUT per font, saves 7.5 KB RAM)"
+            depends on !SOC_CPU_HAS_PIE
+    endchoice
+
     config ESP_COMPACT_FONT_GFZ
         bool "GFZ zstd atlas"
         default n

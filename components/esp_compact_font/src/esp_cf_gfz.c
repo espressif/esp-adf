@@ -143,15 +143,22 @@ static int gfz_bind(esp_cf_t *font, const uint8_t *file, size_t len)
     if (!esp_cf_read(font, hdr.dict_off, &dict_magic, 4) || dict_magic != GFZ_DICT_MAGIC) {
         return -1;
     }
-    index = esp_cf_malloc(font, index_n);
-    if (!index || !esp_cf_read(font, hdr.index_off, index, index_n) ||
-        esp_cf_index_load(font, index, hdr.count, hdr.data_off, len,
-                          (int)hdr.px, entry) != 0) {
+    if (font->direct_index) {
+        if (esp_cf_index_bind_direct(font, hdr.index_off, hdr.count,
+                                     hdr.data_off, len, (int)hdr.px, entry) != 0) {
+            return -1;
+        }
+    } else {
+        index = esp_cf_malloc(font, index_n);
+        if (!index || !esp_cf_read(font, hdr.index_off, index, index_n) ||
+            esp_cf_index_load(font, index, hdr.count, hdr.data_off, len,
+                              (int)hdr.px, entry) != 0) {
+            esp_cf_free(font, index);
+            return -1;
+        }
         esp_cf_free(font, index);
-        return -1;
+        index = NULL;
     }
-    esp_cf_free(font, index);
-    index = NULL;
 
     if (font->file) {
         dict = font->file + hdr.dict_off;

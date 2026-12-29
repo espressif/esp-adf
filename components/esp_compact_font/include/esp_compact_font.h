@@ -96,10 +96,20 @@ typedef enum {
  *         source call and on close. Leave prefer_ram false to use a
  *         memory buffer as given. On a host build the file is mapped. On
  *         ESP-IDF it is copied.
+ *
+ *         direct_index controls glyph index caching:
+ *         - false (default): Copy the glyph index into RAM (~16 B/glyph for
+ *           GFH/GFZ, ~8.5 B/glyph for GFT; skipped when prefer_ram already
+ *           copied the full image). Best lookup/render speed.
+ *         - true: Read the index directly from Flash XIP / mmap (0 B index
+ *           RAM; works on XIP, slightly slower) or on demand from file
+ *           streams (GFT still keeps a 16 B per 32-glyph block table when
+ *           memory allows).
  */
 typedef struct {
-    esp_compact_font_alloc_t  alloc;       /*!< Optional; NULL hooks use libc malloc/free */
-    bool                      prefer_ram;  /*!< Keep the source in internal RAM or PSRAM */
+    esp_compact_font_alloc_t  alloc;         /*!< Optional; NULL hooks use libc malloc/free */
+    bool                      prefer_ram;    /*!< Keep the source in internal RAM or PSRAM */
+    bool                      direct_index;  /*!< Read glyph index from XIP/file without RAM copy */
 } esp_compact_font_cfg_t;
 
 /**
@@ -151,35 +161,48 @@ typedef struct {
 
     /**
      * @brief  Open this format on an already-loaded file image
-     *                    *
+     *
      *         Parse the header, build or adopt the sorted glyph table,
      *         set payload / base pixel size / codec-private state via the
      *         private helpers. file points at the full image for len bytes.
-     *                *
+     *
+     * @param[in,out]  font  Font object being bound
+     * @param[in]      file  Memory-mapped image, or NULL when streaming
+     * @param[in]      len   Total file size in bytes
      *
      * @return
+     *       -  0  Codec bound successfully
+     *       - -1  Header or tables are invalid, or allocation failed
      */
     int (*bind)(esp_cf_t *font, const uint8_t *file, size_t len);
 
     /**
      * @brief  Expand one glyph to an A8 coverage mask
-     *                    *
+     *
      *         Write glyph->w * glyph->h bytes into dst at the file pixel
      *         size. dst_cap is the byte capacity of dst. Blank glyphs
      *         (w or h zero) are not passed here.
-     *                *
+     *
+     * @param[in]   font     Bound font object
+     * @param[in]   glyph    Glyph record to decode
+     * @param[out]  dst      Output A8 buffer
+     * @param[in]   dst_cap  Capacity of dst in bytes
      *
      * @return
+     *       -  0  Glyph decoded into dst
+     *       - -1  Frame is invalid or dst_cap is insufficient
      */
     int (*decode)(esp_cf_t *font, const esp_cf_glyph_t *glyph,
                   uint8_t *dst, size_t dst_cap);
 
     /**
      * @brief  Drop codec-private state for this font
-     *                    *
+     *
      *         Called before the glyph table is released and whenever the
      *         source is cleared. May be NULL when bind allocates nothing
      *         beyond the shared glyph table.
+     *
+     * @param[in,out]  font  Font object being unbound
      */
     void (*release)(esp_cf_t *font);
 } esp_compact_font_desc_t;
@@ -200,6 +223,27 @@ typedef struct {
  */
 esp_compact_font_err_t esp_compact_font_open(const esp_compact_font_cfg_t *cfg,
                                              esp_compact_font_handle_t *handle);
+
+/**
+ * @brief  Enable or disable direct (no-RAM-cache) index lookup
+ *
+ *         When false (default), codecs cache the glyph index table in RAM for
+ *         fastest lookup (~16 B/glyph for GFH/GFZ, ~8.5 B/glyph for GFT; skipped
+ *         when prefer_ram already holds the full file in RAM).
+ *         When true, codecs read the glyph index directly from Flash XIP / mmap
+ *         (0 B index RAM, works on XIP with slightly slower lookup) or seek on
+ *         file streams. Applies on subsequent esp_compact_font_set_mem_src() /
+ *         esp_compact_font_set_file_src() calls.
+ *
+ * @param[in]  font    Open handle
+ * @param[in]  enable  true for direct XIP/file lookup, false to cache index in RAM
+ *
+ * @return
+ *       - ESP_COMPACT_FONT_OK               Option updated
+ *       - ESP_COMPACT_FONT_ERR_INVALID_ARG  font is NULL
+ */
+esp_compact_font_err_t esp_compact_font_set_direct_index(esp_compact_font_handle_t font,
+                                                         bool enable);
 
 /**
  * @brief  Close a font opened by esp_compact_font_open
@@ -375,6 +419,7 @@ esp_compact_font_err_t esp_compact_font_metrics(const esp_compact_font_handle_t 
  * @param[in]  font  Open font
  *
  * @return
+ *       - Base pixel size in pixels, or 0 if font is NULL or unbound
  */
 int esp_compact_font_get_base_pixel(const esp_compact_font_handle_t font);
 
@@ -400,6 +445,7 @@ esp_compact_font_err_t esp_compact_font_set_pixel(esp_compact_font_handle_t font
  * @param[in]  font  Open font
  *
  * @return
+ *       - Selected pixel size, base pixel size if unset, or 0 if font is NULL
  */
 int esp_compact_font_get_pixel(const esp_compact_font_handle_t font);
 
@@ -409,6 +455,7 @@ int esp_compact_font_get_pixel(const esp_compact_font_handle_t font);
  * @param[in]  font  Open font
  *
  * @return
+ *       - Short codec name (e.g. "gft", "gfh"), or "" if font is NULL or unbound
  */
 const char *esp_compact_font_name(const esp_compact_font_handle_t font);
 
@@ -418,6 +465,7 @@ const char *esp_compact_font_name(const esp_compact_font_handle_t font);
  * @param[in]  font  Open font
  *
  * @return
+ *       - Glyph count in the bound atlas, or 0 if font is NULL or unbound
  */
 uint32_t esp_compact_font_glyph_count(const esp_compact_font_handle_t font);
 
@@ -425,6 +473,7 @@ uint32_t esp_compact_font_glyph_count(const esp_compact_font_handle_t font);
  * @brief  Number of codecs linked into this build
  *
  * @return
+ *       - Count of registered codecs
  */
 int esp_compact_font_get_format_count(void);
 
@@ -437,6 +486,7 @@ int esp_compact_font_get_format_count(void);
  * @param[in]  index  Zero-based codec index
  *
  * @return
+ *       - File suffix without a dot, or NULL if index is out of range
  */
 const char *esp_compact_font_get_format_ext(int index);
 
@@ -583,6 +633,41 @@ esp_compact_font_err_t esp_compact_font_draw_utf8(esp_compact_font_handle_t font
                                                   const esp_compact_font_surface_t *dst,
                                                   int x, int y, const char *text,
                                                   uint32_t color, int *pen);
+
+/**
+ * @brief  Render one codepoint into a clipped RGB565 framebuffer rectangle
+ *
+ *         Decodes (or fetches from the bound cache) the glyph for cp and blends
+ *         only the portion intersecting [clip_x0, clip_x1) x [clip_y0, clip_y1)
+ *         into the RGB565 framebuffer. The caller must ensure clip_y1 does not
+ *         exceed the allocated framebuffer height in pixels.
+ *
+ * @param[in]   font          Open font with a bound source
+ * @param[in]   fb            Base pointer of the RGB565 framebuffer
+ * @param[in]   fb_stride_px  Row stride of fb in pixels (>= clip_x1)
+ * @param[in]   clip_x0       Clip rectangle left (inclusive)
+ * @param[in]   clip_y0       Clip rectangle top (inclusive)
+ * @param[in]   clip_x1       Clip rectangle right (exclusive)
+ * @param[in]   clip_y1       Clip rectangle bottom (exclusive, <= framebuffer height in pixels)
+ * @param[in]   x             Pen x coordinate on the baseline, in pixels
+ * @param[in]   y             Baseline y coordinate, in pixels
+ * @param[in]   cp            Unicode codepoint
+ * @param[in]   color         RGB565 ink color
+ * @param[out]  advance       Horizontal pen advance in pixels, or NULL
+ *
+ * @return
+ *       - ESP_COMPACT_FONT_OK               The glyph was drawn, or it is blank
+ *       - ESP_COMPACT_FONT_ERR_INVALID_ARG  font, fb, stride, or clip rectangle is invalid
+ *       - ESP_COMPACT_FONT_ERR_NOT_FOUND    Codepoint is absent
+ *       - ESP_COMPACT_FONT_ERR_NO_MEM       A temporary mask could not be allocated
+ *       - ESP_COMPACT_FONT_ERR_FAIL         Decode or scale failed
+ */
+esp_compact_font_err_t esp_compact_font_draw_rgb565_rect(esp_compact_font_handle_t font,
+                                                         uint16_t *fb, int fb_stride_px,
+                                                         int clip_x0, int clip_y0,
+                                                         int clip_x1, int clip_y1,
+                                                         int x, int y, uint32_t cp,
+                                                         uint16_t color, int *advance);
 
 /**
  * @brief  Bind a cache to a font

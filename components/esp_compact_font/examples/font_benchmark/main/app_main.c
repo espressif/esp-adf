@@ -49,6 +49,12 @@ extern const uint8_t gfh_2bpp_gfh_start[] asm("_binary_gfh_2bpp_gfh_start");
 extern const uint8_t gfh_2bpp_gfh_end[] asm("_binary_gfh_2bpp_gfh_end");
 extern const uint8_t gfh_4bpp_gfh_start[] asm("_binary_gfh_4bpp_gfh_start");
 extern const uint8_t gfh_4bpp_gfh_end[] asm("_binary_gfh_4bpp_gfh_end");
+extern const uint8_t gft_1bpp_gft_start[] asm("_binary_gft_1bpp_gft_start");
+extern const uint8_t gft_1bpp_gft_end[] asm("_binary_gft_1bpp_gft_end");
+extern const uint8_t gft_2bpp_gft_start[] asm("_binary_gft_2bpp_gft_start");
+extern const uint8_t gft_2bpp_gft_end[] asm("_binary_gft_2bpp_gft_end");
+extern const uint8_t gft_4bpp_gft_start[] asm("_binary_gft_4bpp_gft_start");
+extern const uint8_t gft_4bpp_gft_end[] asm("_binary_gft_4bpp_gft_end");
 
 static const bench_embed_t k_embeds[] = {
     {"lvgl", 1, lvgl_1bpp_bin_start, lvgl_1bpp_bin_end},
@@ -57,6 +63,9 @@ static const bench_embed_t k_embeds[] = {
     {"gfh", 1, gfh_1bpp_gfh_start, gfh_1bpp_gfh_end},
     {"gfh", 2, gfh_2bpp_gfh_start, gfh_2bpp_gfh_end},
     {"gfh", 4, gfh_4bpp_gfh_start, gfh_4bpp_gfh_end},
+    {"gft", 1, gft_1bpp_gft_start, gft_1bpp_gft_end},
+    {"gft", 2, gft_2bpp_gft_start, gft_2bpp_gft_end},
+    {"gft", 4, gft_4bpp_gft_start, gft_4bpp_gft_end},
 };
 
 #define BENCH_EMBED_N  ((int)(sizeof(k_embeds) / sizeof(k_embeds[0])))
@@ -194,18 +203,23 @@ static void log_compare(const result_t *lv, const result_t *gf)
              lv->bad, gf->bad);
 }
 
-/* LVGL first, then GFH, same bpp, no cache. */
-static void benchmark(int bpp, result_t *lv, result_t *gf, uint8_t *alpha, bool prefer_ram)
+/* LVGL, GFH, and GFT, same bpp, no cache. */
+static void benchmark(int bpp, result_t *lv, result_t *gf, result_t *gt,
+                      uint8_t *alpha, bool prefer_ram)
 {
     const bench_embed_t *a = find_embed("lvgl", bpp);
     const bench_embed_t *b = find_embed("gfh", bpp);
+    const bench_embed_t *c = find_embed("gft", bpp);
 
     memset(lv, 0, sizeof(*lv));
     memset(gf, 0, sizeof(*gf));
+    memset(gt, 0, sizeof(*gt));
     lv->codec = "lvgl";
     lv->bpp = bpp;
     gf->codec = "gfh";
     gf->bpp = bpp;
+    gt->codec = "gft";
+    gt->bpp = bpp;
     if (!a || open_embed(a, prefer_ram, lv) != 0) {
         ESP_LOGW(TAG, "BENCH bit=%d codec=lvgl missing", bpp);
     } else {
@@ -218,17 +232,33 @@ static void benchmark(int bpp, result_t *lv, result_t *gf, uint8_t *alpha, bool 
         decode_all(gf, alpha);
         log_bench(gf);
     }
+    if (!c || open_embed(c, prefer_ram, gt) != 0) {
+        ESP_LOGW(TAG, "BENCH bit=%d codec=gft missing", bpp);
+    } else {
+        decode_all(gt, alpha);
+        log_bench(gt);
+    }
     if (lv->font && gf->font) {
         log_compare(lv, gf);
     }
+    if (gf->font && gt->font) {
+        ESP_LOGI(TAG,
+                 "COMPARE_GFT with_ram=%d bit=%d gfh_file_kb=%u gft_file_kb=%u "
+                 "gfh_us_glyph=%d.%02d gft_us_glyph=%d.%02d gfh_bad=%d gft_bad=%d",
+                 gf->prefer_ram, gf->bpp, file_kb(gf->len), file_kb(gt->len),
+                 gf->us_whole, gf->us_frac, gt->us_whole, gt->us_frac,
+                 gf->bad, gt->bad);
+    }
 }
 
-static void close_pair(result_t *lv, result_t *gf)
+static void close_pair(result_t *lv, result_t *gf, result_t *gt)
 {
     esp_compact_font_close(lv->font);
     esp_compact_font_close(gf->font);
+    esp_compact_font_close(gt->font);
     lv->font = NULL;
     gf->font = NULL;
+    gt->font = NULL;
 }
 
 static int collect_cjk(esp_compact_font_handle_t font, uint32_t *cps, int nmax)
@@ -513,6 +543,7 @@ void app_main(void)
     static const int bits[3] = {1, 2, 4};
     result_t lvgl[3];
     result_t gfh[3];
+    result_t gft[3];
     uint8_t *alpha;
     int i;
 
@@ -522,14 +553,14 @@ void app_main(void)
         return;
     }
     for (i = 0; i < 3; ++i) {
-        benchmark(bits[i], &lvgl[i], &gfh[i], alpha, true);
+        benchmark(bits[i], &lvgl[i], &gfh[i], &gft[i], alpha, true);
         /* The next benchmark clears these structs. Close the RAM copies first. */
-        close_pair(&lvgl[i], &gfh[i]);
-        benchmark(bits[i], &lvgl[i], &gfh[i], alpha, false);
+        close_pair(&lvgl[i], &gfh[i], &gft[i]);
+        benchmark(bits[i], &lvgl[i], &gfh[i], &gft[i], alpha, false);
     }
     show(lvgl, gfh);
     for (i = 0; i < 3; ++i) {
-        close_pair(&lvgl[i], &gfh[i]);
+        close_pair(&lvgl[i], &gfh[i], &gft[i]);
     }
     psram_free(alpha, NULL);
 }

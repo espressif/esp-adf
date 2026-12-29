@@ -10,9 +10,14 @@
  */
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #ifdef ESP_PLATFORM
+#include "esp_attr.h"
 #include "soc/soc_caps.h"
+#define CF_BLEND_HOT_ATTR IRAM_ATTR
+#else
+#define CF_BLEND_HOT_ATTR
 #endif  /* ESP_PLATFORM */
 
 #include "esp_compact_font_priv.h"
@@ -22,46 +27,63 @@ extern void esp_cf_blend_rgb565_asm(uint16_t *row, int x, const uint8_t *alpha,
                                     int w, uint16_t color);
 #endif  /* ESP_PLATFORM && SOC_CPU_HAS_PIE */
 
-static inline uint16_t blend_px565(uint16_t dst, uint16_t color, uint8_t a)
+static inline uint16_t blend_px565_fast(uint16_t dst, uint32_t fg32, uint16_t color, uint8_t a)
 {
-    uint8_t dr5 = (dst >> 11) & 0x1F;
-    uint8_t dg6 = (dst >> 5) & 0x3F;
-    uint8_t db5 = dst & 0x1F;
-    uint8_t dr = (uint8_t)((dr5 << 3) | (dr5 >> 2));
-    uint8_t dg = (uint8_t)((dg6 << 2) | (dg6 >> 4));
-    uint8_t db = (uint8_t)((db5 << 3) | (db5 >> 2));
-    uint8_t fr = (uint8_t)((color >> 11) << 3);
-    uint8_t fg = (uint8_t)(((color >> 5) & 0x3F) << 2);
-    uint8_t fb = (uint8_t)((color & 0x1F) << 3);
-    uint32_t ib = 256u - a;
-    uint8_t sr = (uint8_t)((fr * a + dr * ib) >> 8);
-    uint8_t sg = (uint8_t)((fg * a + dg * ib) >> 8);
-    uint8_t sb = (uint8_t)((fb * a + db * ib) >> 8);
-
-    return (uint16_t)(((sr & 0xF8) << 8) | ((sg & 0xFC) << 3) | (sb >> 3));
+    uint32_t a5 = (uint32_t)(a + 4u) >> 3;
+    if (a5 == 0u) {
+        return dst;
+    }
+    if (a5 >= 32u) {
+        return color;
+    }
+    uint32_t bg32 = ((uint32_t)dst | ((uint32_t)dst << 16)) & 0x07E0F81Fu;
+    uint32_t res = ((fg32 * a5 + bg32 * (32u - a5)) >> 5) & 0x07E0F81Fu;
+    return (uint16_t)(res | (res >> 16));
 }
 
-static void blend_rgb565_c(uint16_t *row, int x, const uint8_t *alpha,
-                           int w, uint16_t color)
+static void CF_BLEND_HOT_ATTR blend_rgb565_c(uint16_t *row, int x, const uint8_t *alpha,
+                                             int w, uint16_t color)
 {
-    int i;
+    uint16_t *dst = row + x;
+    uint32_t fg32 = ((uint32_t)color | ((uint32_t)color << 16)) & 0x07E0F81Fu;
+    uint32_t fg2  = (uint32_t)color | ((uint32_t)color << 16);
+    int i = 0;
 
-    for (i = 0; i < w; ++i) {
+    for (; i + 4 <= w; i += 4) {
+        uint32_t a4;
+        memcpy(&a4, alpha + i, 4);
+        if (a4 == 0u) {
+            continue;
+        }
+        if (a4 == 0xFFFFFFFFu) {
+            memcpy(dst + i, &fg2, 4);
+            memcpy(dst + i + 2, &fg2, 4);
+            continue;
+        }
+        uint8_t a0 = (uint8_t)(a4);
+        uint8_t a1 = (uint8_t)(a4 >> 8);
+        uint8_t a2 = (uint8_t)(a4 >> 16);
+        uint8_t a3 = (uint8_t)(a4 >> 24);
+        if (a0) dst[i + 0] = (a0 >= 252u) ? color : blend_px565_fast(dst[i + 0], fg32, color, a0);
+        if (a1) dst[i + 1] = (a1 >= 252u) ? color : blend_px565_fast(dst[i + 1], fg32, color, a1);
+        if (a2) dst[i + 2] = (a2 >= 252u) ? color : blend_px565_fast(dst[i + 2], fg32, color, a2);
+        if (a3) dst[i + 3] = (a3 >= 252u) ? color : blend_px565_fast(dst[i + 3], fg32, color, a3);
+    }
+    for (; i < w; ++i) {
         uint8_t a = alpha[i];
-
         if (!a) {
             continue;
         }
-        if (a == 255) {
-            row[x + i] = color;
+        if (a >= 252u) {
+            dst[i] = color;
             continue;
         }
-        row[x + i] = blend_px565(row[x + i], color, a);
+        dst[i] = blend_px565_fast(dst[i], fg32, color, a);
     }
 }
 
-void esp_compact_font_blend_rgb565(uint16_t *row, int x, const uint8_t *alpha,
-                                   int w, uint16_t color)
+void CF_BLEND_HOT_ATTR esp_compact_font_blend_rgb565(uint16_t *row, int x, const uint8_t *alpha,
+                                                     int w, uint16_t color)
 {
     if (!row || !alpha || w <= 0) {
         return;

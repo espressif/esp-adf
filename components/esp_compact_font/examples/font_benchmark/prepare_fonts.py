@@ -33,6 +33,7 @@ LIMIT = 2 * 1024 * 1024
 PX = 36
 MIN_ATLAS = 64 * 1024
 GFH_MAGIC = 0x31484647
+GFT_MAGIC = 0x31544647
 GFZ_MAGIC = 0x315A4647
 
 sys.path.insert(0, str(TOOLS))
@@ -193,10 +194,25 @@ def lvgl_ok(path: Path) -> bool:
     return len(blob) >= 8 and blob[4:8] == b'head'
 
 
+def gft_ok(path: Path) -> bool:
+    if not path.is_file() or path.stat().st_size < MIN_ATLAS:
+        return False
+    with path.open('rb') as handle:
+        blob = handle.read(28)
+    if len(blob) < 28:
+        return False
+    mag, _bpp, px, _asc, _desc, _minl, _maxt, _nsyms, _k, _flags, count, nblk, slen = struct.unpack(
+        '<I2B4b3H3I', blob
+    )
+    return mag == GFT_MAGIC and px > 0 and count >= 100 and nblk > 0 and slen > 8
+
+
 def font_ok(path: Path) -> bool:
     name = path.name
     if name.endswith('.gfh'):
         return hdr_ok(path, GFH_MAGIC)
+    if name.endswith('.gft'):
+        return gft_ok(path)
     if name.endswith('.gfz'):
         return hdr_ok(path, GFZ_MAGIC)
     if name.endswith('.bin'):
@@ -238,11 +254,12 @@ def cut_span(path: Path) -> int:
 
 
 def convert_gfh(face: Path, n: int) -> None:
-    missing = [b for b in (1, 2, 4) if not font_ok(FONTS / f'gfh_{b}bpp.gfh')]
+    missing_gfh = [b for b in (1, 2, 4) if not font_ok(FONTS / f'gfh_{b}bpp.gfh')]
+    missing_gft = [b for b in (1, 2, 4) if not font_ok(FONTS / f'gft_{b}bpp.gft')]
     gfz = FONTS / 'gfz_2bpp.gfz'
     need_gfz = not font_ok(gfz)
-    if not missing and not need_gfz:
-        print('keep gfh_1bpp.gfh gfh_2bpp.gfh gfh_4bpp.gfh gfz_2bpp.gfz', flush=True)
+    if not missing_gfh and not missing_gft and not need_gfz:
+        print('keep gfh_1/2/4bpp.gfh gft_1/2/4bpp.gft gfz_2bpp.gfz', flush=True)
         return
     cps = list(range(0x4E00, 0x4E00 + n))
     cps.extend(c for c in EXTRA if c < 0x4E00 or c > CJK_END)
@@ -259,8 +276,13 @@ def convert_gfh(face: Path, n: int) -> None:
     raw.unlink(missing_ok=True)
     if got_px != PX:
         raise SystemExit(f'raster px {got_px}')
-    for bpp in missing:
+    for bpp in missing_gfh:
         write_gfh(FONTS / f'gfh_{bpp}bpp.gfh', got_px, ents, bpp)
+    if missing_gft:
+        from mk_gft import write_gft  # noqa: E402
+
+        for bpp in missing_gft:
+            write_gft(FONTS / f'gft_{bpp}bpp.gft', got_px, ents, bpp=bpp)
     if need_gfz:
         from mk_gfz import write_gfz  # noqa: E402
 
@@ -275,6 +297,7 @@ def main() -> None:
     CACHE.mkdir(parents=True, exist_ok=True)
     outs = [FONTS / f'lvgl_{b}bpp.bin' for b in (1, 2, 4)]
     outs += [FONTS / f'gfh_{b}bpp.gfh' for b in (1, 2, 4)]
+    outs += [FONTS / f'gft_{b}bpp.gft' for b in (1, 2, 4)]
     outs.append(FONTS / 'gfz_2bpp.gfz')
     if args.force:
         for p in outs:

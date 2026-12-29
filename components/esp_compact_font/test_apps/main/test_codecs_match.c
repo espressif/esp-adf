@@ -14,21 +14,24 @@
 #error "test_app requires CONFIG_ESP_COMPACT_FONT_GFZ and CONFIG_ESP_COMPACT_FONT_LVGL"
 #endif  /* !CONFIG_ESP_COMPACT_FONT_GFZ || !CONFIG_ESP_COMPACT_FONT_LVGL */
 
-TEST_CASE("linked codecs include gfh gfz and lvgl", "[esp_compact_font]")
+TEST_CASE("linked codecs include gfh gft gfz and lvgl", "[esp_compact_font]")
 {
     int n = esp_compact_font_get_format_count();
     int saw_gfh = 0;
+    int saw_gft = 0;
     int saw_gfz = 0;
     int saw_lvgl = 0;
     int i;
 
-    TEST_ASSERT_TRUE(n >= 3);
+    TEST_ASSERT_TRUE(n >= 4);
     for (i = 0; i < n; ++i) {
         const char *ext = esp_compact_font_get_format_ext(i);
 
         TEST_ASSERT_NOT_NULL(ext);
         if (strcmp(ext, "gfh") == 0) {
             saw_gfh = 1;
+        } else if (strcmp(ext, "gft") == 0) {
+            saw_gft = 1;
         } else if (strcmp(ext, "gfz") == 0) {
             saw_gfz = 1;
         } else if (strcmp(ext, "bin") == 0) {
@@ -36,6 +39,7 @@ TEST_CASE("linked codecs include gfh gfz and lvgl", "[esp_compact_font]")
         }
     }
     TEST_ASSERT_TRUE(saw_gfh);
+    TEST_ASSERT_TRUE(saw_gft);
     TEST_ASSERT_TRUE(saw_gfz);
     TEST_ASSERT_TRUE(saw_lvgl);
 }

@@ -112,6 +112,7 @@ EOF
         "$cache_source" \
         "$comp/src/esp_cf_gfh.c" \
         "$comp/src/gfh_dec.c" \
+        "$comp/src/esp_cf_gft.c" \
         "$comp/src/esp_cf_lvgl.c" \
         "$comp/src/esp_cf_scale.c" \
         "$comp/src/esp_cf_blend.c" \
