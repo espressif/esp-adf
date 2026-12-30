@@ -57,6 +57,7 @@ typedef struct {
     char                            *storage_dir;         /*!< Set at setup. Stable until destroy after capture stops */
     char                            *storage_url;         /*!< Manual URL override, or NULL. Guarded by url_lock */
     char                            *last_storage_url;    /*!< Latest recording URL, or NULL. Guarded by url_lock */
+    int                              next_slice_index;    /*!< Next recording slice index. Guarded by url_lock */
 } capture_stream_t;
 
 /**

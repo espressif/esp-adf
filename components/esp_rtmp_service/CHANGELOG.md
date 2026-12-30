@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.0.0-beta3
+
+### Bug Fixes
+
+- Normalize length-prefixed AVCC packets to Annex B, buffer standalone SPS/PPS until the next IDR frame, and reject late source callbacks while stopping
+
 ## v1.0.0-beta2
 
 ### Changes

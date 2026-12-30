@@ -9,7 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "esp_log.h"
+#include "esp_check.h"
 
 #include "esp_player.h"
 #include "esp_player_advance.h"
@@ -72,9 +72,7 @@ static esp_err_t set_url_locked(esp_player_service_t *service, player_stream_slo
         /* Same bookkeeping as esp_player_service_stop(): any feed session is over. */
         slot->feed_session = false;
         slot->feed_decl_reset = true;
-        slot->mix.user_paused = false;
-        slot->mix.preempt_paused = false;
-        slot->mix.preempt_dropped = false;
+        ps_slot_reset_pause(slot);
     }
     /* URL uses the extractor: restore output A/V mask so a previous audio-only
        feed does not leave MASK_AUDIO for the next movie. */
@@ -95,11 +93,8 @@ static esp_err_t set_url_locked(esp_player_service_t *service, player_stream_slo
     }
     ps_slot_cancel_auto_advance(slot);
     slot->feed_eos_mask = 0;
-    slot->mix.user_paused = false;
-    slot->mix.preempt_paused = false;
-    slot->mix.preempt_dropped = false;
+    ps_slot_reset_pause(slot);
     memset(&slot->sample_info, 0, sizeof(slot->sample_info));
-    (void)ps_apply_stream_volume(slot, slot->volume);
     free(slot->url);
     slot->url = dup;
     return ESP_OK;
@@ -149,10 +144,8 @@ esp_err_t esp_player_service_play(esp_player_service_t *service,
         return ESP_ERR_INVALID_STATE;
     }
     ps_slot_cancel_auto_advance(slot);
-    slot->mix.user_paused = false;
-    slot->mix.preempt_paused = false;
-    slot->mix.preempt_dropped = false;
-    (void)ps_apply_stream_volume(slot, slot->volume);
+    ps_slot_reset_pause(slot);
+    (void)ps_apply_stream_volume(slot, slot->volume, slot->muted);
     esp_err_t ret = ps_player_err_to_esp(esp_player_run(slot->player));
     ps_slot_unlock(slot);
     if (ret != ESP_OK) {
@@ -259,10 +252,8 @@ esp_err_t esp_player_service_stop(esp_player_service_t *service,
     if (!ps_slot_linked(slot)) {
         slot->mix.source_kind = PS_SRC_NONE;
     }
-    (void)ps_apply_stream_volume(slot, slot->volume);
-    slot->mix.user_paused = false;
-    slot->mix.preempt_paused = false;
-    slot->mix.preempt_dropped = false;
+    (void)ps_apply_stream_volume(slot, slot->volume, slot->muted);
+    ps_slot_reset_pause(slot);
     slot->feed_session = false;
     slot->feed_eos_mask = 0;
     slot->feed_decl_reset = true;
@@ -314,6 +305,53 @@ esp_err_t esp_player_service_set_speed(esp_player_service_t *service,
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Set speed failed on stream %u: %s", (unsigned)stream, esp_err_to_name(ret));
     }
+    return ret;
+}
+
+esp_err_t esp_player_service_get_track_num(esp_player_service_t *service,
+                                           esp_media_stream_id_t stream,
+                                           esp_player_track_type_t type,
+                                           uint16_t *out_num)
+{
+    player_stream_slot_t *slot = ps_find_slot_by_stream(service, stream);
+    ESP_RETURN_ON_FALSE(slot && out_num && type < ESP_PLAYER_TRACK_TYPE_MAX,
+                        ESP_ERR_INVALID_ARG, TAG, "Invalid track arguments");
+    esp_player_handle_t player = ps_slot_acquire_player(slot);
+    ESP_RETURN_ON_FALSE(player, ESP_ERR_INVALID_STATE, TAG, "No player on stream %u", (unsigned)stream);
+    esp_err_t ret = ps_player_err_to_esp(esp_player_get_track_num(player, type, out_num));
+    ps_slot_release_player(slot);
+    return ret;
+}
+
+esp_err_t esp_player_service_get_track_info(esp_player_service_t *service,
+                                            esp_media_stream_id_t stream,
+                                            esp_player_track_type_t type,
+                                            uint16_t track_idx,
+                                            esp_player_track_info_t *out_info)
+{
+    player_stream_slot_t *slot = ps_find_slot_by_stream(service, stream);
+    ESP_RETURN_ON_FALSE(slot && out_info && type < ESP_PLAYER_TRACK_TYPE_MAX,
+                        ESP_ERR_INVALID_ARG, TAG, "Invalid track arguments");
+    esp_player_handle_t player = ps_slot_acquire_player(slot);
+    ESP_RETURN_ON_FALSE(player, ESP_ERR_INVALID_STATE, TAG, "No player on stream %u", (unsigned)stream);
+    esp_err_t ret = ps_player_err_to_esp(esp_player_get_track_info(player, type, track_idx, out_info));
+    ps_slot_release_player(slot);
+    return ret;
+}
+
+esp_err_t esp_player_service_enable_track(esp_player_service_t *service,
+                                          esp_media_stream_id_t stream,
+                                          esp_player_track_type_t type,
+                                          uint16_t track_idx,
+                                          bool enable)
+{
+    player_stream_slot_t *slot = ps_find_slot_by_stream(service, stream);
+    ESP_RETURN_ON_FALSE(slot && type < ESP_PLAYER_TRACK_TYPE_MAX,
+                        ESP_ERR_INVALID_ARG, TAG, "Invalid track arguments");
+    esp_player_handle_t player = ps_slot_acquire_player(slot);
+    ESP_RETURN_ON_FALSE(player, ESP_ERR_INVALID_STATE, TAG, "No player on stream %u", (unsigned)stream);
+    esp_err_t ret = ps_player_err_to_esp(esp_player_enable_track(player, type, track_idx, enable));
+    ps_slot_release_player(slot);
     return ret;
 }
 
@@ -513,17 +551,15 @@ esp_err_t esp_player_service_set_volume(esp_player_service_t *service,
     }
     player_stream_slot_t *slot = &service->streams[stream];
     ps_slot_lock(slot);
-    if (slot->audio_slot != NULL) {
-        esp_err_t ret = ps_apply_stream_volume(slot, volume);
-        if (ret != ESP_OK) {
-            ps_slot_unlock(slot);
-            ESP_LOGW(TAG, "Failed to apply volume on stream %u: %s", (unsigned)stream, esp_err_to_name(ret));
-            return ret;
-        }
+    esp_err_t ret = ps_apply_stream_volume(slot, volume, slot->muted);
+    if (ret == ESP_OK) {
+        slot->volume = volume;
     }
-    slot->volume = volume;
     ps_slot_unlock(slot);
-    return ESP_OK;
+    if (ret != ESP_OK) {
+        ESP_LOGW(TAG, "Failed to apply volume on stream %u: %s", (unsigned)stream, esp_err_to_name(ret));
+    }
+    return ret;
 }
 
 esp_err_t esp_player_service_get_volume(esp_player_service_t *service,
@@ -534,7 +570,34 @@ esp_err_t esp_player_service_get_volume(esp_player_service_t *service,
         ESP_LOGE(TAG, "Get volume failed: invalid argument on stream %u", (unsigned)stream);
         return ESP_ERR_INVALID_ARG;
     }
-    *out_volume = service->streams[stream].volume;
+    player_stream_slot_t *slot = &service->streams[stream];
+    ps_slot_lock(slot);
+    *out_volume = slot->volume;
+    ps_slot_unlock(slot);
+    return ESP_OK;
+}
+
+esp_err_t esp_player_service_set_mute(esp_player_service_t *service, esp_media_stream_id_t stream, bool mute)
+{
+    player_stream_slot_t *slot = ps_find_slot_by_stream(service, stream);
+    ESP_RETURN_ON_FALSE(slot, ESP_ERR_INVALID_ARG, TAG, "Invalid mute stream");
+    ESP_RETURN_ON_FALSE(service->pool, ESP_ERR_NOT_SUPPORTED, TAG, "Missing GMF pool");
+    ps_slot_lock(slot);
+    esp_err_t ret = ps_apply_stream_volume(slot, slot->volume, mute);
+    if (ret == ESP_OK) {
+        slot->muted = mute;
+    }
+    ps_slot_unlock(slot);
+    return ret;
+}
+
+esp_err_t esp_player_service_get_mute(esp_player_service_t *service, esp_media_stream_id_t stream, bool *out_mute)
+{
+    player_stream_slot_t *slot = ps_find_slot_by_stream(service, stream);
+    ESP_RETURN_ON_FALSE(slot && out_mute, ESP_ERR_INVALID_ARG, TAG, "Invalid mute query");
+    ps_slot_lock(slot);
+    *out_mute = slot->muted;
+    ps_slot_unlock(slot);
     return ESP_OK;
 }
 

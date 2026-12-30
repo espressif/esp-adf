@@ -289,8 +289,12 @@ static esp_extractor_err_t live_photo_probe(uint8_t *buffer, uint32_t size, uint
     if (buffer[0] != 0xFF || buffer[1] != 0xD8) {
         return ESP_EXTRACTOR_ERR_FAIL;
     }
-    // Simple check only
-    return ESP_EXTRACTOR_ERR_OK;
+    /* JPEG and MJPEG share the SOI marker. Only claim marked Motion Photos during auto-detection.
+       Callers selecting LIVE_PHOTO explicitly can still use the JPEG/MP4 fallback in live_photo_locate. */
+    if (lp_mem_find(buffer, size, 2, "MotionPhoto") >= 0 || lp_mem_find(buffer, size, 2, "MicroVideo") >= 0) {
+        return ESP_EXTRACTOR_ERR_OK;
+    }
+    return ESP_EXTRACTOR_ERR_FAIL;
 }
 
 /**

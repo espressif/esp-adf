@@ -1,0 +1,2 @@
+# Probe the Korvo-2 OV3660 before the alternate DVP sensors.
+CONFIG_CAMERA_SENSOR_MOTOR_DETECT_METHOD_STATIC_STORE=y

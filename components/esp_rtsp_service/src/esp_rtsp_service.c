@@ -58,7 +58,7 @@ static esp_rtsp_service_event_t rtsp_state_to_service_event(esp_rtsp_state_t sta
     }
 }
 
-esp_err_t rtsp_service_publish_state(esp_rtsp_service_t *service, esp_rtsp_state_t state)
+esp_err_t rtsp_service_publish_state(esp_rtsp_service_t *service, esp_rtsp_state_t state, esp_err_t err)
 {
     ESP_RETURN_ON_FALSE(service != NULL, ESP_ERR_INVALID_ARG, TAG, "publish state: service is NULL");
     esp_rtsp_service_event_t event_id = rtsp_state_to_service_event(state);
@@ -68,6 +68,7 @@ esp_err_t rtsp_service_publish_state(esp_rtsp_service_t *service, esp_rtsp_state
     esp_rtsp_service_event_payload_t payload = {
         .role = service->role,
         .state = state,
+        .err = err,
     };
     esp_err_t ret = esp_service_publish_event(ESP_SERVICE_BASE(service), (uint16_t)event_id,
                                               &payload, sizeof(payload), NULL, NULL);
@@ -87,7 +88,7 @@ int rtsp_service_state_handler(esp_rtsp_state_t state, void *ctx)
     if (service->role == ESP_RTSP_SERVICE_ROLE_SINK && state == RTSP_STATE_PLAY) {
         state = RTSP_STATE_RECORD;
     }
-    return rtsp_service_publish_state(service, state) == ESP_OK ? 0 : -1;
+    return rtsp_service_publish_state(service, state, ESP_OK) == ESP_OK ? 0 : -1;
 }
 
 void rtsp_get_media_thread_cfg(const esp_rtsp_service_t *service, const char *thread_name,
@@ -190,7 +191,7 @@ static bool role_enabled(esp_rtsp_service_role_t role)
 static bool rtsp_session_active(const esp_rtsp_service_t *service)
 {
     if (service->role == ESP_RTSP_SERVICE_ROLE_SRC) {
-        return service->src.handle != NULL;
+        return service->src.handle != NULL || service->src.live != NULL;
     }
     return service->sink.handle != NULL;
 }
@@ -462,6 +463,7 @@ esp_err_t esp_rtsp_service_setup(esp_rtsp_service_t *service, const esp_rtsp_ser
 #endif  /* CONFIG_ESP_RTSP_SERVICE_SRC_SUPPORT */
     service->setup.local_port = cfg.local_port == 0 ? ESP_RTSP_SERVICE_DEFAULT_PORT : cfg.local_port;
     service->setup.transport = cfg.transport;
+    service->setup.live_h264 = cfg.live_h264;
     service->setup.audio_enable = cfg.audio_enable;
     service->setup.video_enable = cfg.video_enable;
     service->setup.audio_cache_size = cfg.audio_cache_size;

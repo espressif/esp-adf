@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.0.0-beta2
+
+### Bug Fixes
+
+- Quiesce active track queues and reserved readers before resetting an aborted `esp_media_track_mngr_t`, and guard unused `on_deinit` parameter when both dummy source and sink are disabled
+
 ## v1.0.0-beta1
 
 ### Changes

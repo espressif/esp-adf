@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
+#include <strings.h>
 #include <errno.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -19,12 +20,14 @@
 #include "esp_muxer_default.h"
 #include "esp_service_scheduler.h"
 #include "esp_capture_service_priv.h"
+#include "esp_capture_service_path.h"
 #include "esp_capture_service_setup.h"
 #include "capture_service_err.h"
 
 #define ESP_CAPTURE_SERVICE_STORAGE_SLICE_MS  600000
 #define ESP_CAPTURE_SERVICE_POLL_STEP_MS      10
 #define ESP_CAPTURE_SERVICE_WAIT_FOREVER      UINT32_MAX
+#define SW_ENCODER_STACK_SIZE                 (40 * 1024)
 
 static const char *TAG = "CAPTURE_SERVICE";
 
@@ -34,8 +37,60 @@ static esp_err_t capture_service_setup_pending_storage(esp_capture_service_t *se
 static void destroy_capture(esp_capture_service_t *service);
 static void release_service_resources(esp_capture_service_t *service);
 static esp_err_t copy_last_storage_url(capture_stream_t *stream, char *buf, size_t buf_size, char **out_dup);
+static int find_track_index_by_stream(const capture_stream_t *stream, esp_capture_stream_type_t stream_type);
 
 static const char *scheduler_names = NULL;
+static _Thread_local const esp_capture_service_t *starting_service;
+
+static uint32_t get_default_stack_by_codec(esp_media_codec_fourcc_t codec)
+{
+    switch (codec) {
+        case ESP_CAPTURE_FMT_ID_OPUS:
+        case ESP_MUXER_ADEC_ADPCM:
+            return SW_ENCODER_STACK_SIZE;
+#if CONFIG_IDF_TARGET_ESP32S3 || CONFIG_IDF_TARGET_ESP32S31
+        case ESP_CAPTURE_FMT_ID_H264:
+            /* Software H.264 needs the encoder stack budget used by the video capture example. */
+            return SW_ENCODER_STACK_SIZE;
+#endif  /* CONFIG_IDF_TARGET_ESP32S3 || CONFIG_IDF_TARGET_ESP32S31 */
+        default:
+            return 0;
+    }
+}
+
+static uint32_t get_encoder_default_stack(const char *name)
+{
+    if (starting_service == NULL || name == NULL) {
+        return 0;
+    }
+    bool is_audio = strcmp(name, "aenc_0") == 0 || strcmp(name, "aenc_1") == 0;
+    bool is_video = strcmp(name, "venc_0") == 0 || strcmp(name, "venc_1") == 0;
+    if (!is_audio && !is_video) {
+        return 0;
+    }
+    /* esp_capture uses *_0 for the first sink and *_1 for all other sinks. */
+    esp_capture_stream_type_t stream_type = is_audio ? ESP_CAPTURE_STREAM_TYPE_AUDIO : ESP_CAPTURE_STREAM_TYPE_VIDEO;
+    const char *first_name = is_audio ? "aenc_0" : "venc_0";
+    const char *other_name = is_audio ? "aenc_1" : "venc_1";
+    uint32_t max_stack = 0;
+    for (uint16_t i = 0; i < starting_service->stream_num; i++) {
+        const capture_stream_t *stream = &starting_service->streams[i];
+        if (!stream->configured || strcmp(name, i == 0 ? first_name : other_name) != 0) {
+            continue;
+        }
+        int idx = find_track_index_by_stream(stream, stream_type);
+        if (idx < 0) {
+            continue;
+        }
+        esp_media_codec_fourcc_t codec = is_audio ? stream->tracks[idx].info.audio.codec
+                                                  : stream->tracks[idx].info.video.codec;
+        uint32_t stack = get_default_stack_by_codec(codec);
+        if (stack > max_stack) {
+            max_stack = stack;
+        }
+    }
+    return max_stack;
+}
 
 static void capture_service_scheduler(const char *thread_name,
                                       esp_capture_thread_schedule_cfg_t *schedule_cfg)
@@ -49,6 +104,25 @@ static void capture_service_scheduler(const char *thread_name,
         .core_id = schedule_cfg->core_id,
         .is_ext = schedule_cfg->stack_in_ext,
     };
+#if CONFIG_IDF_TARGET_ESP32P4 && !CONFIG_FREERTOS_UNICORE
+    /* CSI and DSI share the DW-GDMA interrupt group. Register the camera
+       interrupt on the core starting the display + capture pair. The app
+       scheduler can still override this default. */
+    if (thread_name && (strcmp(thread_name, "venc_0") == 0 || strcmp(thread_name, "vid_src") == 0)) {
+        default_cfg.core_id = xPortGetCoreID();
+    }
+#endif  /* CONFIG_IDF_TARGET_ESP32P4 && !CONFIG_FREERTOS_UNICORE */
+#if CONFIG_IDF_TARGET_ESP32S3 && !CONFIG_FREERTOS_UNICORE
+    /* Keep software encoding off the core that must drain the microphone and DVP queues. */
+    if (thread_name && (strcmp(thread_name, "venc_0") == 0 || strcmp(thread_name, "venc_1") == 0)) {
+        default_cfg.core_id = 1;
+    }
+#endif  /* CONFIG_IDF_TARGET_ESP32S3 && !CONFIG_FREERTOS_UNICORE */
+    /* Some software codecs need more stack than the capture core default. Applications can still override this. */
+    uint32_t codec_stack = get_encoder_default_stack(thread_name);
+    if (default_cfg.stack_size < codec_stack) {
+        default_cfg.stack_size = codec_stack;
+    }
     esp_service_thread_cfg_t out_cfg = default_cfg;
     esp_service_thread_request_t request = {
         .service_name = scheduler_names ? scheduler_names : ESP_CAPTURE_SERVICE_SCHEDULER_NAME,
@@ -90,7 +164,12 @@ static esp_err_t capture_service_start_writers(esp_capture_service_t *service)
     /* esp_capture creates its worker threads during start; bind the shared
        scheduler hook to this instance so they get this instance's thread policy. */
     scheduler_names = service->media.base.name;
-    return capture_err_to_esp(esp_capture_start(service->capture));
+    /* The path manager queries the scheduler synchronously on the starting task. */
+    const esp_capture_service_t *previous = starting_service;
+    starting_service = service;
+    esp_capture_err_t start_ret = esp_capture_start(service->capture);
+    starting_service = previous;
+    return capture_err_to_esp(start_ret);
 }
 
 static esp_err_t media_set_request(esp_service_t *base, esp_media_stream_id_t stream,
@@ -155,14 +234,19 @@ static int storage_url_pattern(esp_muxer_slice_info_t *info, void *ctx)
     bool manual = false;
     bool truncated = false;
     portMUX_TYPE *lock = &stream->service->url_lock;
+    int slice_index = 0;
     taskENTER_CRITICAL(lock);
+    slice_index = stream->next_slice_index;
     if (stream->storage_url != NULL) {
-        size_t url_len = strlen(stream->storage_url);
-        if (url_len >= path_size) {
+        if (esp_capture_service_make_slice_url(stream->storage_url,
+                                               muxer_extension(stream->muxer.muxer_type),
+                                               slice_index,
+                                               info->file_path,
+                                               info->len) != 0) {
             truncated = true;
         } else {
-            memcpy(info->file_path, stream->storage_url, url_len + 1);
             manual = true;
+            stream->next_slice_index = slice_index + 1;
         }
     }
     taskEXIT_CRITICAL(lock);
@@ -200,43 +284,26 @@ static int storage_url_pattern(esp_muxer_slice_info_t *info, void *ctx)
     return 0;
 }
 
-static bool has_ext(const char *url, const char *ext)
-{
-    if (url == NULL || ext == NULL) {
-        return false;
-    }
-    const char *dot = strrchr(url, '.');
-    if (dot == NULL) {
-        return false;
-    }
-    while (*dot != '\0' && *ext != '\0') {
-        char a = (*dot >= 'A' && *dot <= 'Z') ? *dot - 'A' + 'a' : *dot;
-        char b = (*ext >= 'A' && *ext <= 'Z') ? *ext - 'A' + 'a' : *ext;
-        if (a != b) {
-            return false;
-        }
-        dot++;
-        ext++;
-    }
-    return *dot == '\0' && *ext == '\0';
-}
-
 static esp_err_t guess_muxer_type(const char *url, esp_muxer_type_t *out_type)
 {
     if (out_type == NULL) {
         return ESP_ERR_INVALID_ARG;
     }
-    if (has_ext(url, ".mp4") || url == NULL) {
+    const char *ext = url ? strrchr(url, '.') : ".mp4";
+    if (!ext) {
+        return ESP_ERR_NOT_SUPPORTED;
+    }
+    if (strcasecmp(ext, ".mp4") == 0) {
         *out_type = ESP_MUXER_TYPE_MP4;
-    } else if (has_ext(url, ".ts")) {
+    } else if (strcasecmp(ext, ".ts") == 0) {
         *out_type = ESP_MUXER_TYPE_TS;
-    } else if (has_ext(url, ".flv")) {
+    } else if (strcasecmp(ext, ".flv") == 0) {
         *out_type = ESP_MUXER_TYPE_FLV;
-    } else if (has_ext(url, ".wav")) {
+    } else if (strcasecmp(ext, ".wav") == 0) {
         *out_type = ESP_MUXER_TYPE_WAV;
-    } else if (has_ext(url, ".caf")) {
+    } else if (strcasecmp(ext, ".caf") == 0) {
         *out_type = ESP_MUXER_TYPE_CAF;
-    } else if (has_ext(url, ".ogg")) {
+    } else if (strcasecmp(ext, ".ogg") == 0) {
         *out_type = ESP_MUXER_TYPE_OGG;
     } else {
         return ESP_ERR_NOT_SUPPORTED;
@@ -672,6 +739,16 @@ static esp_err_t provider_acquire_frame(void *ctx, esp_media_frame_t *out_frame,
                the same rule once every track has rejected the read. */
             break;
         }
+        /* A software encoder can release a buffer without producing a picture.
+           Return the slot and keep the original deadline. A NULL payload is EOS. */
+        if (ret == ESP_CAPTURE_ERR_OK && capture_frame.stream_type == ESP_CAPTURE_STREAM_TYPE_VIDEO &&
+            capture_frame.data != NULL && capture_frame.size == 0) {
+            ret = esp_capture_sink_release_frame(stream->sink, &capture_frame);
+            if (ret != ESP_CAPTURE_ERR_OK) {
+                break;
+            }
+            ret = ESP_CAPTURE_ERR_NOT_FOUND;
+        }
         if (ret == ESP_CAPTURE_ERR_OK) {
             esp_err_t map_ret = capture_frame_to_media_frame(stream, &capture_frame, out_frame);
             if (map_ret != ESP_OK) {
@@ -1045,6 +1122,21 @@ esp_err_t esp_capture_service_set_audio_src_fixed_caps(esp_capture_service_t *se
     return ESP_OK;
 }
 
+esp_err_t esp_capture_service_set_video_src_fixed_caps(esp_capture_service_t *service,
+                                                       const esp_capture_video_info_t *fixed_caps)
+{
+    if (service == NULL || fixed_caps == NULL) {
+        CAPTURE_SERVICE_RET_FOR(ESP_ERR_INVALID_ARG, "Invalid fixed caps");
+    }
+    if (service_is_running(service)) {
+        CAPTURE_SERVICE_RET_FOR(ESP_ERR_INVALID_STATE, "Service is running");
+    }
+    if (service->video_src == NULL || service->video_src->set_fixed_caps == NULL) {
+        CAPTURE_SERVICE_RET_FOR(ESP_ERR_NOT_FOUND, "Video source unavailable");
+    }
+    return capture_err_to_esp(service->video_src->set_fixed_caps(service->video_src, fixed_caps));
+}
+
 esp_err_t esp_capture_service_get_capture_handle(esp_capture_service_t *service,
                                                  esp_capture_handle_t *out_capture)
 {
@@ -1313,15 +1405,20 @@ esp_err_t esp_capture_service_start_record(esp_capture_service_t *service, esp_m
     if (ret != ESP_OK) {
         CAPTURE_SERVICE_RET_FOR(ret, "Find stream failed");
     }
-    if (stream_state->storage_pending) {
+    bool pending = stream_state->storage_pending;
+    if (pending) {
         stream_state->muxer.auto_record = true;
-        return ESP_OK;
-    }
-    if (!stream_state->storage_configured) {
+    } else if (!stream_state->storage_configured) {
         CAPTURE_SERVICE_RET_FOR(ESP_ERR_INVALID_STATE, "Storage is not configured");
     }
+    taskENTER_CRITICAL(&service->url_lock);
+    stream_state->next_slice_index = 0;
+    taskEXIT_CRITICAL(&service->url_lock);
+    if (pending) {
+        return ESP_OK;
+    }
     CAPTURE_SERVICE_RET_CHK(capture_err_to_esp(esp_capture_sink_enable_muxer(stream_state->sink, true)),
-            "Start record failed");
+                            "Start record failed");
     return ESP_OK;
 }
 
@@ -1443,4 +1540,28 @@ esp_err_t esp_capture_service_release_frame(esp_capture_service_t *service, esp_
     }
     CAPTURE_SERVICE_RET_CHK(provider_release_frame(stream_state, frame), "Release frame failed");
     return ESP_OK;
+}
+
+bool esp_capture_service_is_storage_slice(const char *record_path, const char *url)
+{
+    if (!record_path || !url) {
+        return false;
+    }
+    /* Slice zero uses the original path. Later slices insert _N before the muxer extension. */
+    if (strcmp(url, record_path) == 0) {
+        return true;
+    }
+    const char *dot = esp_capture_service_path_extension(record_path);
+    size_t stem_len = dot ? (size_t)(dot - record_path) : strlen(record_path);
+    if (strncmp(url, record_path, stem_len) != 0 || url[stem_len] != '_') {
+        return false;
+    }
+    const char *p = url + stem_len + 1;
+    if (*p < '0' || *p > '9') {
+        return false;
+    }
+    while (*p >= '0' && *p <= '9') {
+        p++;
+    }
+    return dot ? strcmp(p, dot) == 0 : (p[0] == '.' && p[1] != '\0' && strchr(p, '/') == NULL);
 }

@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.0.0-beta3
+
+### Features
+
+- Added `mic_gain_db` to `esp_lite_audio_record_cfg_t` (`-1` preserves the board setting)
+
 ## v1.0.0-beta2
 
 ### Changes

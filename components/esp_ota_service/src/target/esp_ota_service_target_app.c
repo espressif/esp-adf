@@ -12,7 +12,6 @@
 #include "esp_log.h"
 #include "esp_ota_ops.h"
 #include "esp_partition.h"
-#include "esp_flash_encrypt.h"
 #include "esp_app_format.h"
 #include "spi_flash_mmap.h"
 #include "esp_ota_service_target_app.h"
@@ -76,7 +75,7 @@ static esp_err_t app_open(esp_ota_service_target_t *self, const char *partition_
         return ret;
     }
 
-    if (esp_flash_encryption_enabled()) {
+    if (priv->update_partition->encrypted) {
         ESP_LOGI(TAG, "Flash encryption is ENABLED - OTA writes will be encrypted transparently");
     }
 

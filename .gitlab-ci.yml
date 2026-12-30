@@ -3,6 +3,7 @@ include:
     ref: 'main'
     file:
       - '/ci/gitlab_templates/standard-pipeline.yml'
+  - local: '/.gitlab/ci/adf-lang.yml'
 
 variables:
   # Must match include.ref. ci-tools templates are consumed from the default branch.

@@ -19,6 +19,7 @@
 #include "esp_rtc.h"
 #include "esp_sip_service_ops.h"
 #include "media_lib_os.h"
+#include "sip_dtmf.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -117,20 +118,21 @@ typedef struct {
  */
 typedef struct {
     media_lib_mutex_handle_t  lock;                     /*!< Serializes the downlink state and track manager */
-    esp_media_track_mngr_t *mngr;                     /*!< Track manager that caches received frames */
-    esp_media_provider_t    provider;                 /*!< Provider exposed to the linked media sink */
-    bool                    need_global_cache;        /*!< Interleaved A/V cache requested by the sink */
-    uint32_t                audio_cache_size;         /*!< Per-audio-track cache size in bytes */
-    uint32_t                video_cache_size;         /*!< Per-video-track / global cache size in bytes */
-    uint32_t                audio_pts;                /*!< Next estimated audio PTS in milliseconds */
-    uint32_t                video_pts;                /*!< Next estimated video PTS in milliseconds */
-    uint32_t                audio_frame_duration_ms;  /*!< Audio frame duration in ms; 0 uses wall clock */
-    uint32_t                video_frame_duration_ms;  /*!< Video frame duration in ms; 0 uses wall clock */
-    int64_t                 start_time_us;            /*!< `esp_timer_get_time()` captured at session begin */
-    bool                    audio_track_added;        /*!< true after the audio track exists */
-    bool                    video_track_added;        /*!< true after the video track exists */
-    bool                    need_reset;               /*!< Drop the tracks of the finished call on the next one */
-    bool                    prepared;                 /*!< true after prepare_call for this call */
+    esp_media_track_mngr_t   *mngr;                     /*!< Track manager that caches received frames */
+    esp_media_provider_t      provider;                 /*!< Provider exposed to the linked media sink */
+    bool                      need_global_cache;        /*!< Interleaved A/V cache requested by the sink */
+    uint32_t                  audio_cache_size;         /*!< Per-audio-track cache size in bytes */
+    uint32_t                  video_cache_size;         /*!< Per-video-track / global cache size in bytes */
+    uint32_t                  audio_pts;                /*!< Next estimated audio PTS in milliseconds */
+    uint32_t                  video_pts;                /*!< Next estimated video PTS in milliseconds */
+    uint32_t                  audio_frame_duration_ms;  /*!< Audio frame duration in ms; 0 uses wall clock */
+    uint32_t                  video_frame_duration_ms;  /*!< Video frame duration in ms; 0 uses wall clock */
+    int64_t                   start_time_us;            /*!< `esp_timer_get_time()` captured at session begin */
+    bool                      audio_track_added;        /*!< true after the audio track exists */
+    bool                      video_track_added;        /*!< true after the video track exists */
+    bool                      need_reset;               /*!< Drop the tracks of the finished call on the next one */
+    bool                      prepared;                 /*!< true after prepare_call for this call */
+    sip_dtmf_state_t          dtmf;                     /*!< RFC 2833 tone deduplication state */
 } sip_downlink_state_t;
 
 /**

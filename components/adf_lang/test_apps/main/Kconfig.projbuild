@@ -1,0 +1,9 @@
+menu "ADF language tests"
+    config ADF_LANG_TEST_STANDALONE_CLI
+        bool "Run standalone interactive CLI lifecycle instead of Unity"
+        default n
+        help
+            Give the CLI exclusive ownership of the console. Send hil_ping and
+            hil_stop; stop/destroy results are checked after a software reboot.
+            Do not enable for the normal Unity CI firmware.
+endmenu

@@ -239,12 +239,23 @@ static esp_err_t append_db_item(esp_playlist_ctx_t *ctx, esp_media_id_t media_id
     return ESP_OK;
 }
 
-static esp_err_t append_inline_item(esp_playlist_ctx_t *ctx, const char *name, const char *url)
+static esp_err_t validate_item_strings(const char *name, const char *url)
 {
-    if (!ctx || !name || !url) {
+    if (name == NULL || url == NULL) {
         return ESP_ERR_INVALID_ARG;
     }
-    esp_err_t ret = reserve_items(ctx, 1);
+    if (strlen(name) >= ESP_PLAYLIST_MEDIA_NAME_MAX || strlen(url) >= ESP_PLAYLIST_URL_MAX) {
+        return ESP_ERR_INVALID_SIZE;
+    }
+    return ESP_OK;
+}
+
+static esp_err_t append_inline_item(esp_playlist_ctx_t *ctx, const char *name, const char *url)
+{
+    if (!ctx) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    esp_err_t ret = validate_item_strings(name, url);
     if (ret != ESP_OK) {
         return ret;
     }
@@ -254,6 +265,12 @@ static esp_err_t append_inline_item(esp_playlist_ctx_t *ctx, const char *name, c
         free(name_copy);
         free(url_copy);
         return ESP_ERR_NO_MEM;
+    }
+    ret = reserve_items(ctx, 1);
+    if (ret != ESP_OK) {
+        free(name_copy);
+        free(url_copy);
+        return ret;
     }
     epl_playlist_item_t *item = &ctx->items[ctx->item_count++];
     item->source = EPL_PLAYLIST_ITEM_INLINE;
@@ -295,6 +312,10 @@ static esp_err_t fill_info(esp_playlist_ctx_t *ctx, int index, esp_playlist_info
     const char *url = NULL;
     esp_media_db_meta_t db_item = {0};
     esp_err_t ret = get_item_strings(ctx, index, &name, &url, &db_item);
+    if (ret != ESP_OK) {
+        return ret;
+    }
+    ret = validate_item_strings(name, url);
     if (ret != ESP_OK) {
         return ret;
     }
@@ -456,7 +477,19 @@ esp_err_t esp_playlist_import_media(esp_playlist_handle_t handle, esp_media_db_h
             break;
         }
         bool matched = media_matches_filter(&item, filter);
+        esp_err_t item_ret = ESP_OK;
+        if (matched) {
+            item_ret = validate_item_strings(item.name, item.url);
+        }
         epl_media_lib_free_media(&item);
+        if (matched && item_ret == ESP_ERR_INVALID_SIZE) {
+            ESP_LOGW(TAG, "Import media: skip one catalog row, name or url exceeds the configured limit");
+            continue;
+        }
+        if (item_ret != ESP_OK) {
+            ret = item_ret;
+            break;
+        }
         if (!matched) {
             continue;
         }
@@ -478,6 +511,15 @@ esp_err_t esp_playlist_import_media(esp_playlist_handle_t handle, esp_media_db_h
     }
     ctx->media_db = media_db_handle;
     return ESP_OK;
+}
+
+esp_err_t esp_playlist_append(esp_playlist_handle_t handle, const char *name, const char *url)
+{
+    esp_err_t ret = append_inline_item(to_ctx(handle), name, url);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Append failed: %s", esp_err_to_name(ret));
+    }
+    return ret;
 }
 
 static esp_err_t playlist_populate_from_cjson(esp_playlist_ctx_t *ctx, cJSON *root)

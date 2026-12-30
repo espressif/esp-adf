@@ -14,6 +14,7 @@
 #include "esp_err.h"
 #include "esp_live_photo_extractor.h"
 #include "esp_live_photo_muxer.h"
+#include "esp_mjpeg_extractor.h"
 #include "esp_mp4_extractor.h"
 #include "esp_vfs.h"
 #include "mp4_muxer.h"
@@ -198,24 +199,17 @@ static esp_muxer_handle_t open_muxer(void)
 
 static void build_fake_jpeg(uint8_t *dst, uint8_t id)
 {
-    dst[0] = 0xFF;
-    dst[1] = 0xD8;
-    dst[2] = 0xFF;
-    dst[3] = 0xDA;
-    dst[4] = 0x00;
-    dst[5] = 0x08;
-    dst[6] = id;
-    dst[7] = 0x11;
-    dst[8] = 0x22;
-    dst[9] = 0x33;
-    dst[10] = 0x44;
-    dst[11] = 0x55;
-    for (int i = 0; i < 32; i++) {
-        uint8_t value = (uint8_t)(0x20 + id + i);
-        dst[12 + i] = (value == 0xFF) ? 0x20 : value;
+    /* Include a 16x16 baseline frame header so MJPEG can probe the same frames. */
+    static const uint8_t header[] = {
+        0xFF, 0xD8, 0xFF, 0xC0, 0, 11, 8, 0, 16, 0, 16, 1, 1, 0x11, 0,
+        0xFF, 0xDA, 0, 8, 1, 1, 0, 0, 63, 0,
+    };
+    memcpy(dst, header, sizeof(header));
+    for (size_t i = sizeof(header); i < LIVE_PHOTO_JPEG_LEN - 2; i++) {
+        dst[i] = (uint8_t)(0x20 + id + i);
     }
-    dst[44] = 0xFF;
-    dst[45] = 0xD9;
+    dst[LIVE_PHOTO_JPEG_LEN - 2] = 0xFF;
+    dst[LIVE_PHOTO_JPEG_LEN - 1] = 0xD9;
 }
 
 static void prepare_frames(void)
@@ -349,6 +343,18 @@ TEST_CASE("reject bad muxer and extractor arguments", "[esp_live_photo]")
     ram_unmount();
 }
 
+static void check_auto_type(esp_extractor_config_t cfg, esp_extractor_type_t expected)
+{
+    esp_extractor_handle_t extractor = NULL;
+    esp_extractor_type_t detected = ESP_EXTRACTOR_TYPE_NONE;
+    cfg.type = ESP_EXTRACTOR_TYPE_NONE;
+    TEST_ASSERT_EQUAL(ESP_EXTRACTOR_ERR_OK, esp_extractor_open(&cfg, &extractor));
+    TEST_ASSERT_EQUAL(ESP_EXTRACTOR_ERR_OK, esp_extractor_parse_stream(extractor));
+    TEST_ASSERT_EQUAL(ESP_EXTRACTOR_ERR_OK, esp_extractor_get_extractor_type(extractor, &detected));
+    TEST_ASSERT_EQUAL(ESP_EXTRACTOR_ERR_OK, esp_extractor_close(extractor));
+    TEST_ASSERT_EQUAL(expected, detected);
+}
+
 TEST_CASE("extracted cover and video frames match checksum and pts", "[esp_live_photo]")
 {
     esp_muxer_video_stream_info_t video = {
@@ -402,6 +408,17 @@ TEST_CASE("extracted cover and video frames match checksum and pts", "[esp_live_
     TEST_ASSERT_EQUAL(ESP_MUXER_ERR_OK, esp_muxer_close(muxer));
     TEST_ASSERT_GREATER_THAN(0, s_ram.size);
 
+    /* A Motion Photo and MJPEG both start with JPEG SOI. Verify automatic selection
+       with both extractors installed, then exercise the explicit type below. */
+    TEST_ASSERT_EQUAL(ESP_EXTRACTOR_ERR_OK, esp_mjpeg_extractor_register());
+    s_ram.pos = 0;
+    check_auto_type(extract_cfg, ESP_EXTRACTOR_TYPE_LIVE_PHOTO);
+    ram_file_t mjpeg = {.data = (uint8_t *)s_frames, .size = sizeof(s_frames)};
+    extract_cfg.in_ctx = &mjpeg;
+    check_auto_type(extract_cfg, ESP_EXTRACTOR_TYPE_MJPEG);
+    TEST_ASSERT_EQUAL(ESP_EXTRACTOR_ERR_OK, esp_mjpeg_extractor_unregister());
+
+    extract_cfg.in_ctx = &s_ram;
     s_ram.pos = 0;
     TEST_ASSERT_EQUAL(ESP_EXTRACTOR_ERR_OK, esp_extractor_open(&extract_cfg, &extractor));
     TEST_ASSERT_EQUAL(ESP_EXTRACTOR_ERR_OK, esp_extractor_parse_stream(extractor));

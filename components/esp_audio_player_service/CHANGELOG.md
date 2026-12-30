@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.0.0-beta4
+
+### Bug Fixes
+
+- Skip `get_position` and `get_duration` queries in MCP `get_status` while the stream is `IDLE`
+
 ## v1.0.0-beta3
 
 ### Changes

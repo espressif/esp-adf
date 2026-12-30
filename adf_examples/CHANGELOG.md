@@ -1,5 +1,15 @@
 # Changelog
 
+## v1.0.0-beta4
+
+### Features
+
+- Added paired Arduino and MicroPython examples under `lang/` (`basic`, `audio`, `video`, `network`, and `ai`)
+
+### Changes
+
+- Configure microphone gain via `esp_lite_audio_record_cfg_t::mic_gain_db` and `ESP_LLM_XIAOZHI_UPLINK_FRAME_SIZE_MS` in `esp_llm_xiaozhi_lite_app`
+
 ## v1.0.0-beta3
 
 ### Changes

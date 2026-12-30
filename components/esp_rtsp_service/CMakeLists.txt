@@ -7,7 +7,7 @@ if(CONFIG_ESP_RTSP_SERVICE_SERVER_SUPPORT)
 endif()
 
 if(CONFIG_ESP_RTSP_SERVICE_SRC_SUPPORT)
-    list(APPEND srcs "src/esp_rtsp_src.c")
+    list(APPEND srcs "src/esp_rtsp_src.c" "src/rtsp_live.c" "src/rtsp_rtp.c")
 endif()
 
 if(CONFIG_ESP_RTSP_SERVICE_SINK_SUPPORT OR CONFIG_ESP_RTSP_SERVICE_SERVER_SUPPORT)
@@ -24,6 +24,7 @@ endif()
 
 idf_component_register(
     SRCS         ${srcs}
+    PRIV_REQUIRES tcp_transport lwip mbedtls esp_timer
     INCLUDE_DIRS "include"
     PRIV_INCLUDE_DIRS "private_inc"
     EMBED_TXTFILES ${embed_files}

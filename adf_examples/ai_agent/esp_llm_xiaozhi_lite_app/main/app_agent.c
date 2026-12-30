@@ -12,10 +12,6 @@
 #include "esp_timer.h"
 #include "sdkconfig.h"
 
-#include "dev_audio_codec.h"
-#include "esp_board_manager.h"
-#include "esp_board_manager_defs.h"
-#include "esp_codec_dev.h"
 #include "esp_llm_common.h"
 #include "esp_mcp_property.h"
 #include "esp_mcp_tool.h"
@@ -28,7 +24,6 @@
 #define APP_IO_STACK_BYTES     (4096U)
 #define APP_DOWNLINK_BYTES     (4096U)
 #define APP_OPUS_BITRATE       (24000U)
-#define APP_RECORD_FRAME_MS    (60U)
 #define APP_UI_TEXT_BYTES      (512U)
 
 #define APP_US_PER_SECOND     (1000000LL)
@@ -365,7 +360,8 @@ esp_err_t app_audio_create(app_t *app, bool record)
     if (record) {
         cfg.record.audio_info.codec = ESP_AUDIO_TYPE_OPUS;
         cfg.record.audio_info.bitrate = APP_OPUS_BITRATE;
-        cfg.record.frame_ms = APP_RECORD_FRAME_MS;
+        cfg.record.frame_ms = ESP_LLM_XIAOZHI_UPLINK_FRAME_SIZE_MS;
+        cfg.record.mic_gain_db = CONFIG_XIAOZHI_LITE_INPUT_GAIN;
 #ifdef CONFIG_XIAOZHI_LITE_WAKEWORD
         cfg.record.afe.mask = ESP_LITE_AUDIO_AFE_WAKEWORD;
 #endif  /* CONFIG_XIAOZHI_LITE_WAKEWORD */
@@ -453,22 +449,6 @@ esp_err_t app_agent_start(app_t *app)
     }
     if (ret == ESP_OK) {
         ret = esp_service_start(ESP_SERVICE_BASE(app->audio));
-    }
-    if (ret == ESP_OK) {
-        dev_audio_codec_handles_t *adc = NULL;
-        ret = esp_board_manager_get_device_handle(ESP_BOARD_DEVICE_NAME_AUDIO_ADC, (void **)&adc);
-        if (ret == ESP_OK && (adc == NULL || adc->codec_dev == NULL)) {
-            ESP_LOGE(TAG, "Set microphone gain failed: ADC device handle is unavailable");
-            ret = ESP_FAIL;
-        } else if (ret == ESP_OK) {
-            int gain_ret = esp_codec_dev_set_in_gain(adc->codec_dev, CONFIG_XIAOZHI_LITE_INPUT_GAIN);
-            if (gain_ret == ESP_CODEC_DEV_NOT_SUPPORT) {
-                ESP_LOGW(TAG, "Set microphone gain skipped: ADC does not support input gain");
-            } else if (gain_ret != ESP_CODEC_DEV_OK) {
-                ESP_LOGE(TAG, "Set microphone gain failed: codec returned %d", gain_ret);
-                ret = ESP_FAIL;
-            }
-        }
     }
     if (ret == ESP_OK) {
         ret = esp_lite_audio_service_enable_playback(app->audio, false);

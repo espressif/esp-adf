@@ -1,0 +1,34 @@
+--- a/esp_gmf_video_dec.c
++++ b/esp_gmf_video_dec.c
+@@ -18,6 +18,8 @@
+ #include "esp_gmf_oal_mutex.h"
+ #include "freertos/FreeRTOS.h"
+ #include "freertos/queue.h"
++#include "freertos/task.h"
++#include "esp_video_dec_h264.h"
+
+ #define TAG "VDEC_EL"
+
+@@ -54,6 +56,7 @@
+  */
+ typedef struct {
+     esp_gmf_video_element_t  parent;           /*!< Video element parent */
++    TickType_t               last_idle_tick;   /*!< Per-decoder scheduling interval */
+     uint32_t                 out_format;       /*!< Video decoder output codec */
+     uint32_t                 codec_cc;         /*!< Codec FourCC used to find decoder if user set it */
+     bool                     vdec_bypass;      /*!< Whether decoder is bypassed or not */
+@@ -435,6 +438,14 @@
+     esp_gmf_payload_t *out_load = NULL;
+     if (vdec->vdec_bypass) {
+         return vdec_bypass(vdec, in, out);
++    }
++    // A backlogged software H.264 decoder can run continuously on S31.
++    // Block between frames, before acquiring either port. A taskYIELD
++    // alone cannot schedule the lower-priority idle task.
++    if (get_prefer_codec(vdec) == ESP_VIDEO_DEC_SW_H264_TAG &&
++        (TickType_t)(xTaskGetTickCount() - vdec->last_idle_tick) >= pdMS_TO_TICKS(100)) {
++        vTaskDelay(1);
++        vdec->last_idle_tick = xTaskGetTickCount();
+     }
+     int ret = esp_gmf_port_acquire_in(in, &in_load, ESP_GMF_ELEMENT_GET(vdec)->in_attr.data_size, -1);
+     ESP_GMF_PORT_ACQUIRE_IN_CHECK(TAG, ret, ret, goto __vid_proc_release;);

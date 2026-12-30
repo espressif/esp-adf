@@ -95,6 +95,8 @@ typedef struct {
     esp_capture_audio_src_if_t                      base;
     esp_codec_dev_handle_t                          record_handle;
     const char                                     *mic_layout;
+    uint8_t                                         tdm_slots;
+    uint16_t                                        tdm_mask;
     const char                                     *service_name;
     esp_ai_audio_feature_t                          features;
     esp_capture_audio_info_t                        input_info;
@@ -1419,17 +1421,18 @@ static esp_capture_err_t a_start(esp_capture_audio_src_if_t *b)
          return ESP_CAPTURE_ERR_INTERNAL;
      }
 
-    if (s->record_handle) {
-        esp_codec_dev_sample_info_t di = {.sample_rate = s->input_info.sample_rate,
-                                          .bits_per_sample = s->input_info.bits_per_sample,
-                                          .channel = s->input_info.channel};
-        if (esp_codec_dev_open(s->record_handle, &di) != ESP_OK) {
-            ESP_LOGE(TAG, "Failed to open record codec device");
-            /* The pipeline and its task already exist; release them now. */
-            a_stop(b);
-            return ESP_CAPTURE_ERR_INTERNAL;
-        }
-    }
+     if (s->record_handle) {
+         esp_codec_dev_sample_info_t di = {.sample_rate = s->input_info.sample_rate,
+                                           .bits_per_sample = s->input_info.bits_per_sample,
+                                           .channel = s->tdm_slots ? s->tdm_slots : s->input_info.channel,
+                                           .channel_mask = s->tdm_mask};
+         if (esp_codec_dev_open(s->record_handle, &di) != ESP_OK) {
+             ESP_LOGE(TAG, "Failed to open record codec device");
+             /* The pipeline and its task already exist; release them now. */
+             a_stop(b);
+             return ESP_CAPTURE_ERR_INTERNAL;
+         }
+     }
 
     if (apply_settings(s) != ESP_OK) {
         a_stop(b);
@@ -1817,6 +1820,8 @@ esp_capture_audio_src_if_t *esp_ai_audio_new_src(esp_ai_audio_src_cfg_t *cfg)
 
     s->record_handle = cfg->record_handle;
     s->mic_layout = cfg->mic_layout;
+    s->tdm_slots = cfg->tdm_slots;
+    s->tdm_mask = cfg->tdm_mask;
     s->service_name = cfg->service_name ? cfg->service_name : ESP_AUDIO_CAPTURE_SERVICE_NAME;
     s->pool = cfg->pool;
 

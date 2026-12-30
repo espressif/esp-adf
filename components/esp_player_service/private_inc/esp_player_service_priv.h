@@ -106,6 +106,7 @@ typedef struct player_stream_slot {
     volatile bool                 auto_advance_pending;                               /*!< Defer task should advance this slot */
     volatile uint32_t             transport_gen;                                      /*!< Bumped by user transport calls (under ctrl_lock) */
     volatile uint32_t             advance_gen;                                        /*!< transport_gen seen when FINISHED was raised */
+    bool                          muted;                                              /*!< Suppress stream gain */
     uint8_t                       volume;                                             /*!< Stream ALC volume 0-100 */
     bool                          id3_parse_enable;                                   /*!< Stored ID3 parse preference */
     player_mix_slot_t             mix;                                                /*!< Mix / preemption state */
@@ -156,7 +157,7 @@ player_stream_slot_t *ps_find_slot_by_stream(esp_player_service_t *service, esp_
 esp_err_t ps_player_err_to_esp(esp_player_err_t err);
 void ps_emit_service_event(esp_player_service_t *service, esp_media_stream_id_t stream,
                            esp_player_service_event_type_t type, void *data, uint32_t data_len);
-esp_err_t ps_apply_stream_volume(player_stream_slot_t *slot, uint8_t volume);
+esp_err_t ps_apply_stream_volume(player_stream_slot_t *slot, uint8_t volume, bool muted);
 esp_err_t ps_ensure_player(esp_player_service_t *service, player_stream_slot_t *slot,
                            esp_media_stream_id_t stream);
 esp_err_t ps_open_audio_out(esp_player_service_t *service);
@@ -218,6 +219,13 @@ static inline void ps_slot_cancel_auto_advance(player_stream_slot_t *slot)
 {
     slot->transport_gen++;
     slot->auto_advance_pending = false;
+}
+
+static inline void ps_slot_reset_pause(player_stream_slot_t *slot)
+{
+    slot->mix.user_paused = false;
+    slot->mix.preempt_paused = false;
+    slot->mix.preempt_dropped = false;
 }
 
 static inline bool ps_state_needs_stop(esp_player_state_t st)

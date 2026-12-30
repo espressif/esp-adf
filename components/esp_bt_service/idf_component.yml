@@ -8,6 +8,11 @@ url: https://github.com/espressif/esp-adf/tree/master/components/esp_bt_service
 documentation: "https://github.com/espressif/esp-adf/blob/master/components/esp_bt_service/README.md"
 issues: "https://github.com/espressif/esp-adf/issues"
 
+files:
+  exclude:
+    - "test_apps/**/*"
+    - "agent.md"
+
 tags:
   - "bt_service"
   - "esp_service"

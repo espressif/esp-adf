@@ -58,10 +58,11 @@ typedef struct {
  * @brief  Record path configuration
  */
 typedef struct {
-    bool                      enable;      /*!< Enable record path */
-    esp_media_audio_info_t    audio_info;  /*!< Record track format (0 fields inherit top-level audio_info) */
-    uint16_t                  frame_ms;    /*!< Capture and encoder frame duration in ms (5..120; 0 = 20) */
-    esp_lite_audio_afe_cfg_t  afe;         /*!< Audio front-end configuration */
+    bool                      enable;       /*!< Enable record path */
+    esp_media_audio_info_t    audio_info;   /*!< Record track format (0 fields inherit top-level audio_info) */
+    uint16_t                  frame_ms;     /*!< Capture and encoder frame duration in ms (5..120; 0 = 20) */
+    esp_lite_audio_afe_cfg_t  afe;          /*!< Audio front-end configuration */
+    int8_t                    mic_gain_db;  /*!< ADC gain in dB (0..60), -1 keeps the board setting */
 } esp_lite_audio_record_cfg_t;
 
 /**
@@ -101,7 +102,8 @@ typedef struct {
         .audio_info = {                                     \
             .codec = ESP_AUDIO_TYPE_PCM,                    \
         },                                                  \
-        .frame_ms = 20U,                                    \
+        .mic_gain_db = -1,                                  \
+        .frame_ms    = 20U,                                 \
     },                                                      \
     .playback = {                                           \
         .enable = true,                                     \

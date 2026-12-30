@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.0.0-beta4
+
+### Changes
+
+- Check `update_partition->encrypted` directly in `esp_ota_service_target_app.c` without requiring `esp_flash_encrypt.h`
+
 ## v1.0.0-beta3
 
 ### Changes

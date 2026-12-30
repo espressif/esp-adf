@@ -8,4 +8,6 @@ idf_component_register(
     REQUIRES
         console
         vfs
+    PRIV_REQUIRES
+        esp_driver_usb_serial_jtag
 )

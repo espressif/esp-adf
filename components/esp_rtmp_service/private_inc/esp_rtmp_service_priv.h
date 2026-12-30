@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -67,16 +68,19 @@ typedef struct {
 
 typedef struct {
     rtmp_src_handle_t       handle;
+    atomic_bool             stopping;  /*!< Reject late callbacks until the next start */
     esp_media_track_mngr_t *mngr;
     esp_media_provider_t    provider;
     size_t                  cache_size;
     size_t                  audio_cache_size;
     size_t                  video_cache_size;
     bool                    need_global_cache;
-    bool                    trust_key_frame; /*!< true: do not infer key frames from the payload */
-    bool                    video_wait_key;  /*!< Drop video until next key frame after a drop */
-    uint32_t                video_codec;     /*!< ESP_MEDIA_CODEC_* from the stream callback, 0 if unset */
-    uint32_t                drop_count;      /*!< Frames dropped since start */
+    bool                    trust_key_frame;  /*!< true: do not infer key frames from the payload */
+    bool                    video_wait_key;   /*!< Drop video until next key frame after a drop */
+    uint8_t                *video_config;     /*!< Standalone Annex B parameter sets pending the next IDR */
+    size_t                  video_config_len;
+    uint32_t                video_codec;  /*!< ESP_MEDIA_CODEC_* from the stream callback, 0 if unset */
+    uint32_t                drop_count;   /*!< Frames dropped since start */
 } rtmp_src_state_t;
 
 struct esp_rtmp_service {

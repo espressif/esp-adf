@@ -1,0 +1,13 @@
+dependencies:
+  idf:
+    version: ">=6.0"
+  espressif/arduino-esp32: "4.0.0-rc1"
+  espressif/adf_lang:
+    version: "*"
+    override_path: "../../.."
+  espressif/esp_board_manager: "*"
+  espressif/esp_bt_hub:
+    version: "~0.1.1"
+    override_path: "../../../../esp_bt_hub"
+    rules:
+      - if: "target in [esp32s31, esp32]"

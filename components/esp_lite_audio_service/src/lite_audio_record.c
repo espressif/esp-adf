@@ -404,6 +404,13 @@ static esp_err_t open_adc(esp_lite_audio_service_t *service, lite_record_ctx_t *
         return ESP_FAIL;
     }
     ctx->device = device->codec_dev;
+    if (service->cfg.record.mic_gain_db >= 0) {
+        int gain_ret = esp_codec_dev_set_in_gain(ctx->device, service->cfg.record.mic_gain_db);
+        if (gain_ret != ESP_CODEC_DEV_OK && gain_ret != ESP_CODEC_DEV_NOT_SUPPORT) {
+            ESP_LOGE(TAG, "Set microphone gain failed: codec returned %d", gain_ret);
+            return ESP_FAIL;
+        }
+    }
     char label[32] = {0};
     if (esp_codec_dev_get_data_layout_label(device->codec_dev, label, sizeof(label)) == ESP_CODEC_DEV_OK &&
         label[0] != '\0') {

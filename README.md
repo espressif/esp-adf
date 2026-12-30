@@ -29,6 +29,8 @@ The `master` branch contains the new features for **ADF v3.0**, which are active
 - **Resource Efficient**: Optimized for **low memory and CPU usage**
 - **Multi-Language App Support**: Supports development in **MicroPython**, **Arduino**, and **C/C++**
 
+See [`adf_lang`](components/adf_lang/README.md) to add `espressif/adf_lang` via ESP-IDF Component Manager, and [Get started with Arduino and MicroPython](adf_examples/lang/README.md) for prebuilt packages and paired examples. Start with FirstTone without an SD card, then explore playback, recording, Internet radio, wake words, camera preview, live streams, SIP and Tongyi voice sessions.
+
 ## ADF v3.0 Block Diagram
 
 <div align="center">
@@ -53,7 +55,7 @@ The `master` branch contains the new features for **ADF v3.0**, which are active
 
 ## Roadmap
 
-- [ ] Functional Modules: e.g., **Playlist**, **Board Manager**
+- [ ] Functional Modules: e.g., **Playlist** and other standalone media modules
 - [ ] Service Layer: e.g., **Wi-Fi Service** with **MCP (Model Context Protocol)** support
 - [ ] AI Service Integration: e.g., **OpenAI**, **Coze**, etc.
-- [ ] Expanded set of reusable product service plugins
+- [ ] Expanded set of reusable product service plugins: e.g., **RTSP / RTMP Streaming**, **SIP Calling**, **OTA Upgrade**, **Bluetooth Audio**, etc.

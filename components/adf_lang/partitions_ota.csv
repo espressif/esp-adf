@@ -1,0 +1,9 @@
+# Opt-in 16 MB layout shared by both ports. Migrating from factory requires a VFS backup.
+# Name,   Type, SubType, Offset,   Size,     Flags
+nvs,      data, nvs,     ,         0x6000,
+phy_init, data, phy,     ,         0x1000,
+otadata,  data, ota,     0x18000,  0x2000,
+ota_0,    app,  ota_0,   0x20000,  0x700000,
+ota_1,    app,  ota_1,   0x720000, 0x700000,
+model,    data, spiffs,  0xe20000, 0x080000,
+vfs,      data, fat,     0xea0000, 0x160000,

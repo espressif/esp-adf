@@ -23,6 +23,11 @@
 #include "esp_codec_dev.h"
 #if CONFIG_ESP_AUDIO_CAPTURE_SERVICE_AI_SRC_ENABLED
 #include "ai_audio/esp_ai_audio_src.h"
+#include "esp_gmf_ai_audio_helper.h"
+#if CONFIG_ESP_BOARD_PERIPH_I2S_SUPPORT && CONFIG_SOC_I2S_SUPPORTS_TDM
+#include "esp_board_periph.h"
+#include "periph_i2s.h"
+#endif  /* CONFIG_ESP_BOARD_PERIPH_I2S_SUPPORT && CONFIG_SOC_I2S_SUPPORTS_TDM */
 #endif  /* CONFIG_ESP_AUDIO_CAPTURE_SERVICE_AI_SRC_ENABLED */
 
 static const char *TAG = "AUDIO_CAPTURE";
@@ -30,116 +35,43 @@ static const char *TAG = "AUDIO_CAPTURE";
 static portMUX_TYPE s_ctx_lock = portMUX_INITIALIZER_UNLOCKED;
 static esp_audio_capture_service_ctx_t *s_ctx_list;
 
-static char label_to_afe_channel(const char *label)
+#if CONFIG_ESP_AUDIO_CAPTURE_SERVICE_AI_SRC_ENABLED
+static void discover_mic_layout(esp_audio_capture_service_ctx_t *rec, esp_ai_audio_src_cfg_t *cfg)
 {
-    if (label == NULL || label[0] == '\0') {
-        return 'N';
+    // A probe open/close can silence the next duplex capture on shared codecs.
+    const char *name = rec->cfg.dev_name ? rec->cfg.dev_name : ESP_BOARD_DEVICE_NAME_AUDIO_ADC;
+    dev_audio_codec_config_t *adc = NULL;
+    if (esp_board_manager_get_device_config(name, (void **)&adc) != ESP_OK) {
+        adc = NULL;
     }
-    if (strncmp(label, "RE", 2) == 0) {
-        return 'R';
-    }
-    if (strncmp(label, "NA", 2) == 0) {
-        return 'N';
-    }
-    /* FC/FL/FR/SL/SR/BL/BR and other mic positions map to 'M'. */
-    return 'M';
-}
-
-static int get_channel_from_label(const char *label)
-{
-    int n = 0;
-    const char *p = label;
-    if (label[0] == '\0') {
-        return n;
-    }
-    n = 1;
-    while (*p) {
-        if (*p == ',' && *(p + 1) != '\0') {
-            n++;
+    char label[24] = {0};
+    if (esp_codec_dev_get_data_layout_label(rec->record_handle, label, sizeof(label)) == ESP_CODEC_DEV_OK &&
+        esp_gmf_ai_audio_ch_layout_to_sr_format(label, rec->mic_layout, sizeof(rec->mic_layout)) == ESP_GMF_ERR_OK) {
+#if CONFIG_ESP_BOARD_PERIPH_I2S_SUPPORT && CONFIG_SOC_I2S_SUPPORTS_TDM
+        // The codec expects the full TDM frame width. AFE sees only the selected slots.
+        periph_i2s_config_t *bus = NULL;
+        if (adc && adc->i2s_cfg.name && esp_board_periph_get_config(adc->i2s_cfg.name, (void **)&bus) == ESP_OK &&
+            bus && bus->mode == I2S_COMM_MODE_TDM) {
+            const i2s_tdm_slot_config_t *slots = &bus->i2s_cfg.tdm.slot_cfg;
+            if (slots->total_slot > 0 && (size_t)__builtin_popcount(slots->slot_mask) == strlen(rec->mic_layout)) {
+                cfg->tdm_slots = slots->total_slot;
+                cfg->tdm_mask = slots->slot_mask;
+            }
         }
-        p++;
-    }
-    return n;
-}
-
-static void discover_mic_layout(esp_audio_capture_service_ctx_t *rec)
-{
-    char label[20];
-    label[0] = 0;
-    const char *dev_name = rec->cfg.dev_name ? rec->cfg.dev_name : ESP_BOARD_DEVICE_NAME_AUDIO_ADC;
-    dev_audio_codec_config_t *adc_cfg = NULL;
-    if (esp_board_manager_get_device_config(dev_name, (void **)&adc_cfg) != ESP_OK ||
-        adc_cfg == NULL ||
-        adc_cfg->codec_adc_cfg.label == NULL) {
-        strlcpy(rec->mic_layout, "MR", sizeof(rec->mic_layout));
+#endif  /* CONFIG_ESP_BOARD_PERIPH_I2S_SUPPORT && CONFIG_SOC_I2S_SUPPORTS_TDM */
         return;
     }
-    esp_codec_dev_sample_info_t fs = {
-        .bits_per_sample = 16,
-        .channel = get_channel_from_label(adc_cfg->codec_adc_cfg.label),
-        .sample_rate = 16000,
-    };
-    int ret = esp_codec_dev_open(rec->record_handle, &fs);
-    if (ret == ESP_OK) {
-        esp_codec_dev_get_data_layout_label(rec->record_handle, label, sizeof(label));
-        esp_codec_dev_close(rec->record_handle);
+    if (!adc || esp_gmf_ai_audio_ch_layout_to_sr_format(adc->codec_adc_cfg.label, rec->mic_layout,
+                                                        sizeof(rec->mic_layout)) != ESP_GMF_ERR_OK) {
+        strlcpy(rec->mic_layout, "MR", sizeof(rec->mic_layout));
+    } else if (strlen(rec->mic_layout) == 4) {
+        // Four-slot board labels are in logical order. The default capture order is 1, 3, 2, 4.
+        char second = rec->mic_layout[1];
+        rec->mic_layout[1] = rec->mic_layout[2];
+        rec->mic_layout[2] = second;
     }
-    // Fallback
-    if (label[0] == 0) {
-        const char *ch_start[4];
-        int ch_num = 1;
-        ch_start[0] = adc_cfg->codec_adc_cfg.label;
-        const char *p = ch_start[0];
-        while (*p) {
-            if (*p == ',' && *(p + 1) != '\0') {
-                if (ch_num >= 4) {
-                    break;
-                }
-                ch_start[ch_num++] = p + 1;
-            }
-            p++;
-        }
-        if (ch_num == 4) {
-            // 1,3,2,4
-            int n = 0;
-            uint8_t order[4] = {0, 2, 1, 3};
-            for (int i = 0; i < ch_num && n + 1 < (int)sizeof(label); i++) {
-                const char *ch_label = ch_start[order[i]];
-                while (*ch_label != ' ' && *ch_label != ',' && *ch_label != '\0' &&
-                       n + 1 < (int)sizeof(label)) {
-                    label[n++] = *ch_label++;
-                }
-                label[n++] = i < ch_num - 1 ? ',' : '\0';
-            }
-        }
-    }
-
-    /* Both the codec label and the truncated fallback may lack a terminator. */
-    label[sizeof(label) - 1] = '\0';
-
-    int total_channel = 0;
-    const char *p = label;
-    while (*p != '\0' && total_channel + 1 < (int)sizeof(rec->mic_layout)) {
-        while (*p == ' ' || *p == ',') {
-            p++;
-        }
-        if (*p == '\0') {
-            break;
-        }
-        char token[4] = {0};
-        size_t n = 0;
-        /* Consume the whole token; only its prefix is needed for mapping. */
-        while (*p != '\0' && *p != ',' && *p != ' ') {
-            if (n + 1 < sizeof(token)) {
-                token[n++] = *p;
-            }
-            p++;
-        }
-        rec->mic_layout[total_channel++] = label_to_afe_channel(token);
-    }
-    rec->mic_layout[total_channel] = '\0';
-    ESP_LOGI(TAG, "mic_layout: %s ch: %d", rec->mic_layout, total_channel);
 }
+#endif  /* CONFIG_ESP_AUDIO_CAPTURE_SERVICE_AI_SRC_ENABLED */
 
 static esp_err_t init_record_handle(esp_audio_capture_service_ctx_t *rec)
 {
@@ -151,7 +83,6 @@ static esp_err_t init_record_handle(esp_audio_capture_service_ctx_t *rec)
         return ESP_ERR_NOT_FOUND;
     }
     rec->record_handle = codec_handle->codec_dev;
-    discover_mic_layout(rec);
     return ESP_OK;
 }
 
@@ -179,10 +110,11 @@ static esp_err_t create_sources(esp_audio_capture_service_ctx_t *rec)
     }
     esp_ai_audio_src_cfg_t ai_cfg = {
         .record_handle = rec->record_handle,
-        .mic_layout = rec->mic_layout[0] ? rec->mic_layout : NULL,
+        .mic_layout = rec->mic_layout,
         .pool = rec->cfg.pool,
         .service_name = service_name,
     };
+    discover_mic_layout(rec, &ai_cfg);
     rec->ai_aud_src = esp_ai_audio_new_src(&ai_cfg);
     if (rec->ai_aud_src == NULL) {
         return ESP_ERR_NO_MEM;

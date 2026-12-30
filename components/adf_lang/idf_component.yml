@@ -1,0 +1,162 @@
+version: "1.0.0-beta1"
+description: C API, Arduino classes and MicroPython module over ADF media and platform services
+url: https://github.com/espressif/esp-adf/tree/master/components/adf_lang
+documentation: "https://github.com/espressif/esp-adf/blob/master/components/adf_lang/README.md"
+issues: "https://github.com/espressif/esp-adf/issues"
+
+files:
+  exclude:
+    - "test_apps/**/*"
+    - "**/__pycache__/**/*"
+    - "**/*.pyc"
+
+targets:
+  - esp32
+  - esp32s3
+  - esp32s31
+  - esp32p4
+
+tags:
+  - "arduino"
+  - "micropython"
+  - "esp_service"
+  - "adf"
+
+dependencies:
+  idf:
+    version: ">=5.5"
+  espressif/esp_board_manager:
+    require: public
+    version: "~1.0.0-beta2"
+  espressif/esp_codec_dev:
+    require: private
+    version: "~2.0.0-rc1"
+  espressif/cjson:
+    require: private
+    version: "*"
+  espressif/media_lib_sal:
+    require: private
+    version: "~1.0"
+  espressif/esp_audio_codec:
+    require: private
+    version: "*"
+  espressif/esp_extractor:
+    require: private
+    version: "*"
+  espressif/esp_muxer:
+    require: private
+    version: "*"
+  espressif/esp_video_codec:
+    require: private
+    version: "*"
+  espressif/adf_event_hub:
+    require: private
+    version: "~1.0.0-beta2"
+    override_path: "../adf_event_hub"
+  espressif/esp_service:
+    require: private
+    version: "~1.0.0-beta3"
+    override_path: "../esp_service"
+  espressif/esp_media_service:
+    require: private
+    version: "~1.0.0-beta1"
+    override_path: "../esp_media_service"
+  espressif/esp_player_service:
+    require: private
+    version: "~1.0.0-beta2"
+    override_path: "../esp_player_service"
+  espressif/esp_audio_player_service:
+    require: private
+    version: "~1.0.0-beta3"
+    override_path: "../esp_audio_player_service"
+  espressif/esp_video_player_service:
+    require: private
+    version: "~1.0.0-beta3"
+    override_path: "../esp_video_player_service"
+  espressif/esp_capture_service:
+    require: private
+    version: "~1.0.0-beta1"
+    override_path: "../esp_capture_service"
+  espressif/esp_audio_capture_service:
+    require: private
+    version: "~1.0.0-beta3"
+    override_path: "../esp_audio_capture_service"
+  espressif/esp_video_capture_service:
+    require: private
+    version: "~1.0.0-beta3"
+    override_path: "../esp_video_capture_service"
+  espressif/esp_playlist:
+    require: private
+    version: "~1.0.0-beta3"
+    override_path: "../esp_playlist"
+  espressif/esp_live_photo:
+    require: private
+    version: "~1.0.1"
+    override_path: "../esp_live_photo"
+  espressif/esp_rtsp_service:
+    require: private
+    version: "~1.0.0-beta2"
+    override_path: "../esp_rtsp_service"
+  espressif/esp_rtmp_service:
+    require: private
+    version: "~1.0.0-beta2"
+    override_path: "../esp_rtmp_service"
+  espressif/esp_sip_service:
+    require: private
+    version: "~1.0.0-beta2"
+    override_path: "../esp_sip_service"
+  espressif/esp_wifi_service:
+    require: private
+    version: "~1.0.0-beta3"
+    override_path: "../esp_wifi_service"
+  espressif/esp_button_service:
+    require: private
+    version: "~1.0.0-beta3"
+    override_path: "../esp_button_service"
+  espressif/esp_ota_service:
+    require: private
+    version: "~1.0.0-beta3"
+    override_path: "../esp_ota_service"
+  espressif/esp_config_manager:
+    require: private
+    version: "~1.0.0-beta2"
+    override_path: "../esp_config_manager"
+  espressif/esp_llm_tongyi:
+    require: private
+    version: "~1.0.0-beta2"
+    override_path: "../esp_llm_tongyi"
+    # Kconfig omits ADF_LANG_AGENT when playback or capture is disabled.
+    rules: &agent_rules
+      - if: "$CONFIG{ADF_LANG_PLAYER} == True && ($CONFIG{ADF_LANG_CAPTURE} == True && $CONFIG{ADF_LANG_AGENT} == True)"
+  espressif/esp_llm_xiaozhi:
+    require: private
+    version: "~1.0.0-beta3"
+    override_path: "../esp_llm_xiaozhi"
+    rules: *agent_rules
+  espressif/esp_llm_coze:
+    require: private
+    version: "~1.0.0-beta2"
+    override_path: "../esp_llm_coze"
+    rules: *agent_rules
+  espressif/esp_lite_audio_service:
+    require: private
+    version: "~1.0.0-beta2"
+    override_path: "../esp_lite_audio_service"
+    rules: *agent_rules
+  espressif/esp_bt_service:
+    require: private
+    version: "~1.0.0-beta2"
+    override_path: "../esp_bt_service"
+    rules:
+      - if: "target in [esp32s31, esp32]"
+      - if: "$CONFIG{ADF_LANG_PLAYER} == True"
+      - if: "$CONFIG{APP_NO_BLOBS} == False"
+      - if: "$CONFIG{BT_ENABLED} == True"
+      - if: "$CONFIG{BT_BLUEDROID_ENABLED} == True"
+      - if: "$CONFIG{BT_CLASSIC_ENABLED} == True"
+      - if: "$CONFIG{BT_A2DP_ENABLE} == True"
+      - if: "$CONFIG{BT_A2DP_USE_EXTERNAL_CODEC} == True"
+      - if: "$CONFIG{ADF_LANG_BT_AUDIO} == True"
+
+examples:
+  - path: "./examples/first_tone"

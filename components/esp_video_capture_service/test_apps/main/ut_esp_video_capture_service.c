@@ -5,6 +5,7 @@
  * See LICENSE file for details.
  */
 
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -35,8 +36,8 @@ void esp_video_capture_service_ut_force_link(void)  { }
 typedef struct {
     uint32_t          open_count;
     uint32_t          close_count;
-    uint32_t          audio_packets;
-    uint32_t          video_packets;
+    atomic_uint       audio_packets;
+    atomic_uint       video_packets;
     uint32_t          bytes;
     esp_muxer_type_t  last_type;
 } fake_muxer_stats_t;
@@ -215,9 +216,9 @@ static void acquire_frame(const esp_media_provider_t *provider, esp_media_track_
     TEST_ASSERT_EQUAL(ESP_OK, esp_media_provider_release_frame(provider, &frame));
 }
 
-static void drain_stream(esp_capture_service_t *capture, esp_media_stream_id_t stream, uint16_t rounds)
+static void drain_streams(esp_capture_service_t *capture, uint16_t stream_num)
 {
-    for (uint16_t i = 0; i < rounds; i++) {
+    for (esp_media_stream_id_t stream = 0; stream < stream_num; stream++) {
         esp_media_frame_t frame = {
             .type = ESP_MEDIA_TRACK_TYPE_VIDEO,
         };
@@ -228,8 +229,8 @@ static void drain_stream(esp_capture_service_t *capture, esp_media_stream_id_t s
         while (esp_capture_service_acquire_frame(capture, stream, &frame, 0) == ESP_OK) {
             esp_capture_service_release_frame(capture, stream, &frame);
         }
-        vTaskDelay(pdMS_TO_TICKS(20));
     }
+    vTaskDelay(pdMS_TO_TICKS(20));
 }
 
 /* The fake source fills its last buffer with 0xff, so a white pixel only proves the overlay when the
@@ -281,6 +282,23 @@ TEST_CASE("video rec service create bounds max_stream_num", "[esp_video_capture_
     TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, esp_video_capture_service_apply_setup(capture, &setup_cfg));
     setup_cfg.stream_num = 1;
     TEST_ASSERT_EQUAL(ESP_OK, esp_video_capture_service_apply_setup(capture, &setup_cfg));
+    destroy_capture_and_srcs(capture, NULL, video);
+}
+
+TEST_CASE("video-only capture streams RGB frames without a board ADC", "[esp_video_capture_service]")
+{
+    esp_video_capture_service_cfg_t cfg = ESP_VIDEO_CAPTURE_SERVICE_CFG_DEFAULT();
+    cfg.video_only = true;
+    cfg.audio_dev_name = "missing_adc";
+    esp_capture_service_t *capture = NULL;
+    TEST_ASSERT_EQUAL(ESP_OK, esp_video_capture_service_create(&cfg, &capture));
+    esp_capture_video_src_if_t *video = new_fake_video_src();
+    esp_video_capture_service_setup_t setup = make_setup_cfg(video, NULL, 1);
+    TEST_ASSERT_EQUAL(ESP_OK, esp_video_capture_service_apply_setup(capture, &setup));
+    esp_media_provider_t provider = {0};
+    TEST_ASSERT_EQUAL(ESP_OK, esp_capture_service_get_provider(capture, 0, &provider));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_service_start(ESP_SERVICE_BASE(capture)));
+    acquire_frame(&provider, ESP_MEDIA_TRACK_TYPE_VIDEO);
     destroy_capture_and_srcs(capture, NULL, video);
 }
 
@@ -364,17 +382,21 @@ TEST_CASE("video rec setup supports manual record trigger", "[esp_video_capture_
 
     TEST_ASSERT_EQUAL(ESP_OK, esp_service_start(ESP_SERVICE_BASE(capture)));
     TEST_ASSERT_EQUAL(ESP_OK, esp_capture_service_start_record(capture, ESP_MEDIA_DEFAULT_STREAM));
-    for (uint8_t i = 0; i < 20 && (s_muxer_stats.video_packets == 0 || s_muxer_stats.audio_packets == 0); i++) {
-        drain_stream(capture, ESP_MEDIA_DEFAULT_STREAM, 1);
+    // Both sinks share the source buffers. An unread sink can stall the recording stream.
+    TickType_t start = xTaskGetTickCount();
+    while ((!s_muxer_stats.video_packets || !s_muxer_stats.audio_packets) &&
+           xTaskGetTickCount() - start < pdMS_TO_TICKS(TEST_TIMEOUT_MS)) {
+        drain_streams(capture, setup_cfg.stream_num);
     }
-    TEST_ASSERT_EQUAL(ESP_OK, esp_capture_service_stop_record(capture, ESP_MEDIA_DEFAULT_STREAM));
+    esp_err_t ret = esp_capture_service_stop_record(capture, ESP_MEDIA_DEFAULT_STREAM);
+    destroy_capture_and_srcs(capture, audio, video);
+    unregister_fake_muxers();
+    TEST_ASSERT_EQUAL(ESP_OK, ret);
     TEST_ASSERT_GREATER_THAN(0, s_muxer_stats.open_count);
     TEST_ASSERT_EQUAL(ESP_MUXER_TYPE_MP4, s_muxer_stats.last_type);
     TEST_ASSERT_GREATER_THAN(0, s_muxer_stats.video_packets);
     TEST_ASSERT_GREATER_THAN(0, s_muxer_stats.audio_packets);
     TEST_ASSERT_GREATER_THAN(0, s_muxer_stats.bytes);
-    destroy_capture_and_srcs(capture, audio, video);
-    unregister_fake_muxers();
 }
 
 TEST_CASE("video rec setup supports one shot wrapper", "[esp_video_capture_service]")
@@ -517,7 +539,7 @@ static int first_white_row(const esp_media_frame_t *frame)
 
 static int fresh_frame_first_white_row(esp_capture_service_t *capture, const esp_media_provider_t *provider)
 {
-    drain_stream(capture, ESP_MEDIA_DEFAULT_STREAM, 1);
+    drain_streams(capture, 1);
     for (uint8_t i = 0; i < 6; i++) {
         esp_media_frame_t frame = {
             .type = ESP_MEDIA_TRACK_TYPE_VIDEO,

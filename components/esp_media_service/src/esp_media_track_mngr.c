@@ -654,12 +654,35 @@ esp_err_t esp_media_track_mngr_destroy(esp_media_track_mngr_t *mngr)
     return ESP_OK;
 }
 
+static void quiesce_track_queues(esp_media_track_mngr_t *mngr)
+{
+    /* Queues are destroyed below, so quiesce every task that may use them first: the
+     * abort flag makes new reads/writes fail fast, complete_abort waits for held frames,
+     * drains USER payloads and wakes blocked readers/writers (it returns once no task is
+     * inside a queue). An abort already in progress must finish before those queues go. */
+    if (track_mngr_try_abort(mngr)) {
+        (void)track_mngr_complete_abort(mngr);
+    } else {
+        while (atomic_load(&mngr->abort_phase) == TRACK_MNGR_ABORT_PHASE_RUNNING) {
+            vTaskDelay(1);
+        }
+    }
+    /* A reserved reader either left the woken queue or sees the abort flag right away. */
+    for (uint16_t i = 0; i < mngr->track_num; i++) {
+        while (track_read_reserved(&mngr->tracks[i])) {
+            vTaskDelay(1);
+        }
+    }
+}
+
 esp_err_t esp_media_track_mngr_reset(esp_media_track_mngr_t *mngr)
 {
     if (mngr == NULL) {
         RET_FOR(ESP_ERR_INVALID_ARG, "Invalid args mngr:%p", mngr);
     }
-    track_mngr_set_aborted(mngr, false);
+    if (track_mngr_aborted(mngr)) {
+        quiesce_track_queues(mngr);
+    }
     track_mngr_release_user_frames(mngr);
     for (uint16_t i = 0; i < mngr->track_num; i++) {
         media_track_t *track = &mngr->tracks[i];
@@ -674,6 +697,7 @@ esp_err_t esp_media_track_mngr_reset(esp_media_track_mngr_t *mngr)
         esp_gmf_data_queue_wakeup(mngr->global_queue);
         esp_gmf_data_queue_reset(mngr->global_queue);
     }
+    track_mngr_set_aborted(mngr, false);
     return ESP_OK;
 }
 
@@ -730,23 +754,7 @@ esp_err_t esp_media_track_mngr_set_global_cache(esp_media_track_mngr_t *mngr, bo
         return esp_media_track_clear_abort(mngr);
     }
 
-    /* Queues are destroyed below, so quiesce every task that may use them first: the
-     * abort flag makes new reads/writes fail fast, complete_abort waits for held frames,
-     * drains USER payloads and wakes blocked readers/writers (it returns once no task is
-     * inside a queue). An abort already in progress must finish before those queues go. */
-    if (track_mngr_try_abort(mngr)) {
-        (void)track_mngr_complete_abort(mngr);
-    } else {
-        while (atomic_load(&mngr->abort_phase) == TRACK_MNGR_ABORT_PHASE_RUNNING) {
-            vTaskDelay(1);
-        }
-    }
-    /* A reserved reader either left the woken queue or sees the abort flag right away. */
-    for (uint16_t i = 0; i < mngr->track_num; i++) {
-        while (track_read_reserved(&mngr->tracks[i])) {
-            vTaskDelay(1);
-        }
-    }
+    quiesce_track_queues(mngr);
     /* Drop stale nodes and clear the queue quit state before reuse. */
     track_mngr_reset_data_queue(mngr);
 

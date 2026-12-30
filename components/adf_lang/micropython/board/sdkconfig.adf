@@ -1,0 +1,32 @@
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+# Xiaozhi uses the application descriptor during activation.
+CONFIG_APP_EXCLUDE_PROJECT_NAME_VAR=n
+CONFIG_APP_EXCLUDE_PROJECT_VER_VAR=n
+# The ESP32 port keeps RTC seconds since 2000. Let ntptime own the clock.
+CONFIG_XIAOZHI_SYNC_SYSTEM_TIME_FROM_SERVER=n
+# Keep PSRAM enable here: the port fragment boards/sdkconfig.spiram_oct only
+# selects the mode, and board_manager.defaults is not always present.
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_BOOT_INIT=y
+CONFIG_SPIRAM_USE_MALLOC=y
+CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=8192
+CONFIG_ESP_CONSOLE_UART_DEFAULT=y
+CONFIG_ESP_CONSOLE_UART_BAUDRATE=115200
+# esp_ota_service includes esp_crt_bundle.h. The port turns the bundle off.
+CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=y
+CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_DEFAULT_FULL=y
+# esp_http_client calls esp_transport_ssl_set_alpn_protocol whenever HTTPS is on.
+CONFIG_MBEDTLS_SSL_ALPN=y
+
+CONFIG_ADF_LANG_PLAYER=y
+CONFIG_ADF_LANG_CAPTURE=y
+CONFIG_ESP_PLAYER_ENABLE_AUDIO=y
+CONFIG_ESP_PLAYER_ENABLE_VIDEO=n
+CONFIG_ESP_PLAYER_ENABLE_HLS_IO=n
+CONFIG_FATFS_LFN_HEAP=y
+
+# WakeWord uses the same on-flash model as the Arduino profiles.
+CONFIG_MODEL_IN_FLASH=y
+CONFIG_SR_WN_WN9_HILEXIN=y
+
+CONFIG_ADF_LANG_AGENT=y

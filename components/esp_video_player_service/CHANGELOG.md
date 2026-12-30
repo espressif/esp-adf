@@ -1,5 +1,15 @@
 # Changelog
 
+## v1.0.0-beta4
+
+### Bug Fixes
+
+- Skip `get_position` and `get_duration` queries in MCP `get_status` while the stream is `IDLE`
+
+### Changes
+
+- Delegate container track queries and selection in `esp_video_player_service_ctrl.c` to `esp_player_service`
+
 ## v1.0.0-beta3
 
 ### Changes

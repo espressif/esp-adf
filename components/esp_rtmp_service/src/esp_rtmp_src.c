@@ -6,6 +6,7 @@
  */
 
 #include <stdbool.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "esp_log.h"
@@ -13,8 +14,8 @@
 
 static const char *TAG = "rtmp_src";
 
-#define RTMP_DEFAULT_ALIGNMENT     (64)
-#define RTMP_SRC_DROP_LOG_INTERVAL (64)
+#define RTMP_DEFAULT_ALIGNMENT  (64)
+#include "rtmp_src_frames.h"
 
 esp_err_t rtmp_src_ensure_mngr(esp_rtmp_service_t *service)
 {
@@ -50,6 +51,9 @@ static int src_stream_cb(rtmp_src_stream_info_t *stream_info, void *ctx)
     esp_rtmp_service_t *service = (esp_rtmp_service_t *)ctx;
     if (service == NULL || service->src.mngr == NULL || stream_info == NULL) {
         return -1;
+    }
+    if (atomic_load(&service->src.stopping)) {
+        return 0;
     }
     esp_media_track_info_t info = {0};
     if (stream_info->stream_type == RTMP_STREAM_TYPE_AUDIO) {
@@ -98,146 +102,22 @@ static int src_stream_cb(rtmp_src_stream_info_t *stream_info, void *ctx)
     return ret == ESP_OK ? 0 : -1;
 }
 
-/* 1: IDR, 0: a complete length-prefixed buffer with no IDR, -1: not that format. */
-static int h264_avcc_idr(const uint8_t *data, size_t size)
-{
-    size_t off = 0;
-    bool idr = false;
-    if (size < 5) {
-        return -1;
-    }
-    while (size - off >= 4) {
-        uint32_t nlen = ((uint32_t)data[off] << 24) | ((uint32_t)data[off + 1] << 16) |
-                        ((uint32_t)data[off + 2] << 8) | data[off + 3];
-        /* Compare with the bytes left. Adding nlen to off can wrap on 32-bit. */
-        if (nlen == 0 || nlen > size - off - 4) {
-            return -1;
-        }
-        if ((data[off + 4] & 0x1f) == 5) {
-            idr = true;
-        }
-        off += 4 + (size_t)nlen;
-    }
-    if (off != size) {
-        return -1;
-    }
-    return idr ? 1 : 0;
-}
-
-static bool h264_annexb_is_idr(const uint8_t *data, size_t size)
-{
-    for (size_t i = 0; i + 3 < size; i++) {
-        size_t nal;
-        if (data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1) {
-            nal = i + 3;
-        } else if (i + 4 < size && data[i] == 0 && data[i + 1] == 0 &&
-                   data[i + 2] == 0 && data[i + 3] == 1) {
-            nal = i + 4;
-        } else {
-            continue;
-        }
-        if (nal < size && (data[nal] & 0x1f) == 5) {
-            return true;
-        }
-        i = nal;
-    }
-    return false;
-}
-
-/* True when the payload contains an H.264 IDR (nal_unit_type 5). */
-static bool h264_payload_is_idr(const uint8_t *data, size_t size)
-{
-    int avcc;
-    if (data == NULL || size < 5) {
-        return false;
-    }
-    avcc = h264_avcc_idr(data, size);
-    if (avcc >= 0) {
-        return avcc == 1;
-    }
-    return h264_annexb_is_idr(data, size);
-}
-
-static int src_data_cb(rtmp_src_stream_data_t *stream_data, void *ctx)
-{
-    esp_rtmp_service_t *service = (esp_rtmp_service_t *)ctx;
-    if (service == NULL || service->src.mngr == NULL || stream_data == NULL) {
-        return -1;
-    }
-
-    esp_media_frame_t frame = {0};
-    if (stream_data->stream_type == RTMP_STREAM_TYPE_AUDIO) {
-        frame.track_id = RTMP_TRACK_AUDIO_ID;
-        frame.type = ESP_MEDIA_TRACK_TYPE_AUDIO;
-        frame.data = stream_data->audio_data.data;
-        frame.size = stream_data->audio_data.size;
-        frame.pts = stream_data->audio_data.pts;
-        frame.dts = frame.pts;
-    } else if (stream_data->stream_type == RTMP_STREAM_TYPE_VIDEO) {
-        frame.track_id = RTMP_TRACK_VIDEO_ID;
-        frame.type = ESP_MEDIA_TRACK_TYPE_VIDEO;
-        frame.data = stream_data->video_data.data;
-        frame.size = stream_data->video_data.size;
-        frame.pts = stream_data->video_data.pts;
-        frame.dts = frame.pts;
-        frame.flags = stream_data->video_data.key_frame ? ESP_MEDIA_FRAME_FLAG_KEY : 0;
-    } else {
-        return -1;
-    }
-
-    /* EOS / empty payload from lib during teardown — ignore. */
-    if (frame.size == 0 || frame.data == NULL) {
-        return 0;
-    }
-
-    bool is_video = frame.type == ESP_MEDIA_TRACK_TYPE_VIDEO;
-    if (is_video && !service->src.trust_key_frame) {
-        /* Sources often leave key_frame clear. MJPEG decodes alone; H.264 resumes on an IDR. */
-        if (service->src.video_codec == ESP_MEDIA_CODEC_MJPEG) {
-            frame.flags |= ESP_MEDIA_FRAME_FLAG_KEY;
-        } else if (service->src.video_codec == ESP_MEDIA_CODEC_H264 &&
-                   h264_payload_is_idr(frame.data, frame.size)) {
-            frame.flags |= ESP_MEDIA_FRAME_FLAG_KEY;
-        }
-    }
-    if (is_video && service->src.video_wait_key) {
-        /* A previous video frame was dropped: delivering dependent frames would
-         * corrupt decoding until the next key frame, so resync on it */
-        if ((frame.flags & ESP_MEDIA_FRAME_FLAG_KEY) == 0) {
-            service->src.drop_count++;
-            return 0;
-        }
-        service->src.video_wait_key = false;
-    }
-
-    esp_err_t wret = esp_media_track_write_frame(service->src.mngr, &frame, 0);
-    if (wret != ESP_OK) {
-        service->src.drop_count++;
-        if (is_video) {
-            service->src.video_wait_key = true;
-        }
-        if (wret != ESP_ERR_INVALID_STATE && (service->src.drop_count % RTMP_SRC_DROP_LOG_INTERVAL) == 1) {
-            ESP_LOGW(TAG, "Drop frame type:%d size:%u ret:%s, total dropped:%u",
-                     (int)frame.type, (unsigned)frame.size, esp_err_to_name(wret),
-                     (unsigned)service->src.drop_count);
-        } else {
-            ESP_LOGD(TAG, "Drop frame type:%d size:%u ret:%s",
-                     (int)frame.type, (unsigned)frame.size, esp_err_to_name(wret));
-        }
-    }
-    return 0;
-}
-
 esp_err_t rtmp_src_on_start(esp_rtmp_service_t *service)
 {
-    if (service->url == NULL) {
+    if (service->url == NULL || service->src.handle != NULL) {
         return ESP_ERR_INVALID_STATE;
     }
     esp_err_t ret = rtmp_src_ensure_mngr(service);
     if (ret != ESP_OK) {
         return ret;
     }
-    (void)esp_media_track_clear_abort(service->src.mngr);
+    // A new source can have fewer tracks. Keep the linked provider and
+    // cache mode but discard metadata from the stopped session.
+    ret = esp_media_track_mngr_reset(service->src.mngr);
+    if (ret != ESP_OK) {
+        return ret;
+    }
+    atomic_store(&service->src.stopping, false);
     service->src.video_wait_key = false;
     service->src.drop_count = 0;
     media_lib_thread_cfg_t thread_cfg = {0};
@@ -263,24 +143,27 @@ esp_err_t rtmp_src_on_start(esp_rtmp_service_t *service)
     }
     ret = rtmp_media_err_to_esp(esp_rtmp_src_connect(service->src.handle));
     if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "RTMP src start failed url:%s ret:%s", service->url, esp_err_to_name(ret));
-        esp_rtmp_src_close(service->src.handle);
-        service->src.handle = NULL;
+        ESP_LOGE(TAG, "RTMP src start failed: %s", esp_err_to_name(ret));
+        (void)rtmp_src_on_stop(service);
     }
     return ret;
 }
 
 esp_err_t rtmp_src_on_stop(esp_rtmp_service_t *service)
 {
-    /* Abort first so teardown EOS callbacks do not block on write. */
-    if (service->src.mngr != NULL) {
-        esp_media_track_write_abort(service->src.mngr);
-    }
+    /* A metadata callback can be waiting for a free control node. Abort
+       before joining the receiver, after closing admission to callbacks. */
+    atomic_store(&service->src.stopping, true);
+    esp_err_t abort_ret = service->src.mngr ? esp_media_track_write_abort(service->src.mngr) : ESP_OK;
     if (service->src.handle != NULL) {
-        esp_rtmp_src_close(service->src.handle);
+        esp_err_t ret = rtmp_media_err_to_esp(esp_rtmp_src_close(service->src.handle));
+        if (ret != ESP_OK) {
+            return ret;
+        }
         service->src.handle = NULL;
     }
-    return ESP_OK;
+    clear_video_config(&service->src);
+    return abort_ret;
 }
 
 esp_err_t rtmp_src_get_provider(esp_rtmp_service_t *service, esp_media_stream_id_t stream,

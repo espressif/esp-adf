@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.0.1
+
+### Bug Fixes
+
+- Claim JPEG inputs during automatic extractor probing only when `MotionPhoto` or `MicroVideo` markers are present so plain JPEG/MJPEG streams are not intercepted
+
 ## v1.0.0-beta3
 
 ### Changes

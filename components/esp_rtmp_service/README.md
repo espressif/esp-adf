@@ -145,6 +145,7 @@ The payload is `esp_rtmp_service_event_payload_t`. Base lifecycle transitions co
 - SERVER enables TLS only when `set_url` uses `rtmps://`. A server still needs its own certificate
 - SRC and SINK `rtmps://` with no CA and no `crt_bundle_attach` logs a warning and uses `esp_crt_bundle_attach` when `CONFIG_MBEDTLS_CERTIFICATE_BUNDLE` is enabled
 - SRC key-frame recovery is on by default: MJPEG is always a key frame, and H.264 resumes on an IDR NAL. Set `src.trust_key_frame` when the source already marks key frames
+- For H.264 playback, SRC buffers a standalone Annex B SPS/PPS packet (up to 4096 bytes) until the next key frame. It prepends the parameters only if the key frame lacks them and keeps the picture timestamp.
 - A sink requests global interleaved cache through link `get_request`
 - Call `esp_media_service_deinit()` from the owner task and free only after `ESP_OK`. On failure retain the handle for cleanup retry. Stop external/MCP callers and unlink media endpoints first. Do not deinitialize from callbacks.
 

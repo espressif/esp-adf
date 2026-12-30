@@ -145,6 +145,7 @@ URL 形态：
 - SERVER 仅在 `set_url` 使用 `rtmps://` 时启用 TLS。服务器仍需要自己的证书
 - SRC 与 SINK 的 `rtmps://` 在未提供 CA 且未设置 `crt_bundle_attach` 时会打印警告；若开启 `CONFIG_MBEDTLS_CERTIFICATE_BUNDLE`，则使用 `esp_crt_bundle_attach` 校验对端
 - SRC 默认自行判断关键帧：MJPEG 每一帧都是关键帧，H.264 在 IDR NAL 处恢复。上游已经正确标记关键帧时，设置 `src.trust_key_frame`
+- H.264 拉流时，单独的 Annex B SPS/PPS 参数包不会作为视频帧交给解码器。接收端最多缓存 4096 字节参数，等待下一帧关键帧。若关键帧缺少参数则在写入前补齐，时间戳取自关键帧。
 - Sink 通过 link 的 `get_request` 请求全局交错缓存
 - 由所有者任务调用 `esp_media_service_deinit()`，仅在返回 `ESP_OK` 后 free。失败保留句柄供重试。销毁前停止外部调用和 MCP 分发，并断开媒体连接；不要在回调内调用。
 

@@ -75,6 +75,7 @@ typedef struct {
  *         temporary PTS. See src_session_ms().
  */
 typedef struct {
+    struct rtsp_live       *live;                     /*!< Unicast H.264 receive session */
     esp_rtsp_handle_t       handle;                   /*!< Active `esp_rtsp` play-client handle, NULL when stopped */
     esp_media_track_mngr_t *mngr;                     /*!< Track manager that caches received frames */
     esp_media_provider_t    provider;                 /*!< Provider exposed to the linked media sink */
@@ -103,7 +104,7 @@ char *rtsp_strdup_or_null(const char *str);
 bool rtsp_service_is_instance(const esp_service_t *service);
 void rtsp_get_media_thread_cfg(const esp_rtsp_service_t *service, const char *thread_name,
                                media_lib_thread_cfg_t *out_cfg);
-esp_err_t rtsp_service_publish_state(esp_rtsp_service_t *service, esp_rtsp_state_t state);
+esp_err_t rtsp_service_publish_state(esp_rtsp_service_t *service, esp_rtsp_state_t state, esp_err_t err);
 int rtsp_service_state_handler(esp_rtsp_state_t state, void *ctx);
 rtsp_payload_codec_t rtsp_to_audio_codec(esp_media_codec_fourcc_t codec);
 rtsp_payload_codec_t rtsp_to_video_codec(esp_media_codec_fourcc_t codec);
@@ -122,6 +123,8 @@ esp_err_t rtsp_sender_set_provider(esp_rtsp_service_t *service, esp_media_stream
 esp_err_t rtsp_server_on_start(esp_rtsp_service_t *service);
 esp_err_t rtsp_server_on_stop(esp_rtsp_service_t *service);
 
+esp_err_t rtsp_live_start(esp_rtsp_service_t *service, const media_lib_thread_cfg_t *cfg);
+esp_err_t rtsp_live_stop(esp_rtsp_service_t *service);
 esp_err_t rtsp_src_on_start(esp_rtsp_service_t *service);
 esp_err_t rtsp_src_on_stop(esp_rtsp_service_t *service);
 esp_err_t rtsp_src_get_provider(esp_rtsp_service_t *service, esp_media_stream_id_t stream,

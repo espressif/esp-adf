@@ -1,0 +1,128 @@
+.adf_lang_build:
+  stage: pre_check
+  image: "$CI_DOCKER_REGISTRY/esp-env-v6.0:3"
+  tags: ["$BUILD_RUNNER_TAG"]
+  interruptible: true
+
+adf_lang_tool_tests:
+  extends: .adf_lang_build
+  before_script: []
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      changes:
+        - components/**/*
+        - .gitlab/ci/adf-lang.yml
+        - .github/workflows/release_adf_lang.yml
+        - .gitlab-ci.yml
+        - tools/adf_lang/**/*
+        - tools/arduino/**/*
+        - tools/ci/test_adf_lang.py
+        - tools/ci/build_adf_lang_*.sh
+        - tools/ci/package_adf_lang.py
+        - tools/ci/release_adf_lang_github.py
+        - tools/ci/test_package_adf_lang.py
+        - adf_examples/lang/**/*
+  script:
+    - python3 tools/ci/test_adf_lang.py
+
+media_service_host_tests:
+  extends: .adf_lang_build
+  before_script: []
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      changes:
+        - components/esp_capture_service/**/*
+        - components/esp_rtsp_service/**/*
+        - components/esp_rtmp_service/**/*
+        - components/esp_sip_service/**/*
+        - .gitlab/ci/adf-lang.yml
+        - .gitlab-ci.yml
+  script:
+    - |
+      set -eu
+      mkdir -p build/media_service
+      run_test() {
+        binary="build/media_service/$(basename "$1" .c)"
+        echo "Testing $1"
+        cc -std=gnu11 -g -O1 -Wall -Wextra -Werror -no-pie -fno-omit-frame-pointer \
+          -fsanitize=address,undefined -fno-sanitize-recover=all "$@" -o "$binary"
+        "$binary"
+      }
+      capture=components/esp_capture_service
+      rtsp=components/esp_rtsp_service
+      rtmp=components/esp_rtmp_service
+      sip=components/esp_sip_service
+      run_test "$capture/test_apps/pc/test_capture_slice_path.c" -I"$capture/src"
+      run_test "$rtmp/test_apps/pc/test_rtmp_start.c" -I"$rtmp/private_inc"
+      run_test "$sip/test_apps/pc/test_sip_dtmf.c" -I"$sip/private_inc"
+      for test in test_rtsp_rtp test_live_transport; do
+        run_test "$rtsp/test_apps/pc/$test.c" "$rtsp/src/rtsp_rtp.c" -I"$rtsp/private_inc"
+      done
+
+adf_lang_arduino_board_package:
+  extends: .adf_lang_build
+  parallel:
+    matrix:
+      - ADF_LANG_ARDUINO_BOARD: [esp32_s31_korvo_1, esp32_p4x_function_ev_board, esp32_s3_korvo_2_3]
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      changes:
+        - components/**/*
+        - adf_examples/lang/**/*
+        - tools/arduino/**/*
+        - tools/ci/build_adf_lang_arduino.sh
+        - tools/ci/package_adf_lang.py
+        - tools/ci/release_adf_lang_github.py
+        - tools/adf_lang/**/*
+        - .gitlab/ci/adf-lang.yml
+        - .gitlab-ci.yml
+  script:
+    - fetch_idf_branch "v6.1.1"
+    - '"$IDF_PATH/install.sh" esp32s3,esp32s31,esp32p4'
+    - source "$IDF_PATH/export.sh"
+    - python -m pip install esp-bmgr-assist==0.8.1 idf-component-manager==3.1.3
+    - bash tools/ci/build_adf_lang_arduino.sh
+  artifacts:
+    when: always
+    paths:
+      # Uploading all sketch binaries alongside the board package exceeds the artifact size limit.
+      - build/adf_lang_arduino/dist/esp-adf-arduino.zip
+      - build/adf_lang_arduino/dist/package_esp_adf_index.json
+      - build/adf_lang_arduino/sdk/*/sdk-profile.json
+      - build/adf_lang_arduino/native/*-build/log/
+      - build/adf_lang_arduino/native/*-build/bootloader/bootloader.elf
+
+adf_lang_micropython_build:
+  extends: .adf_lang_build
+  image: "$CI_DOCKER_REGISTRY/esp-env-v5.5:3"
+  parallel:
+    matrix:
+      - ADF_LANG_MP_TARGET: esp32s3
+        ADF_LANG_MP_IDF: v5.5.3
+      - ADF_LANG_MP_TARGET: esp32p4
+        ADF_LANG_MP_IDF: v5.5.5
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      changes:
+        - components/**/*
+        - adf_examples/lang/**/*
+        - tools/arduino/validate_layout.py
+        - tools/ci/build_adf_lang_micropython.sh
+        - tools/ci/package_adf_lang.py
+        - tools/ci/release_adf_lang_github.py
+        - tools/adf_lang/**/*
+        - .gitlab/ci/adf-lang.yml
+        - .gitlab-ci.yml
+  script:
+    - fetch_idf_branch "${ADF_LANG_MP_IDF}"
+    - 'python "$IDF_PATH/tools/idf_tools.py" install --targets="$ADF_LANG_MP_TARGET"'
+    - source "$IDF_PATH/export.sh"
+    - python -m pip install esp-bmgr-assist==0.8.4 idf-component-manager==2.5.2
+    - bash tools/ci/build_adf_lang_micropython.sh
+  artifacts:
+    paths:
+      - build/adf_lang_micropython/firmware/micropython.bin
+      - build/adf_lang_micropython/firmware/dist/*.zip
+      - build/adf_lang_micropython/firmware/flash_args
+      - build/adf_lang_micropython/firmware/log
+    when: always

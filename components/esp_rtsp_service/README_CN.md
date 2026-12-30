@@ -101,6 +101,12 @@ ESP_ERROR_CHECK(esp_service_start(ESP_SERVICE_BASE(src)));
 
 ## 配置与 URL
 
+Arduino 和 MicroPython 在拉流时启用 `setup.live_h264`。C 调用方可在 `ESP_RTSP_SERVICE_SETUP_DEFAULT()` 后显式设置此字段，默认关闭。它支持 IPv4 单播 H.264 视频，可带一路 8 kHz 单声道 G.711（静态载荷类型 0 或 8）。URL 含用户信息、显式指定本地 IP 或 SDP 编码不匹配时交由原客户端处理。推流和服务端行为不变。
+
+TCP 模式由同一个任务读取 RTSP 应答和交错的 RTP、RTCP 包。UDP 模式同时读取每条轨道的 RTP 和 RTCP 套接字，避免控制包长期占用接收缓冲。丢失分片时丢弃残帧，等下一帧完整的 IDR 恢复。该任务的栈至少为 6144 字节，另需协议缓冲及一个 `vid_frame_size` 大小的组帧缓冲。每 15 秒发送一次 OPTIONS 保活。连接和单次请求的超时各为 4.5 秒。
+
+双轨直播为 TCP 和 UDP 分别预留 64 KiB 和 32 KiB 音频队列。原生 C 调用方可通过 `audio_cache_size` 配置队列。队列写入等待 20 ms，首次写失败时报告轨道、相对时间和错误码。结束时的告警按视频、音频顺序列出丢弃计数、RTP 序号缺口次数和队列写失败次数。丢弃计数包含损坏的画面和播放开始后等待下一关键帧时舍弃的画面。首个关键帧前正常跳过的预测帧不计入。不能据此推算网络丢包率或屏幕显示帧率。
+
 `esp_rtsp_service_setup()` 用于配置服务器端口、客户端传输方式、SRC 轨道偏好、接收缓存大小以及 RTP 帧缓冲（`aud_frame_size` / `vid_frame_size`）。这些大小为 0 时使用默认值（音频 4 KB，视频 64 KB）。SINK 与 SERVER 在启动时从链接的 provider 获取启用轨道及编解码信息。
 
 启动前必须调用 `esp_rtsp_service_set_url()`。本地 IP 用 `esp_rtsp_service_set_ip()` 设置，不会从 URL 解析；未设置时 SINK 与 SERVER 传入 `0.0.0.0`，SRC 不传地址，由协议栈使用自己的默认值。本地服务器通常使用 `rtsp://0.0.0.0:554/live`；setup 端口为零时使用 554。SRC 的音频与视频缓存在 0 替换为默认值之后，两者之和不能超过 `INT32_MAX`。

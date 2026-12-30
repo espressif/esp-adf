@@ -33,21 +33,23 @@ typedef struct {
                                       internal pool. A caller-provided pool is never modified. */
     uint16_t    max_stream_num;  /*!< Maximum output streams, at most ESP_VIDEO_CAPTURE_SERVICE_MAX_STREAM_NUM (2); 0 uses 1.
                                       Set 2 for dual-stream setups */
+    bool        video_only;      /*!< Skip audio ADC discovery and attachment for camera-only applications */
 } esp_video_capture_service_cfg_t;
 
-#define ESP_VIDEO_CAPTURE_SERVICE_CFG_DEFAULT() {      \
+#define ESP_VIDEO_CAPTURE_SERVICE_CFG_DEFAULT()  {     \
     .service_name   = ESP_VIDEO_CAPTURE_SERVICE_NAME,  \
     .audio_dev_name = NULL,                            \
     .video_dev_name = NULL,                            \
     .pool           = NULL,                            \
     .max_stream_num = 1,                               \
+    .video_only     = false,                           \
 }
 
 /**
  * @brief  Create a video capture service.
  *
  *         Creates the underlying capture service and attaches an audio capture
- *         context when the board audio ADC is present. Missing audio ADC is not
+ *         context unless video_only is set. Missing audio ADC is not
  *         fatal (video-only). The board camera is not opened here: the default
  *         V4L2 video source is created lazily by the first
  *         esp_video_capture_service_apply_setup() that needs it (or temporarily

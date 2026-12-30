@@ -82,6 +82,8 @@ typedef struct {
     TaskHandle_t        capture_task;     /*!< Capture task identity observed in ADC read */
     TaskHandle_t        playback_task;    /*!< Codec task observed in DAC write */
     uint32_t            read_delay_ms;    /*!< Simulated ADC frame duration */
+    int                 adc_gain;         /*!< Last microphone gain in dB */
+    bool                fail_gain;        /*!< Reject the requested gain after ADC open */
     uint8_t             dac_volume;       /*!< Last hardware DAC volume set */
     atomic_uint         in_sample_rate;   /*!< Active ADC sample rate on mock duplex bus */
     atomic_uint         out_sample_rate;  /*!< Active DAC sample rate on mock duplex bus */
@@ -112,6 +114,19 @@ static int mock_codec_mute(const audio_codec_if_t *h, int ch_mask, bool mute)
     (void)h;
     (void)ch_mask;
     (void)mute;
+    return ESP_CODEC_DEV_OK;
+}
+
+static int mock_adc_set_gain(const audio_codec_if_t *h, int ch_mask, float db)
+{
+    (void)h;
+    (void)ch_mask;
+    if (s_mock_audio) {
+        s_mock_audio->adc_gain = (int)db;
+        if (s_mock_audio->fail_gain && db == 30) {
+            return ESP_CODEC_DEV_DRV_ERR;
+        }
+    }
     return ESP_CODEC_DEV_OK;
 }
 
@@ -255,8 +270,9 @@ static int mock_data_write(const audio_codec_data_if_t *h, uint8_t *data, int si
 
 static const audio_hw_adc_if_t s_mock_adc_hw = {
     .ops = {
-        .enable = mock_codec_enable,
-        .mute   = mock_codec_mute,
+        .enable  = mock_codec_enable,
+        .mute    = mock_codec_mute,
+        .set_vol = mock_adc_set_gain,
     },
 };
 
@@ -467,6 +483,12 @@ TEST_CASE("create - invalid buffers, afe and stacks: no handle escapes", "[lite_
 {
     esp_lite_audio_service_cfg_t cfg = ESP_LITE_AUDIO_SERVICE_CFG_DEFAULT();
     esp_lite_audio_service_t *service = NULL;
+    TEST_ASSERT_EQUAL(-1, cfg.record.mic_gain_db);
+    cfg.record.mic_gain_db = -2;
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, esp_lite_audio_service_create(&cfg, &service));
+    cfg.record.mic_gain_db = 61;
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, esp_lite_audio_service_create(&cfg, &service));
+    cfg.record.mic_gain_db = 0;
     cfg.queue_bytes = 1024;
     TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, esp_lite_audio_service_create(&cfg, &service));
     cfg.queue_bytes = 8192;
@@ -539,6 +561,26 @@ TEST_CASE("capture - board ADC layout label auto-detects multi-channel mic", "[l
     audio.ch1_only = true;
     s_mock_adc_cfg.codec_adc_cfg.label = "RE,FL";
     loopback(&cfg, &audio);
+}
+
+TEST_CASE("capture - ADC gain failure releases device for retry", "[lite_audio]")
+{
+    test_audio_t audio;
+    esp_lite_audio_service_cfg_t cfg;
+    prepare(&audio, &cfg);
+    cfg.record.mic_gain_db = 30;
+    audio.fail_gain = true;
+    esp_lite_audio_service_t *service = NULL;
+    TEST_ASSERT_EQUAL(ESP_OK, esp_lite_audio_service_create(&cfg, &service));
+    observe(service, &audio);
+    TEST_ASSERT_NOT_EQUAL(ESP_OK, esp_service_start(ESP_SERVICE_BASE(service)));
+    TEST_ASSERT_EQUAL(30, audio.adc_gain);
+    finish(&service, &audio);
+
+    prepare(&audio, &cfg);
+    cfg.record.mic_gain_db = 30;
+    loopback(&cfg, &audio);
+    TEST_ASSERT_EQUAL(30, audio.adc_gain);
 }
 
 TEST_CASE("duplex - PCM loopback: samples preserved", "[lite_audio]")

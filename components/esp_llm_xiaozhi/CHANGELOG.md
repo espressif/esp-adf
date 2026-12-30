@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.0.0-beta4
+
+### Features
+
+- Added `ESP_LLM_XIAOZHI_UPLINK_FRAME_SIZE_MS` (`60 ms`) in `esp_llm_xiaozhi_defaults.h`
+
 ## v1.0.0-beta3
 
 ### Changes

@@ -542,6 +542,32 @@ TEST_CASE("media service unlink clears sink reader after start stop", "[esp_medi
     destroy_mock_service(&source);
 }
 
+TEST_CASE("restarting a stopped source with video alone removes the previous audio track", "[esp_media_service]")
+{
+    esp_media_track_mngr_t *mngr = NULL;
+    esp_media_provider_t provider = {0};
+    esp_media_track_mngr_cfg_t cfg = {.max_track_num = 2};
+    TEST_ASSERT_EQUAL(ESP_OK, esp_media_track_mngr_create(&cfg, &mngr));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_media_track_mngr_get_provider(mngr, &provider));
+    esp_media_track_mngr_track_cfg_t track = {
+        .cache_cfg = {.cache_type = ESP_MEDIA_TRACK_CACHE_INTERNAL, .track_cache = {.cache_size = 4096}},
+    };
+    track.info = make_track_info(1, ESP_MEDIA_TRACK_TYPE_AUDIO, 0);
+    TEST_ASSERT_EQUAL(ESP_OK, esp_media_track_mngr_add_track(mngr, &track));
+    track.info = make_track_info(2, ESP_MEDIA_TRACK_TYPE_VIDEO, 0);
+    TEST_ASSERT_EQUAL(ESP_OK, esp_media_track_mngr_add_track(mngr, &track));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_media_track_write_abort(mngr));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_media_track_mngr_reset(mngr));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_media_track_mngr_add_track(mngr, &track));
+    uint16_t count = 0;
+    esp_media_track_info_t info = {0};
+    TEST_ASSERT_EQUAL(ESP_OK, esp_media_provider_get_track_num(&provider, &count));
+    TEST_ASSERT_EQUAL(1, count);
+    TEST_ASSERT_EQUAL(ESP_OK, esp_media_provider_get_track_info(&provider, 0, &info));
+    TEST_ASSERT_EQUAL(ESP_MEDIA_TRACK_TYPE_VIDEO, info.type);
+    TEST_ASSERT_EQUAL(ESP_OK, esp_media_track_mngr_destroy(mngr));
+}
+
 static void create_internal_track_pair(esp_media_track_mngr_t **out_mngr, esp_media_provider_t *out_provider,
                                        size_t cache_size)
 {

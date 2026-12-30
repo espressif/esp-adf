@@ -99,6 +99,18 @@ typedef struct {
 } wifi_direct_connect_t;
 
 /**
+ * @brief  Heap-allocated scratch buffers for scan-done candidate selection
+ */
+typedef struct {
+    wifi_ap_record_t                       curr_ap;       /*!< Currently associated AP record */
+    esp_wifi_service_selector_candidate_t  candidate;     /*!< Selected best AP summary */
+    esp_wifi_service_profile_t             best_profile;  /*!< Profile matching the best AP */
+    esp_wifi_service_profile_t             tmp_profile;   /*!< Per-iteration profile lookup buffer */
+    wifi_ap_record_t                       best_ap;       /*!< Full AP record of the best candidate */
+    wifi_config_t                          connect_cfg;   /*!< Station configuration for applying connection */
+} wifi_selector_scan_scratch_t;
+
+/**
  * @brief  Per-selector policy, connection state and event resources
  */
 typedef struct {
@@ -595,26 +607,26 @@ static esp_err_t wifi_selector_connect_candidate(wifi_selector_ctx_t *selector, 
 }
 
 static esp_err_t wifi_selector_apply_connect(wifi_selector_ctx_t *selector, const esp_wifi_service_profile_t *profile,
-                                             const wifi_ap_record_t *ap, bool pin_bssid)
+                                             const wifi_ap_record_t *ap, bool pin_bssid, wifi_config_t *cfg)
 {
-    wifi_config_t cfg = {0};
-    esp_wifi_service_copy_sta_field(cfg.sta.ssid, sizeof(cfg.sta.ssid), profile->ssid);
-    cfg.sta.channel = 0;
-    cfg.sta.bssid_set = false;
-    memset(cfg.sta.bssid, 0, sizeof(cfg.sta.bssid));
+    memset(cfg, 0, sizeof(*cfg));
+    esp_wifi_service_copy_sta_field(cfg->sta.ssid, sizeof(cfg->sta.ssid), profile->ssid);
+    cfg->sta.channel = 0;
+    cfg->sta.bssid_set = false;
+    memset(cfg->sta.bssid, 0, sizeof(cfg->sta.bssid));
 
     if (pin_bssid && ap) {
-        cfg.sta.channel = ap->primary;
-        cfg.sta.bssid_set = true;
-        memcpy(cfg.sta.bssid, ap->bssid, 6);
+        cfg->sta.channel = ap->primary;
+        cfg->sta.bssid_set = true;
+        memcpy(cfg->sta.bssid, ap->bssid, 6);
     }
 
-    esp_wifi_service_copy_sta_field(cfg.sta.password, sizeof(cfg.sta.password), profile->password);
-    cfg.sta.threshold.authmode = ap->authmode;
+    esp_wifi_service_copy_sta_field(cfg->sta.password, sizeof(cfg->sta.password), profile->password);
+    cfg->sta.threshold.authmode = ap->authmode;
 
-    ESP_RETURN_ON_ERROR(wifi_selector_dispatch_sta_config(selector, &cfg),
+    ESP_RETURN_ON_ERROR(wifi_selector_dispatch_sta_config(selector, cfg),
                         TAG, "Apply connect failed: STA config event failed");
-    return wifi_selector_connect_candidate(selector, &cfg);
+    return wifi_selector_connect_candidate(selector, cfg);
 }
 
 static bool wifi_direct_expired(const wifi_direct_connect_t *direct)
@@ -1272,12 +1284,13 @@ static void wifi_selector_blacklist_current(wifi_selector_ctx_t *selector, uint3
 
 static bool wifi_selector_pick_best_candidate(wifi_selector_ctx_t *selector, const wifi_ap_record_t *aps,
                                               uint16_t ap_count, esp_wifi_service_selector_candidate_t *candidate_out,
-                                              esp_wifi_service_profile_t *profile_out, wifi_ap_record_t *ap_out,
-                                              wifi_selector_rank_t *rank_out)
+                                              esp_wifi_service_profile_t *profile_out,
+                                              esp_wifi_service_profile_t *scratch_profile,
+                                              wifi_ap_record_t *ap_out, wifi_selector_rank_t *rank_out)
 {
     int best_idx = -1;
-    esp_wifi_service_profile_t best_profile = {0};
     wifi_selector_rank_t best_rank = {0};
+    memset(profile_out, 0, sizeof(*profile_out));
 
     char last_working_ssid[ESP_WIFI_SERVICE_PROFILE_SSID_MAX_LEN + 1] = {0};
     bool has_last_working = (esp_wifi_service_profile_mgr_get_last_working(selector->profile_manager, last_working_ssid,
@@ -1288,21 +1301,21 @@ static bool wifi_selector_pick_best_candidate(wifi_selector_ctx_t *selector, con
     for (uint16_t i = 0; i < ap_count; ++i) {
         char ssid_c[33];
         wifi_selector_ap_ssid_to_cstr(aps[i].ssid, sizeof(aps[i].ssid), ssid_c);
-        esp_wifi_service_profile_t profile = {0};
-        if (wifi_selector_resolve_profile_by_ssid(selector, ssid_c, &profile) != ESP_OK) {
+        memset(scratch_profile, 0, sizeof(*scratch_profile));
+        if (wifi_selector_resolve_profile_by_ssid(selector, ssid_c, scratch_profile) != ESP_OK) {
             continue;
         }
-        if (!wifi_selector_profile_ap_compatible(&profile, aps[i].authmode)) {
+        if (!wifi_selector_profile_ap_compatible(scratch_profile, aps[i].authmode)) {
             continue;
         }
 
-        const wifi_selector_rank_t rank = wifi_selector_compute_rank(selector, &aps[i], &profile, lw);
+        const wifi_selector_rank_t rank = wifi_selector_compute_rank(selector, &aps[i], scratch_profile, lw);
         if (rank.blocked) {
             continue;
         }
         if (best_idx < 0 || wifi_selector_compare_rank(selector, &rank, &best_rank) > 0) {
             best_idx = (int)i;
-            best_profile = profile;
+            *profile_out = *scratch_profile;
             best_rank = rank;
         }
     }
@@ -1316,7 +1329,6 @@ static bool wifi_selector_pick_best_candidate(wifi_selector_ctx_t *selector, con
     wifi_selector_ap_ssid_to_cstr(aps[best_idx].ssid, sizeof(aps[best_idx].ssid), candidate_out->ssid);
     candidate_out->rssi = aps[best_idx].rssi;
     candidate_out->authmode = aps[best_idx].authmode;
-    *profile_out = best_profile;
     *ap_out = aps[best_idx];
     *rank_out = best_rank;
     ESP_LOGI(TAG,
@@ -1427,71 +1439,79 @@ static void wifi_selector_handle_scan_done(esp_err_t scan_err, uint16_t ap_count
         return;
     }
 
-    wifi_ap_record_t curr_ap = {0};
-    const bool connected = (esp_wifi_sta_get_ap_info(&curr_ap) == ESP_OK);
-    if (connected) {
-        ESP_LOGI(TAG, "Scan done: got %u AP(s), current=" WIFI_SELECTOR_LOG_BSSID_FMT " rssi=%d", (unsigned)ap_count,
-                 WIFI_SELECTOR_LOG_BSSID_ARG(curr_ap.bssid), (int)curr_ap.rssi);
-    } else {
-        ESP_LOGI(TAG, "Scan done: got %u AP(s), currently not connected", (unsigned)ap_count);
-    }
-    esp_wifi_service_selector_candidate_t candidate = {0};
-    esp_wifi_service_profile_t best_profile = {0};
-    wifi_ap_record_t best_ap = {0};
-    wifi_selector_rank_t best_rank = {0};
-    if (!wifi_selector_pick_best_candidate(selector, aps, ap_count, &candidate, &best_profile, &best_ap, &best_rank)) {
-        if (connected) {
-            ESP_LOGW(TAG, "Scan done: no usable candidate among %u AP(s); staying on " WIFI_SELECTOR_LOG_BSSID_FMT
-                          " (all matching APs are blacklisted or degraded)",
-                     (unsigned)ap_count, WIFI_SELECTOR_LOG_BSSID_ARG(curr_ap.bssid));
-        } else {
-            ESP_LOGW(TAG, "Scan done: no usable candidate among %u AP(s) and not connected", (unsigned)ap_count);
-        }
+    /* Keep large AP/profile/config structs off sys_evt stack (especially tight with ESP-Hosted RPC on P4). */
+    wifi_selector_scan_scratch_t *scratch = calloc(1, sizeof(*scratch));
+    if (!scratch) {
+        ESP_LOGE(TAG, "Scan done: failed to allocate scratch");
         wifi_selector_schedule_reeval_scan_retry(selector);
         return;
     }
 
-    wifi_selector_fire(selector, ESP_WIFI_SERVICE_SELECTOR_EVT_CANDIDATE, &candidate);
+    const bool connected = (esp_wifi_sta_get_ap_info(&scratch->curr_ap) == ESP_OK);
+    if (connected) {
+        ESP_LOGI(TAG, "Scan done: got %u AP(s), current=" WIFI_SELECTOR_LOG_BSSID_FMT " rssi=%d", (unsigned)ap_count,
+                 WIFI_SELECTOR_LOG_BSSID_ARG(scratch->curr_ap.bssid), (int)scratch->curr_ap.rssi);
+    } else {
+        ESP_LOGI(TAG, "Scan done: got %u AP(s), currently not connected", (unsigned)ap_count);
+    }
+    wifi_selector_rank_t best_rank = {0};
+    if (!wifi_selector_pick_best_candidate(selector, aps, ap_count, &scratch->candidate, &scratch->best_profile,
+                                           &scratch->tmp_profile, &scratch->best_ap, &best_rank)) {
+        if (connected) {
+            ESP_LOGW(TAG, "Scan done: no usable candidate among %u AP(s); staying on " WIFI_SELECTOR_LOG_BSSID_FMT
+                          " (all matching APs are blacklisted or degraded)",
+                     (unsigned)ap_count, WIFI_SELECTOR_LOG_BSSID_ARG(scratch->curr_ap.bssid));
+        } else {
+            ESP_LOGW(TAG, "Scan done: no usable candidate among %u AP(s) and not connected", (unsigned)ap_count);
+        }
+        wifi_selector_schedule_reeval_scan_retry(selector);
+        goto cleanup;
+    }
+
+    wifi_selector_fire(selector, ESP_WIFI_SERVICE_SELECTOR_EVT_CANDIDATE, &scratch->candidate);
 
     const wifi_selector_action_t action =
-        wifi_selector_choose_action(selector, aps, ap_count, connected, &curr_ap, &candidate, &best_rank);
+        wifi_selector_choose_action(selector, aps, ap_count, connected, &scratch->curr_ap, &scratch->candidate,
+                                    &best_rank);
     if (connected) {
         ESP_LOGI(TAG, "Decision: action=%s current=" WIFI_SELECTOR_LOG_BSSID_FMT
                       " candidate=" WIFI_SELECTOR_LOG_BSSID_FMT " ssid='%s'",
-                 wifi_selector_action_to_str(action), WIFI_SELECTOR_LOG_BSSID_ARG(curr_ap.bssid),
-                 WIFI_SELECTOR_LOG_BSSID_ARG(candidate.bssid), candidate.ssid);
+                 wifi_selector_action_to_str(action), WIFI_SELECTOR_LOG_BSSID_ARG(scratch->curr_ap.bssid),
+                 WIFI_SELECTOR_LOG_BSSID_ARG(scratch->candidate.bssid), scratch->candidate.ssid);
     } else {
         ESP_LOGI(TAG, "Decision: action=%s candidate=" WIFI_SELECTOR_LOG_BSSID_FMT " ssid='%s'",
-                 wifi_selector_action_to_str(action), WIFI_SELECTOR_LOG_BSSID_ARG(candidate.bssid), candidate.ssid);
+                 wifi_selector_action_to_str(action), WIFI_SELECTOR_LOG_BSSID_ARG(scratch->candidate.bssid),
+                 scratch->candidate.ssid);
     }
     if (action == WIFI_SELECTOR_ACTION_STAY) {
         ESP_LOGI(TAG, "Reeval: staying on current AP");
         wifi_selector_complete_reeval(selector);
-        return;
+        goto cleanup;
     }
 
     if (!wifi_selector_is_started(selector) || !wifi_selector_reeval_inflight(selector)) {
-        return;
+        goto cleanup;
     }
 
-    wifi_selector_emit_switching(selector, connected ? curr_ap.bssid : NULL, candidate.bssid);
+    wifi_selector_emit_switching(selector, connected ? scratch->curr_ap.bssid : NULL, scratch->candidate.bssid);
     if (!wifi_selector_reeval_inflight(selector)) {
-        return;
+        goto cleanup;
     }
     if (action == WIFI_SELECTOR_ACTION_CONNECT) {
-        ESP_LOGI(TAG, "Connect: applying ssid='%s' to bssid=" WIFI_SELECTOR_LOG_BSSID_FMT, candidate.ssid,
-                 WIFI_SELECTOR_LOG_BSSID_ARG(candidate.bssid));
-        const esp_err_t err = wifi_selector_apply_connect(selector, &best_profile, &best_ap, true);
+        ESP_LOGI(TAG, "Connect: applying ssid='%s' to bssid=" WIFI_SELECTOR_LOG_BSSID_FMT, scratch->candidate.ssid,
+                 WIFI_SELECTOR_LOG_BSSID_ARG(scratch->candidate.bssid));
+        const esp_err_t err = wifi_selector_apply_connect(selector, &scratch->best_profile, &scratch->best_ap, true,
+                                                          &scratch->connect_cfg);
         if (err != ESP_OK) {
             ESP_LOGW(TAG, "Connect: failed to apply candidate (%s)", esp_err_to_name(err));
             if (wifi_selector_note_connect_failure(selector)) {
                 wifi_selector_finish_reeval_stopped(selector);
-                return;
+                goto cleanup;
             }
             wifi_selector_emit_switch_failed(selector);
         }
         wifi_selector_complete_reeval(selector);
-        return;
+        goto cleanup;
     }
 
     xSemaphoreTake(selector->lock, portMAX_DELAY);
@@ -1502,11 +1522,11 @@ static void wifi_selector_handle_scan_done(esp_err_t scan_err, uint16_t ap_count
             selector->reeval_pending = true;
         }
         xSemaphoreGive(selector->lock);
-        return;
+        goto cleanup;
     }
-    wifi_selector_stage_pending_switch(selector, &best_profile, &best_ap);
+    wifi_selector_stage_pending_switch(selector, &scratch->best_profile, &scratch->best_ap);
     ESP_LOGI(TAG, "Switch: disconnecting current AP before connecting to " WIFI_SELECTOR_LOG_BSSID_FMT,
-             WIFI_SELECTOR_LOG_BSSID_ARG(candidate.bssid));
+             WIFI_SELECTOR_LOG_BSSID_ARG(scratch->candidate.bssid));
     const esp_err_t err = esp_wifi_disconnect();
     if (err != ESP_OK) {
         selector->pending_switch = false;
@@ -1518,6 +1538,9 @@ static void wifi_selector_handle_scan_done(esp_err_t scan_err, uint16_t ap_count
     }
 
     wifi_selector_complete_reeval(selector);
+
+cleanup:
+    free(scratch);
 }
 
 static bool wifi_selector_handle_disconnected(wifi_selector_ctx_t *selector)

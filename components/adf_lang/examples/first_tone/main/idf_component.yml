@@ -1,0 +1,10 @@
+dependencies:
+  espressif/adf_lang:
+    version: "~1.0.0-beta1"
+    override_path: "../../.."
+  espressif/esp_board_manager: "~1.0.0-beta2"
+  espressif/esp_bt_hub:
+    version: "~0.1.1"
+    override_path: "../../../../esp_bt_hub"
+    rules:
+      - if: "target in [esp32s31, esp32]"

@@ -22,6 +22,9 @@ extern "C" {
 /** @brief  Opus does not use PCM bits-per-sample */
 #define ESP_LLM_XIAOZHI_DEFAULT_AUDIO_BITS   0U
 
+/** @brief  Microphone Opus frame duration in milliseconds, independent of the downlink */
+#define ESP_LLM_XIAOZHI_UPLINK_FRAME_SIZE_MS  60U
+
 /** @brief  Default frame duration announced in the audio hello message */
 #ifdef CONFIG_ESP_LLM_XIAOZHI_DOWNLINK_FRAME_SIZE_MS
 #define ESP_LLM_XIAOZHI_DEFAULT_DOWNLINK_FRAME_SIZE_MS  CONFIG_ESP_LLM_XIAOZHI_DOWNLINK_FRAME_SIZE_MS

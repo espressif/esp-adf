@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.1.3
+
+### Changes
+
+- Exclude `test_apps/` from packaged component archives
+
 ## v0.1.2
 
 ### Changes
