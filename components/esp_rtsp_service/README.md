@@ -101,6 +101,12 @@ Remote players use `rtsp://<device-ip>:554/live`.
 
 ## Setup and URL
 
+Arduino and MicroPython enable `setup.live_h264` for pull sessions. C applications can opt in after `ESP_RTSP_SERVICE_SETUP_DEFAULT()`. The default is off. This receiver accepts IPv4 unicast H.264 with optional mono G.711 at 8 kHz (static payload type 0 or 8). URLs containing user information, explicit local IP addresses and unsupported SDP codecs use the existing client. Push and server behavior stays unchanged.
+
+One task reads RTSP responses and interleaved RTP and RTCP over TCP. For UDP it drains both sockets for each track so control packets release their receive buffers. After fragment loss the receiver discards the partial frame and resumes at a complete IDR. Budget at least 6144 bytes of task stack, protocol buffers and one `vid_frame_size` assembly buffer. The task sends OPTIONS every 15 seconds. Connection and individual request timeouts are 4.5 seconds each.
+
+For dual-track playback the language bindings reserve 64 KiB for audio over TCP and 32 KiB over UDP. Native C callers can set `audio_cache_size`. Queue writes wait up to 20 ms per attempt. The first failure logs the track, elapsed time and error code. The final warning lists discards, RTP sequence gaps and failed writes in video/audio order. Discards include damaged pictures and pictures skipped during recovery after playback starts. Predicted pictures skipped before the initial IDR are excluded. These counters cannot measure network packet loss or display frame rate.
+
 `esp_rtsp_service_setup()` configures the server port, client transport, SRC track preferences, receive cache sizes, and RTP frame buffers (`aud_frame_size` / `vid_frame_size`). Leave those sizes at 0 to keep the defaults (4 KB audio, 64 KB video). SINK and SERVER derive enabled tracks and codecs from the linked provider when starting.
 
 Call `esp_rtsp_service_set_url()` before starting. Use `esp_rtsp_service_set_ip()` for the address put in SDP / bind; it is not taken from the URL. If unset, SINK and SERVER pass `0.0.0.0` and SRC passes no address so the stack uses its own default. The conventional local-server URL is `rtsp://0.0.0.0:554/live`; port 554 is used when the setup port is zero. For SRC, the audio and video cache sizes, after 0 is replaced by the default, must sum to at most `INT32_MAX`.

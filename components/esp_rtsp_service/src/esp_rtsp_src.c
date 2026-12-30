@@ -218,7 +218,7 @@ esp_rtsp_data_cb_t *rtsp_src_data_cb(void)
 
 esp_err_t rtsp_src_on_start(esp_rtsp_service_t *service)
 {
-    if (service->url == NULL) {
+    if (service->url == NULL || service->src.handle != NULL || service->src.live != NULL) {
         return ESP_ERR_INVALID_STATE;
     }
     esp_err_t ret = rtsp_src_ensure_mngr(service);
@@ -226,10 +226,22 @@ esp_err_t rtsp_src_on_start(esp_rtsp_service_t *service)
         return ret;
     }
     service->src.start_time_us = esp_timer_get_time();
-    (void)esp_media_track_clear_abort(service->src.mngr);
+    // A new source can have fewer tracks. Keep the linked provider and
+    // cache mode but discard metadata from the stopped session.
+    ret = esp_media_track_mngr_reset(service->src.mngr);
+    if (ret != ESP_OK) {
+        return ret;
+    }
 
     media_lib_thread_cfg_t thread_cfg = {0};
     rtsp_get_media_thread_cfg(service, ESP_RTSP_SERVICE_SRC_TASK_NAME, &thread_cfg);
+    if (service->setup.video_enable && service->setup.live_h264) {
+        ret = rtsp_live_start(service, &thread_cfg);
+        if (ret != ESP_ERR_NOT_SUPPORTED) {
+            return ret;
+        }
+        // Keep the existing client for authenticated streams and other codecs.
+    }
     esp_rtsp_video_info_t video_info = {
         .vcodec = RTSP_VCODEC_H264,  /* Satisfy client start; PLAY uses SDP */
         .len = rtsp_setup_vid_frame_size(&service->setup),
@@ -255,6 +267,11 @@ esp_err_t rtsp_src_on_start(esp_rtsp_service_t *service)
 
 esp_err_t rtsp_src_on_stop(esp_rtsp_service_t *service)
 {
+    // The live receiver only performs nonblocking writes. Let its sole writer
+    // finish the current packet and abort the manager on its way out.
+    if (service->src.live != NULL) {
+        return rtsp_live_stop(service);
+    }
     /* Abort is best effort; the stack stop error is reported after the handle is released */
     esp_err_t ret = ESP_OK;
     if (service->src.mngr != NULL) {

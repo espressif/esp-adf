@@ -34,7 +34,7 @@ typedef void *esp_playlist_handle_t;
  * @brief  Snapshot of one playlist entry for navigation APIs.
  *
  *         Caller supplies the structure; APIs copy strings into fixed buffers.
- *         URLs longer than ESP_PLAYLIST_URL_MAX - 1 are truncated with a trailing NUL.
+ *         Append and import APIs reject strings that do not fit these buffers.
  */
 typedef struct {
     char  playlist_name[ESP_PLAYLIST_NAME_MAX];     /*!< Playlist name */
@@ -63,9 +63,9 @@ typedef struct {
 /**
  * @brief  Create an empty in-RAM playlist.
  *
- *         Populate with esp_playlist_import_media(), esp_playlist_import_ram(), or
- *         esp_playlist_load(). RAM buffer export/import uses a separate format from the media DB
- *         three-file persistence.
+ *         Populate with esp_playlist_append(), esp_playlist_import_media(),
+ *         esp_playlist_import_ram() or esp_playlist_load(). RAM buffer export/import
+ *         uses a separate format from the media DB three-file persistence.
  *
  * @param[in]   cfg     Configuration; playlist_name must be non-NULL and non-empty
  * @param[out]  handle  Receives the new handle on success
@@ -91,7 +91,8 @@ esp_err_t esp_playlist_del(esp_playlist_handle_t handle);
 /**
  * @brief  Import media entries from a catalog into the playlist.
  *
- *         Appends matching catalog rows to the playlist (no dedup by media_id).
+ *         Appends matching catalog rows without deduplication by media_id.
+ *         Skips rows whose name or URL exceeds the configured limit.
  *         On failure, entries appended during this call are removed before returning.
  *         Binds the playlist to media_db_handle; a later import from a different handle
  *         returns ESP_ERR_INVALID_STATE until esp_playlist_clean(), esp_playlist_load() or
@@ -107,12 +108,31 @@ esp_err_t esp_playlist_del(esp_playlist_handle_t handle);
  *       - ESP_OK                 On success
  *       - ESP_ERR_INVALID_ARG    If handle or media_db_handle is NULL, or filter is invalid
  *       - ESP_ERR_INVALID_STATE  If the playlist is bound to another media DB
- *       - ESP_ERR_NOT_FOUND      If the catalog is empty or no rows matched the filter
+ *       - ESP_ERR_NOT_FOUND      If no matching row fits the configured limits
  *       - ESP_ERR_NO_MEM         If allocation fails
  *       - ESP_FAIL               On other internal media lookup errors
  */
 esp_err_t esp_playlist_import_media(esp_playlist_handle_t handle, esp_media_db_handle_t media_db_handle,
                                     const esp_media_filter_t *filter);
+
+/**
+ * @brief  Append one self-contained item without changing the current index.
+ *
+ *         The name and URL are copied. The append is transactional: allocation
+ *         failure leaves every existing item, the item count, and navigation
+ *         state unchanged.
+ *
+ * @param[in]  handle  Playlist handle
+ * @param[in]  name    Non-NULL display name shorter than ESP_PLAYLIST_MEDIA_NAME_MAX
+ * @param[in]  url     Non-NULL URL shorter than ESP_PLAYLIST_URL_MAX
+ *
+ * @return
+ *       - ESP_OK                On success
+ *       - ESP_ERR_INVALID_ARG   If handle, name, or url is NULL
+ *       - ESP_ERR_INVALID_SIZE  If name or url exceeds its configured limit
+ *       - ESP_ERR_NO_MEM        If allocation fails
+ */
+esp_err_t esp_playlist_append(esp_playlist_handle_t handle, const char *name, const char *url);
 
 /**
  * @brief  Replace the in-memory playlist from a JSON file.
@@ -126,10 +146,11 @@ esp_err_t esp_playlist_import_media(esp_playlist_handle_t handle, esp_media_db_h
  * @param[in]  load_path  Path to JSON playlist file
  *
  * @return
- *       - ESP_OK               On success
- *       - ESP_ERR_INVALID_ARG  If handle or load_path is NULL
- *       - ESP_ERR_NO_MEM       If allocation fails while parsing or building items
- *       - ESP_FAIL             If the file cannot be read or JSON is invalid
+ *       - ESP_OK                On success
+ *       - ESP_ERR_INVALID_ARG   If handle or load_path is NULL
+ *       - ESP_ERR_NO_MEM        If allocation fails while parsing or building items
+ *       - ESP_ERR_INVALID_SIZE  If an item name or URL exceeds its configured limit
+ *       - ESP_FAIL              If the file cannot be read or JSON is invalid
  */
 esp_err_t esp_playlist_load(esp_playlist_handle_t handle, const char *load_path);
 
@@ -177,10 +198,11 @@ esp_err_t esp_playlist_save(esp_playlist_handle_t handle, const char *save_path)
  * @param[in]  buf_len  Byte length of buf; if 0, buf is treated as a NUL-terminated string
  *
  * @return
- *       - ESP_OK               On success
- *       - ESP_ERR_INVALID_ARG  If handle or buf is NULL
- *       - ESP_ERR_NO_MEM       If allocation fails while parsing or building items
- *       - ESP_FAIL             If buffer content is invalid or missing required fields
+ *       - ESP_OK                On success
+ *       - ESP_ERR_INVALID_ARG   If handle or buf is NULL
+ *       - ESP_ERR_NO_MEM        If allocation fails while parsing or building items
+ *       - ESP_ERR_INVALID_SIZE  If an item name or URL exceeds its configured limit
+ *       - ESP_FAIL              If buffer content is invalid or missing required fields
  */
 esp_err_t esp_playlist_import_ram(esp_playlist_handle_t handle, const char *buf, size_t buf_len);
 
@@ -259,6 +281,7 @@ esp_err_t esp_playlist_set_curr_index(esp_playlist_handle_t handle, int index);
  *       - ESP_ERR_INVALID_ARG    If handle or info is NULL
  *       - ESP_ERR_NOT_FOUND      If the list is empty or the boundary is reached
  *       - ESP_ERR_INVALID_STATE  If a DB item has no bound media catalog
+ *       - ESP_ERR_INVALID_SIZE   If a backing DB item exceeds its configured limit
  *       - ESP_FAIL               On internal media lookup failure
  */
 esp_err_t esp_playlist_next(esp_playlist_handle_t handle, esp_playlist_info_t *info);
@@ -277,6 +300,7 @@ esp_err_t esp_playlist_next(esp_playlist_handle_t handle, esp_playlist_info_t *i
  *       - ESP_ERR_INVALID_ARG    If handle or info is NULL
  *       - ESP_ERR_NOT_FOUND      If the list is empty or the boundary is reached
  *       - ESP_ERR_INVALID_STATE  If a DB item has no bound media catalog
+ *       - ESP_ERR_INVALID_SIZE   If a backing DB item exceeds its configured limit
  *       - ESP_FAIL               On internal media lookup failure
  */
 esp_err_t esp_playlist_prev(esp_playlist_handle_t handle, esp_playlist_info_t *info);
@@ -295,6 +319,7 @@ esp_err_t esp_playlist_prev(esp_playlist_handle_t handle, esp_playlist_info_t *i
  *       - ESP_ERR_INVALID_ARG    If handle or info is NULL
  *       - ESP_ERR_NOT_FOUND      If the list is empty
  *       - ESP_ERR_INVALID_STATE  If a DB item has no bound media catalog
+ *       - ESP_ERR_INVALID_SIZE   If a backing DB item exceeds its configured limit
  *       - ESP_FAIL               On internal media lookup failure
  */
 esp_err_t esp_playlist_curr(esp_playlist_handle_t handle, esp_playlist_info_t *info);
@@ -311,6 +336,7 @@ esp_err_t esp_playlist_curr(esp_playlist_handle_t handle, esp_playlist_info_t *i
  *       - ESP_ERR_INVALID_ARG    If handle or info is NULL, or index < 0
  *       - ESP_ERR_NOT_FOUND      If index >= item count
  *       - ESP_ERR_INVALID_STATE  If a DB item has no bound media catalog
+ *       - ESP_ERR_INVALID_SIZE   If a backing DB item exceeds its configured limit
  *       - ESP_FAIL               On internal media lookup failure
  */
 esp_err_t esp_playlist_get_info(esp_playlist_handle_t handle, int index, esp_playlist_info_t *info);

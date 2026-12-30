@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.0.0-beta3
+
+### Changes
+
+- Remove unused `CONFIG_ESP_MCP_ENABLE` entry from example defaults
+
 ## v1.0.0-beta2
 
 ### Changes

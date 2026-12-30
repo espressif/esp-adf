@@ -697,10 +697,8 @@ static esp_err_t write_audio_frame(esp_player_service_t *service, esp_media_stre
         }
         ps_slot_cancel_auto_advance(slot);
         slot->mix.source_kind = new_kind;
-        slot->mix.user_paused = false;
-        slot->mix.preempt_paused = false;
-        slot->mix.preempt_dropped = false;
-        (void)ps_apply_stream_volume(slot, slot->volume);
+        ps_slot_reset_pause(slot);
+        (void)ps_apply_stream_volume(slot, slot->volume, slot->muted);
         free(slot->url);
         slot->url = url;
         ret = ps_player_err_to_esp(esp_player_run(slot->player));
@@ -836,10 +834,8 @@ static esp_err_t ensure_av_feed_session(esp_player_service_t *service,
     }
     ps_slot_cancel_auto_advance(slot);
     slot->mix.source_kind = new_kind;
-    slot->mix.user_paused = false;
-    slot->mix.preempt_paused = false;
-    slot->mix.preempt_dropped = false;
-    (void)ps_apply_stream_volume(slot, slot->volume);
+    ps_slot_reset_pause(slot);
+    (void)ps_apply_stream_volume(slot, slot->volume, slot->muted);
     ret = ps_player_err_to_esp(esp_player_run(slot->player));
     if (ret != ESP_OK) {
         slot->mix.source_kind = old_kind;
@@ -1486,7 +1482,6 @@ static esp_err_t ps_ensure_audio_slot(esp_player_service_t *service,
         slot->audio_slot = NULL;
         return ret;
     }
-    (void)ps_apply_stream_volume(slot, slot->volume);
     return ESP_OK;
 }
 
@@ -1578,7 +1573,7 @@ void ps_emit_service_event(esp_player_service_t *service, esp_media_stream_id_t 
     cb(&out, ctx);
 }
 
-esp_err_t ps_apply_stream_volume(player_stream_slot_t *slot, uint8_t volume)
+esp_err_t ps_apply_stream_volume(player_stream_slot_t *slot, uint8_t volume, bool muted)
 {
     if (slot == NULL || slot->service == NULL || slot->audio_slot == NULL) {
         return ESP_OK;
@@ -1587,7 +1582,7 @@ esp_err_t ps_apply_stream_volume(player_stream_slot_t *slot, uint8_t volume)
                      ? slot->sample_info.channel
                      : 0;
     return player_out_slot_set_volume(slot->service->out, (uint8_t)ps_slot_stream(slot),
-                                      volume, ch);
+                                      muted ? 0 : volume, ch);
 }
 
 esp_err_t ps_ensure_player(esp_player_service_t *service, player_stream_slot_t *slot,
@@ -1759,9 +1754,7 @@ esp_err_t ps_stop_runtime(esp_player_service_t *service, bool keep_stopped)
         slot->mix.gain_applied = false;
         slot->mix.fade_state = -1;
         slot->mix.preempted = false;
-        slot->mix.preempt_paused = false;
-        slot->mix.preempt_dropped = false;
-        slot->mix.user_paused = false;
+        ps_slot_reset_pause(slot);
         ps_slot_unlock(slot);
     }
     service->arb_pending = false;

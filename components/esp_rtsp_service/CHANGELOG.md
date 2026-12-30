@@ -1,5 +1,15 @@
 # Changelog
 
+## v1.0.0-beta3
+
+### Features
+
+- Added unicast RTP H.264/audio client receive path (`setup.src.live_h264`) with RTP timestamp tracking, FU-A reassembly, and bounded stop latency
+
+### Notes
+
+- Limitation: `setup.src.live_h264` temporarily implements unicast RTP clock tracking and H.264 depacketization inside `esp_rtsp_service` (`rtsp_live.c`, `rtsp_live_reader.h`, `rtsp_rtp.c`) because `esp_media_protocols` client callbacks (`__esp_rtsp_receive_audio` / `__esp_rtsp_receive_video`) do not yet carry RTP timestamps or reassembled H.264 access units; this path will be migrated into `esp_media_protocols` once supported upstream
+
 ## v1.0.0-beta2
 
 ### Changes

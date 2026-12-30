@@ -75,7 +75,8 @@ int rtmp_service_protocol_event(esp_rtmp_event_t event, void *ctx)
     if (service == NULL) {
         return -1;
     }
-    if (event == RTMP_EVENT_CLOSED_BY_SERVER) {
+    if (event == RTMP_EVENT_CLOSED_BY_SERVER &&
+        !(service->role == ESP_RTMP_SERVICE_ROLE_SRC && atomic_load(&service->src.stopping))) {
         (void)rtmp_service_publish_event(service, ESP_RTMP_SERVICE_EVENT_PEER_CLOSED, NULL);
     }
     return 0;
@@ -472,6 +473,7 @@ esp_err_t esp_rtmp_service_create(const esp_rtmp_service_cfg_t *cfg, esp_rtmp_se
             }
             break;
         case ESP_RTMP_SERVICE_ROLE_SRC:
+            atomic_init(&service->src.stopping, false);
             service->src.need_global_cache = false;
             service->src.cache_size = RTMP_DEFAULT_CACHE_SIZE;
             service->src.audio_cache_size = RTMP_DEFAULT_AUDIO_CACHE_SIZE;

@@ -1,0 +1,25 @@
+--- a/dev_fs_fat_sub_sdmmc.c
++++ b/dev_fs_fat_sub_sdmmc.c
+@@ -8,5 +8,7 @@
+ #include <inttypes.h>
+ #include <stdlib.h>
++#include "driver/gpio.h"
+ #include "driver/sdmmc_host.h"
++#include "soc/sdmmc_pins.h"
+ #include "esp_log.h"
+ #include "esp_vfs_fat.h"
+@@ -114,4 +116,6 @@
+     dev_fs_fat_handle_t *handle = (dev_fs_fat_handle_t *)device_handle;
+     if (handle->mount_point && handle->card) {
++        const bool used_d3 = handle->host.slot == SDMMC_HOST_SLOT_0 &&
++                             handle->host.get_bus_width(handle->host.slot) >= 4;
+         esp_err_t unmount_ret = esp_vfs_fat_sdcard_unmount(handle->mount_point, handle->card);
+         // IDF can release the mount context and card before reporting an error.
+@@ -122,4 +126,7 @@
+             ESP_LOGE(TAG, "Failed to unmount filesystem: %s", esp_err_to_name(unmount_ret));
+             return ESP_FAIL;
++        }
++        if (used_d3) {
++            gpio_reset_pin(SDMMC_SLOT0_IOMUX_PIN_NUM_D3);
+         }
+     }

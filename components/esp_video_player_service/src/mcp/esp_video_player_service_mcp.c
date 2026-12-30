@@ -241,8 +241,12 @@ static esp_err_t tool_get_status(esp_player_service_t *svc, const char *args, ch
         return write_simple_result(result, result_size, "get_status", ret);
     }
     /* A field whose query fails is left out instead of being reported as 0. */
-    bool has_position = esp_player_service_get_position(svc, stream, &position) == ESP_OK;
-    bool has_duration = esp_player_service_get_duration(svc, stream, &duration) == ESP_OK;
+    bool has_position = false;
+    bool has_duration = false;
+    if (state != ESP_PLAYER_STATE_IDLE) {
+        has_position = esp_player_service_get_position(svc, stream, &position) == ESP_OK;
+        has_duration = esp_player_service_get_duration(svc, stream, &duration) == ESP_OK;
+    }
     bool has_stream_vol = esp_player_service_get_volume(svc, stream, &stream_vol) == ESP_OK;
     bool has_out_vol = esp_player_service_get_output_volume(svc, &out_vol) == ESP_OK;
     bool has_preempted = esp_player_service_get_preempt_state(svc, stream, &preempted) == ESP_OK;

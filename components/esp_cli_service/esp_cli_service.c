@@ -17,6 +17,10 @@
 #include "esp_log.h"
 #include "adf_mem.h"
 #include "esp_cli_service_internal.h"
+#if CONFIG_IDF_TARGET_ESP32P4 && CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
+#include "driver/usb_serial_jtag.h"
+#include "hal/usb_serial_jtag_ll.h"
+#endif  /* CONFIG_IDF_TARGET_ESP32P4 && CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG */
 
 #define CLI_LOCK_TIMEOUT_MS          1000
 #define CLI_STDIN_DRAIN_SETTLE_MS    100
@@ -317,7 +321,19 @@ static esp_err_t cli_on_start(esp_service_t *base)
 #elif CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
     esp_console_dev_usb_serial_jtag_config_t usbjtag_cfg =
         ESP_CONSOLE_DEV_USB_SERIAL_JTAG_CONFIG_DEFAULT();
+#if CONFIG_IDF_TARGET_ESP32P4
+    if (usb_serial_jtag_is_driver_installed()) {
+        ret = ESP_ERR_INVALID_STATE;
+    } else {
+        /* On P4 the ROM can leave non-FIFO interrupts enabled. The console
+         * driver only services FIFO events. Start with its interrupts masked
+         * and let driver installation enable the sources it handles. */
+        usb_serial_jtag_ll_disable_intr_mask(USB_SERIAL_JTAG_LL_INTR_MASK);
+        ret = esp_console_new_repl_usb_serial_jtag(&usbjtag_cfg, &repl_cfg, &repl);
+    }
+#else
     ret = esp_console_new_repl_usb_serial_jtag(&usbjtag_cfg, &repl_cfg, &repl);
+#endif  /* CONFIG_IDF_TARGET_ESP32P4 */
 #elif CONFIG_ESP_CONSOLE_USB_CDC
     esp_console_dev_usb_cdc_config_t cdc_cfg = ESP_CONSOLE_DEV_CDC_CONFIG_DEFAULT();
     ret = esp_console_new_repl_usb_cdc(&cdc_cfg, &repl_cfg, &repl);

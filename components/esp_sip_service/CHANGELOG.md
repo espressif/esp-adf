@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.0.0-beta3
+
+### Bug Fixes
+
+- Decode and deduplicate RFC 2833 and `DTMF-*` downlink events under `downlink.lock` and handle out-of-order UDP packets and lost `End` packets
+
 ## v1.0.0-beta2
 
 ### Changes

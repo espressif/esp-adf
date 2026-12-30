@@ -1,0 +1,26 @@
+--- a/esp_cam_ctlr_dvp_cam.c
++++ b/esp_cam_ctlr_dvp_cam.c
+@@ -882,11 +882,16 @@
+     ctlr->dvp_fsm = DVP_CAM_FSM_INIT;
+
+-    /* Ignore result if this calling fails, maybe users call this in previous step */
+-
+-    gpio_install_isr_service(ESP_INTR_FLAG_LOWMED | ESP_INTR_FLAG_IRAM);
+-
+-    /* Initialize DVP V-SYNC interrupt */
+-
++    /* V-SYNC owns a pin handler, not the shared GPIO interrupt service.
++       MicroPython installs the service before running user code. */
++    static bool isr_ready = DVP_GPIO_ISR_PREINSTALLED;
+     ESP_GOTO_ON_ERROR(gpio_set_intr_type(ctlr->vsync_pin, GPIO_INTR_NEGEDGE), fail2, TAG, "Failed to set V-SYNC GPIO interrupt type");
+-    ESP_GOTO_ON_ERROR(gpio_isr_handler_add(ctlr->vsync_pin, dvp_vsync_isr, ctlr), fail2, TAG, "failed to add V-SYNC interrupt handler");
++    ret = isr_ready ? gpio_isr_handler_add(ctlr->vsync_pin, dvp_vsync_isr, ctlr) : ESP_ERR_INVALID_STATE;
++    if (ret == ESP_ERR_INVALID_STATE) {
++        isr_ready = false;
++        ret = gpio_install_isr_service(ESP_INTR_FLAG_LOWMED | ESP_INTR_FLAG_IRAM);
++        ESP_GOTO_ON_FALSE(ret == ESP_OK || ret == ESP_ERR_INVALID_STATE, ret, fail2, TAG, "GPIO ISR install failed");
++        isr_ready = true;
++        ret = gpio_isr_handler_add(ctlr->vsync_pin, dvp_vsync_isr, ctlr);
++    }
++    ESP_GOTO_ON_ERROR(ret, fail2, TAG, "failed to add V-SYNC interrupt handler");
+     ESP_GOTO_ON_ERROR(gpio_intr_disable(ctlr->vsync_pin), fail3, TAG, "failed to disable V-SYNC interrupt");

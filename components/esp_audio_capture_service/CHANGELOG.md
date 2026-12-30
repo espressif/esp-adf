@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.0.0-beta4
+
+### Bug Fixes
+
+- Discover microphone channel layout via `esp_gmf_ai_audio_get_input_format()` and TDM slot count on I2S TDM boards, and preserve AI audio source startup state cleanly
+
 ## v1.0.0-beta3
 
 ### Changes

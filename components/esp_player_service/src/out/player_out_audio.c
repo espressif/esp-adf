@@ -94,6 +94,10 @@ static int codec_dev_writer(uint8_t *pcm_data, uint32_t pcm_size, void *ctx)
     if (ctx == NULL) {
         return -1;
     }
+    /* Speed-changing filters such as sonic can flush zero-byte payloads while buffering. */
+    if (pcm_size == 0) {
+        return 0;
+    }
     return esp_codec_dev_write(ctx, pcm_data, pcm_size) == ESP_CODEC_DEV_OK ? 0 : -1;
 }
 

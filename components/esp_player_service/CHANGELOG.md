@@ -1,5 +1,15 @@
 # Changelog
 
+## v1.0.0-beta3
+
+### Features
+
+- Added container track query and selection APIs (`esp_player_service_get_track_num()`, `esp_player_service_get_track_info()`, and `esp_player_service_enable_track()`)
+
+### Bug Fixes
+
+- Skip zero-byte writes to `codec_dev_writer`, remove premature ALC gain writes before playback start, and preserve stream state cleanly across stop/reopen transitions
+
 ## v1.0.0-beta2
 
 ### Bug Fixes

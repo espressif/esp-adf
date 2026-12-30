@@ -2,6 +2,9 @@
 *.o
 *.pyc
 
+# Local MicroPython Wi-Fi settings
+secrets.py
+
 # gtags
 GTAGS
 GRTAGS
@@ -68,3 +71,6 @@ coverage_report/
 **/.cache/
 
 docs/venv/
+
+# Local media for the Arduino and MicroPython examples
+/adf_examples/lang/sdcard/

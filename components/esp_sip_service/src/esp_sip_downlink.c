@@ -168,6 +168,7 @@ static void reset_locked(esp_sip_service_t *service)
     service->downlink.video_frame_duration_ms = 0;
     service->downlink.need_reset = false;
     service->downlink.prepared = false;
+    memset(&service->downlink.dtmf, 0, sizeof(service->downlink.dtmf));
     service->downlink.start_time_us = esp_timer_get_time();
 }
 
@@ -185,6 +186,7 @@ static void prepare_call_locked(esp_sip_service_t *service)
         (void)esp_media_track_clear_abort(service->downlink.mngr);
         service->downlink.audio_pts = 0;
         service->downlink.video_pts = 0;
+        memset(&service->downlink.dtmf, 0, sizeof(service->downlink.dtmf));
         service->downlink.start_time_us = esp_timer_get_time();
     }
     service->downlink.prepared = true;
@@ -365,6 +367,7 @@ void sip_downlink_end_call(esp_sip_service_t *service)
      * interleave with the reset done by the next call. */
     service->downlink.need_reset = true;
     service->downlink.prepared = false;
+    memset(&service->downlink.dtmf, 0, sizeof(service->downlink.dtmf));
     downlink_unlock(service);
 }
 
@@ -429,28 +432,22 @@ int sip_downlink_receive_video(unsigned char *data, int len, void *ctx)
     return ret;
 }
 
-/**
- * @brief  Report a received out-of-band DTMF digit
- *
- *         The stack delivers DTMF through the audio channel as a "DTMF-<id>"
- *         string, so it is published as an event instead of being written into
- *         the audio track.
- */
 int sip_downlink_receive_dtmf(unsigned char *data, int len, void *ctx)
 {
     esp_sip_service_t *service = (esp_sip_service_t *)ctx;
-    if (service == NULL || data == NULL || len <= 0) {
+    if (service == NULL || data == NULL || len <= 0 || downlink_lock(service) != ESP_OK) {
         return -1;
     }
-    /* Only a stack-local copy is built here, so no lock is needed. */
-    esp_sip_service_dtmf_payload_t payload = {0};
-    size_t copy_len = (size_t)len;
-    if (copy_len >= sizeof(payload.dtmf)) {
-        copy_len = sizeof(payload.dtmf) - 1;
+    char digit = '\0';
+    bool emit = sip_dtmf_decode(&service->downlink.dtmf, data, len, esp_timer_get_time(), &digit);
+    downlink_unlock(service);
+    if (!emit) {
+        return 0;
     }
-    memcpy(payload.dtmf, data, copy_len);
-    payload.dtmf[copy_len] = '\0';
 
+    esp_sip_service_dtmf_payload_t payload = {
+        .dtmf = {digit, '\0'},
+    };
     esp_err_t ret = sip_service_publish_event(service, ESP_SIP_SERVICE_EVENT_DTMF_RECEIVED, &payload,
                                               sizeof(payload));
     return ret == ESP_OK ? 0 : -1;

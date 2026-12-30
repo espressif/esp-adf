@@ -25,6 +25,8 @@ jobs:
             components/esp_button_service;
             components/esp_cli_service;
             components/esp_config_manager;
+            components/esp_bt_hub;
+            components/esp_bt_pan;
             components/esp_wifi_service;
             components/esp_playlist;
             components/esp_media_service;
@@ -46,9 +48,9 @@ jobs:
             components/esp_llm_tongyi;
             components/esp_llm_volc;
             components/esp_compact_font;
-            components/esp_bt_hub;
-            components/esp_bt_pan;
+            components/esp_bt_service;
             components/esp_llm_xiaozhi;
+            components/adf_lang;
             adf_examples;
           namespace: "espressif"
           api_token: ${{ secrets.IDF_COMPONENT_API_TOKEN }}

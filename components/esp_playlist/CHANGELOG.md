@@ -1,5 +1,15 @@
 # Changelog
 
+## v1.0.0-beta4
+
+### Features
+
+- Added transactional `esp_playlist_append()` for copied inline items
+
+### Bug Fixes
+
+- Reject over-limit media names and URLs on append and JSON load/import; skip one over-limit catalog row during media database import instead of aborting the rest
+
 ## v1.0.0-beta3
 
 ### Changes

@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.0.0-beta4
+
+### Features
+
+- Added `video_only` to `esp_video_capture_service_cfg_t` to skip audio ADC discovery in camera-only sessions
+
 ## v1.0.0-beta3
 
 ### Changes

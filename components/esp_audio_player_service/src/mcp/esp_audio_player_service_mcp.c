@@ -255,8 +255,12 @@ static esp_err_t tool_get_status(esp_player_service_t *svc, const char *args, ch
     if (ret != ESP_OK) {
         return write_simple_result(result, result_size, "get_status", ret);
     }
-    esp_err_t pos_ret = esp_player_service_get_position(svc, stream, &position);
-    esp_err_t dur_ret = esp_player_service_get_duration(svc, stream, &duration);
+    esp_err_t pos_ret = ESP_ERR_INVALID_STATE;
+    esp_err_t dur_ret = ESP_ERR_INVALID_STATE;
+    if (state != ESP_PLAYER_STATE_IDLE) {
+        pos_ret = esp_player_service_get_position(svc, stream, &position);
+        dur_ret = esp_player_service_get_duration(svc, stream, &duration);
+    }
     esp_err_t vol_ret = esp_player_service_get_volume(svc, stream, &stream_vol);
     esp_err_t out_vol_ret = esp_player_service_get_output_volume(svc, &out_vol);
     esp_err_t preempt_ret = esp_player_service_get_preempt_state(svc, stream, &preempted);

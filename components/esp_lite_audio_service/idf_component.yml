@@ -1,4 +1,4 @@
-version: "1.0.0-beta2"
+version: "1.0.0-beta3"
 description: Lightweight duplex audio capture and playback service with a shared codec worker
 url: https://github.com/espressif/esp-adf/tree/master/components/esp_lite_audio_service
 documentation: "https://github.com/espressif/esp-adf/blob/master/components/esp_lite_audio_service/README.md"

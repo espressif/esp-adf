@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.0.0-beta4
+
+### Bug Fixes
+
+- Move `wifi_selector_scan_done()` scratch buffers to the heap so scan completion does not overflow the `sys_evt` task stack
+
 ## v1.0.0-beta3
 
 ### Bug Fixes

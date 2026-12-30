@@ -1,0 +1,29 @@
+dependencies:
+  espressif/media_lib_sal:
+    version: "~1.0"
+  idf:
+    version: ">=5.5"
+  espressif/adf_lang:
+    version: "*"
+    override_path: "../.."
+  espressif/esp_cli_service:
+    version: "*"
+    override_path: "../../../esp_cli_service"
+  espressif/esp_muxer_service:
+    version: "*"
+    override_path: "../../../esp_muxer_service"
+  espressif/esp_extractor_service:
+    version: "*"
+    override_path: "../../../esp_extractor_service"
+  espressif/esp_board_manager: "*"
+  espressif/esp_hosted:
+    version: "^2.4.2"
+    rules:
+      - if: "target in [esp32p4]"
+  espressif/esp_wifi_remote:
+    version: "^1.0.0"
+    rules:
+      - if: "target in [esp32p4]"
+  espressif/esp_bt_hub:
+    version: "~0.1.1"
+    override_path: "../../../esp_bt_hub"

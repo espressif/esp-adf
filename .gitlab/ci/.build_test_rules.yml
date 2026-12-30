@@ -72,3 +72,8 @@ adf_examples/vision/led_vision:
   disable_test:
     - *if_esp32s3
     - *if_esp32s31
+
+# Arduino-as-component sketches are compile checks. The parent Unity app runs on the boards.
+components/adf_lang/test_apps/arduino_ide:
+  disable_test:
+    - *if_all

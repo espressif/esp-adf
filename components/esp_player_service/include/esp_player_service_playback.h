@@ -685,6 +685,105 @@ esp_err_t esp_player_service_next(esp_player_service_t *service, esp_media_strea
  */
 esp_err_t esp_player_service_prev(esp_player_service_t *service, esp_media_stream_id_t stream);
 
+/**
+ * @brief  Get the number of container tracks of one type on a stream
+ *
+ *         Available after ESP_PLAYER_SERVICE_EVENT_TRACK_INFO_PARSED.
+ *
+ * @param[in]   service  Parent player handle
+ * @param[in]   stream   Target stream id
+ * @param[in]   type     Track type (audio or video)
+ * @param[out]  out_num  Receives the track count
+ *
+ * @return
+ *       - ESP_OK                 On success
+ *       - ESP_ERR_INVALID_ARG    If any argument is invalid
+ *       - ESP_ERR_INVALID_STATE  If no player exists on the stream
+ *       - Others                 If the underlying player fails
+ */
+esp_err_t esp_player_service_get_track_num(esp_player_service_t *service,
+                                           esp_media_stream_id_t stream,
+                                           esp_player_track_type_t type,
+                                           uint16_t *out_num);
+
+/**
+ * @brief  Get container / declared metadata for one track
+ *
+ *         Available after ESP_PLAYER_SERVICE_EVENT_TRACK_INFO_PARSED. This is
+ *         the source catalog (type + index), not decoder output: JPEG with no
+ *         coded size may report width/height 0.
+ *
+ * @param[in]   service    Parent player handle
+ * @param[in]   stream     Target stream id
+ * @param[in]   type       Track type (audio or video)
+ * @param[in]   track_idx  Track index within that type
+ * @param[out]  out_info   Receives track metadata
+ *
+ * @return
+ *       - ESP_OK                 On success
+ *       - ESP_ERR_INVALID_ARG    If any argument is invalid
+ *       - ESP_ERR_INVALID_STATE  If no player exists on the stream
+ *       - Others                 If the underlying player fails
+ */
+esp_err_t esp_player_service_get_track_info(esp_player_service_t *service,
+                                            esp_media_stream_id_t stream,
+                                            esp_player_track_type_t type,
+                                            uint16_t track_idx,
+                                            esp_player_track_info_t *out_info);
+
+/**
+ * @brief  Enable or disable one container track on a stream
+ *
+ *         AV extractor (URL) mode only. Returns ESP_ERR_NOT_SUPPORTED when
+ *         the source is feed/link.
+ *
+ * @param[in]  service    Parent player handle
+ * @param[in]  stream     Target stream id
+ * @param[in]  type       Track type (audio or video)
+ * @param[in]  track_idx  Track index within that type
+ * @param[in]  enable     true to enable the track
+ *
+ * @return
+ *       - ESP_OK                 On success
+ *       - ESP_ERR_INVALID_ARG    If any argument is invalid
+ *       - ESP_ERR_INVALID_STATE  If no player exists on the stream
+ *       - ESP_ERR_NOT_SUPPORTED  If the source is feed/link
+ *       - Others                 If the underlying player fails
+ */
+esp_err_t esp_player_service_enable_track(esp_player_service_t *service,
+                                          esp_media_stream_id_t stream,
+                                          esp_player_track_type_t type,
+                                          uint16_t track_idx,
+                                          bool enable);
+
+/**
+ * @brief  Mute a stream without changing its requested volume
+ *
+ * @param[in]  service  Player service
+ * @param[in]  stream   Target stream
+ * @param[in]  mute     True to mute, false to restore the latest volume
+ *
+ * @return
+ *       - ESP_OK                 Mute state set
+ *       - ESP_ERR_INVALID_ARG    Invalid stream or service
+ *       - ESP_ERR_NOT_SUPPORTED  No GMF pool
+ *       - Others                 Output gain error
+ */
+esp_err_t esp_player_service_set_mute(esp_player_service_t *service, esp_media_stream_id_t stream, bool mute);
+
+/**
+ * @brief  Read the requested stream mute state
+ *
+ * @param[in]   service   Player service
+ * @param[in]   stream    Target stream
+ * @param[out]  out_mute  Current mute state
+ *
+ * @return
+ *       - ESP_OK               State retrieved
+ *       - ESP_ERR_INVALID_ARG  Invalid stream, service or output
+ */
+esp_err_t esp_player_service_get_mute(esp_player_service_t *service, esp_media_stream_id_t stream, bool *out_mute);
+
 #ifdef __cplusplus
 }
 #endif  /* __cplusplus */

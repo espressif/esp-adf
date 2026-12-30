@@ -29,6 +29,8 @@
 - **资源高效**：优化**低内存和 CPU 占用**
 - **多语言应用支持**：支持 **MicroPython**、**Arduino** 和 **C/C++** 开发
 
+通过 ESP-IDF 组件管理器接入 `espressif/adf_lang` 见 [`adf_lang`](components/adf_lang/README_CN.md)，预编译包安装与两端配对示例见 [Arduino 与 MicroPython 快速入门](adf_examples/lang/README_CN.md)。可从免 SD 卡的 FirstTone 开始，再试播放、录音回放、网络电台、语音唤醒、相机预览、实时拉流、SIP 通话和通义语音会话。
+
 ## ADF v3.0 架构图
 
 <div align="center">
@@ -53,7 +55,7 @@
 
 ## 路线图
 
-- [ ] 功能模块：如 **Playlist**、**Board Manager**
+- [ ] 功能模块：如 **Playlist** 等独立媒体模块
 - [ ] 服务层：如支持 **MCP (Model Context Protocol)** 的 **Wi-Fi 服务**
 - [ ] AI 服务集成：如 **OpenAI**、**Coze** 等
-- [ ] 扩展可复用的产品服务插件
+- [ ] 扩展可复用的产品服务插件：如 **RTSP / RTMP 流媒体**、**SIP 通话**、**OTA 升级**、**蓝牙音频** 等

@@ -1,0 +1,115 @@
+menu "ADF Language Bindings"
+
+    config ADF_LANG_INIT_MEDIA_ADAPTERS
+        bool "Initialize default Media Lib network adapters"
+        default y
+        help
+            Register socket, TLS, network-interface and crypto adapters before
+            creating the first binding. Required by RTSP, RTMP and SIP.
+            Disable when the embedding application registers custom Media Lib
+            adapters itself, before creating any binding.
+
+    config ADF_LANG_EVENT_QUEUE_LEN
+        int "Script event queue length"
+        default 16
+        range 4 128
+        help
+            Depth of the queue drained by adf_lang_event_poll(). Events posted
+            while it is full are dropped with a warning.
+
+    config ADF_LANG_EVENT_TEXT_LEN
+        int "Event text payload size"
+        default 128
+        range 16 512
+        help
+            Size of adf_lang_event_t::text, including the terminating NUL.
+            Longer text (SIP message body) is truncated.
+
+    config ADF_LANG_OP_TABLE_LEN
+        int "Tracked operation table size"
+        default 16
+        range 4 32
+        help
+            Maximum concurrent or retained operations allocated on first use
+            (preferring PSRAM when available).
+
+    config ADF_LANG_PLAYER
+        bool "Player"
+        default y
+
+    config ADF_LANG_PLAYER_VIDEO
+        bool "Video playback on the board LCD"
+        depends on ADF_LANG_PLAYER
+        default n
+        help
+            Allows adf_lang_player_cfg_t::video and registers the video decoders.
+
+    config ADF_LANG_CAPTURE
+        bool "Capture and recording"
+        default y
+
+    config ADF_LANG_AGENT
+        bool "LLM voice, text and snapshot sessions"
+        depends on ADF_LANG_PLAYER && ADF_LANG_CAPTURE
+        default n
+        help
+            Credentials are supplied only at runtime by the application.
+
+    config ADF_LANG_BT_AUDIO
+        bool "Bluetooth A2DP speaker"
+        depends on ADF_LANG_PLAYER && BT_A2DP_ENABLE && BT_A2DP_USE_EXTERNAL_CODEC
+        default n
+
+    config ADF_LANG_CAPTURE_VIDEO
+        bool "Camera capture"
+        depends on ADF_LANG_CAPTURE
+        default n
+        help
+            Allows adf_lang_capture_cfg_t::video and registers the video encoders.
+
+    config ADF_LANG_PLAYLIST
+        bool "Player playlists"
+        depends on ADF_LANG_PLAYER
+        default y
+
+    config ADF_LANG_LIVE_PHOTO
+        bool "Read live photo files"
+        depends on ADF_LANG_PLAYER
+        default n
+        help
+            Registers the live photo container with the extractor table so the
+            player binding can open live photo files.
+
+    config ADF_LANG_RTSP
+        bool "RTSP"
+        default n
+
+    config ADF_LANG_RTMP
+        bool "RTMP"
+        default n
+
+    config ADF_LANG_SIP
+        bool "SIP"
+        default n
+
+    config ADF_LANG_WIFI
+        bool "Wi-Fi service"
+        default n
+
+    config ADF_LANG_WIFI_LOW_LATENCY
+        bool "Disable modem sleep while the ADF station is active"
+        depends on ADF_LANG_WIFI && (IDF_TARGET_ESP32S3 || IDF_TARGET_ESP32S31 || ESP_WIFI_REMOTE_ENABLED)
+        default n
+        help
+            Reduce packet bursts and receive latency during live media playback.
+            This increases power consumption until the ADF Wi-Fi service closes.
+
+    config ADF_LANG_BUTTON
+        bool "Board buttons"
+        default y
+
+    config ADF_LANG_OTA
+        bool "OTA"
+        default n
+
+endmenu

@@ -220,22 +220,24 @@ esp_err_t esp_video_capture_service_create(const esp_video_capture_service_cfg_t
         CAPTURE_SERVICE_RET_FOR(ret, "Failed to create capture service");
     }
 
-    esp_audio_capture_service_cfg_t audio_cfg = {
-        .service_name = service_name,
-        .dev_name = rec->cfg.audio_dev_name,
-        .pool = rec->cfg.pool,
-        .max_stream_num = capture_cfg.max_stream_num,
-    };
-    ret = esp_audio_capture_service_attach(rec->capture, &audio_cfg, NULL);
-    if (ret == ESP_ERR_NOT_FOUND) {
-        ESP_LOGW(TAG, "No audio ADC; continue video-only");
-        rec->audio_attached = false;
-    } else if (ret != ESP_OK) {
-        esp_capture_service_destroy(rec->capture);
-        free(rec);
-        CAPTURE_SERVICE_RET_FOR(ret, "Failed to attach audio");
-    } else {
-        rec->audio_attached = true;
+    if (!rec->cfg.video_only) {
+        esp_audio_capture_service_cfg_t audio_cfg = {
+            .service_name = service_name,
+            .dev_name = rec->cfg.audio_dev_name,
+            .pool = rec->cfg.pool,
+            .max_stream_num = capture_cfg.max_stream_num,
+        };
+        ret = esp_audio_capture_service_attach(rec->capture, &audio_cfg, NULL);
+        if (ret == ESP_ERR_NOT_FOUND) {
+            ESP_LOGW(TAG, "No audio ADC; continue video-only");
+            rec->audio_attached = false;
+        } else if (ret != ESP_OK) {
+            esp_capture_service_destroy(rec->capture);
+            free(rec);
+            CAPTURE_SERVICE_RET_FOR(ret, "Failed to attach audio");
+        } else {
+            rec->audio_attached = true;
+        }
     }
     ret = esp_capture_service_set_deinit_cb(rec->capture, video_capture_service_deinit_cb, NULL);
     if (ret != ESP_OK) {

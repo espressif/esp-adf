@@ -1,0 +1,3 @@
+# Keep local test reports and run results out of the source tree.
+*_REPORT.md
+RESULTS.json

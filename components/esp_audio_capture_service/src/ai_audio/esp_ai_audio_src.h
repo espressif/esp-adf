@@ -38,6 +38,8 @@ typedef enum {
 typedef struct {
     void       *record_handle;  /*!< esp_codec_dev_handle_t used for ADC input */
     const char *mic_layout;     /*!< Mic channel layout, e.g. "MR" or "MRMN" */
+    uint8_t     tdm_slots;      /*!< Physical slots per TDM frame, zero for default layout */
+    uint16_t    tdm_mask;       /*!< Input slots selected by the board */
     void       *pool;           /*!< Optional GMF pool. NULL creates an internal pool on open
                                      and this source registers elements into it. A caller-provided
                                      pool is never modified. */

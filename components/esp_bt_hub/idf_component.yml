@@ -1,6 +1,9 @@
-version: "0.1.2"
+version: "0.1.3"
 description: "Shared Bluetooth hub for Espressif SoCs, providing controller and host stack lifecycle management, GAP event routing, and resource arbitration with Bluedroid or NimBLE"
 url: https://github.com/espressif/esp-adf/tree/master/components/esp_bt_hub
+files:
+  exclude:
+    - "test_apps/**/*"
 tags:
   - adf
   - bluetooth

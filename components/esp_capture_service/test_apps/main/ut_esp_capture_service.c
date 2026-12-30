@@ -429,6 +429,16 @@ TEST_CASE("capture service streams audio/video frames", "[esp_capture_service]")
     esp_capture_video_src_if_t *video = NULL;
     esp_capture_service_t *service = create_service(&audio, &video);
 
+    esp_capture_video_info_t caps = {
+        .format_id = ESP_CAPTURE_FMT_ID_RGB565,
+        .width = TEST_VIDEO_W,
+        .height = TEST_VIDEO_H,
+        .fps = TEST_VIDEO_FPS,
+    };
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, esp_capture_service_set_video_src_fixed_caps(NULL, &caps));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, esp_capture_service_set_video_src_fixed_caps(service, NULL));
+    TEST_ASSERT_EQUAL(ESP_ERR_NOT_FOUND, esp_capture_service_set_video_src_fixed_caps(service, &caps));
+
     esp_capture_service_cfg_t setup_cfg = {.max_stream_num = 2};
     esp_capture_service_setup_t *setup = esp_capture_service_setup_create(&setup_cfg);
     TEST_ASSERT_NOT_NULL(setup);
@@ -443,9 +453,11 @@ TEST_CASE("capture service streams audio/video frames", "[esp_capture_service]")
     TEST_ASSERT_EQUAL(ESP_OK, esp_capture_service_setup_add_track(setup, ESP_MEDIA_DEFAULT_STREAM, &video_track));
     TEST_ASSERT_EQUAL(ESP_OK, esp_capture_service_setup_apply(service, setup));
 
+    TEST_ASSERT_EQUAL(ESP_OK, esp_capture_service_set_video_src_fixed_caps(service, &caps));
     esp_media_provider_t provider = {0};
     TEST_ASSERT_EQUAL(ESP_OK, esp_capture_service_get_provider(service, ESP_MEDIA_DEFAULT_STREAM, &provider));
     TEST_ASSERT_EQUAL(ESP_OK, esp_service_start(ESP_SERVICE_BASE(service)));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, esp_capture_service_set_video_src_fixed_caps(service, &caps));
     acquire_and_release(&provider, ESP_MEDIA_TRACK_TYPE_VIDEO, true);
     acquire_and_release(&provider, ESP_MEDIA_TRACK_TYPE_AUDIO, false);
     TEST_ASSERT_EQUAL(ESP_OK, esp_service_stop(ESP_SERVICE_BASE(service)));

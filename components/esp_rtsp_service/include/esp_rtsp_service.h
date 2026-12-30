@@ -39,6 +39,7 @@ extern "C" {
     .video_cache_size = 0,                              \
     .aud_frame_size   = 0,                              \
     .vid_frame_size   = 0,                              \
+    .live_h264        = false,                          \
 }
 
 typedef struct esp_rtsp_service esp_rtsp_service_t;
@@ -78,6 +79,7 @@ typedef enum {
 typedef struct {
     esp_rtsp_service_role_t  role;   /*!< Service role that emitted the event */
     esp_rtsp_state_t         state;  /*!< Native RTSP state mapped to the event ID */
+    esp_err_t                err;    /*!< Unexpected live stream termination, ESP_OK for normal events */
 } esp_rtsp_service_event_payload_t;
 
 /**
@@ -110,6 +112,7 @@ typedef struct {
     uint32_t              video_cache_size;  /*!< SRC: per-video track cache, 0 uses default */
     uint32_t              aud_frame_size;    /*!< Audio RTP frame buffer; 0 uses default (4 KB) */
     uint32_t              vid_frame_size;    /*!< Video max frame length; 0 uses default (64 KB) */
+    bool                  live_h264;         /*!< SRC: assemble unicast H.264/G.711 access units with RTP timestamps */
 } esp_rtsp_service_setup_t;
 
 /**

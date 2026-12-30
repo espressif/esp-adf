@@ -1,0 +1,43 @@
+[
+  {
+    "id": "esp32_s31_korvo_1",
+    "name": "ESP32-S31 Korvo-1",
+    "target": "esp32s31",
+    "boot_offset": "0x2000",
+    "arduino": {
+      "variant": "esp32s31",
+      "arch": "riscv32",
+      "cpu_hz": 320000000,
+      "usb_cdc": 0,
+      "flash_mode": "dio"
+    }
+  },
+  {
+    "id": "esp32_p4x_function_ev_board",
+    "name": "ESP32-P4X Function EV (rev 3.1+)",
+    "target": "esp32p4",
+    "boot_offset": "0x2000",
+    "arduino": {
+      "variant": "esp32p4",
+      "arch": "riscv32",
+      "cpu_hz": 400000000,
+      "usb_cdc": 1,
+      "flash_mode": "dio"
+    },
+    "micropython": "MicroPython"
+  },
+  {
+    "id": "esp32_s3_korvo_2_3",
+    "name": "ESP32-S3 Korvo-2 V3",
+    "target": "esp32s3",
+    "boot_offset": "0x0",
+    "arduino": {
+      "variant": "esp32s3",
+      "arch": "xtensa",
+      "cpu_hz": 240000000,
+      "usb_cdc": 0,
+      "flash_mode": "dio"
+    },
+    "micropython": "MicroPython preview"
+  }
+]

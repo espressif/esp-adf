@@ -32,6 +32,7 @@
 #include "internal/esp_player_service_subclass.h"
 
 #include "player_fake_wav.h"
+#include "player_out.h"
 
 #define UT_PLAYBACK_PLAYED_BIT    BIT0
 #define UT_PLAYBACK_FINISHED_BIT  BIT1
@@ -548,6 +549,26 @@ TEST_CASE("player service mix cfg validates gains and preempt policy", "[esp_pla
     audio_ut_destroy_service(service);
 }
 
+static _Thread_local bool s_fail_volume;
+static _Thread_local uint8_t s_applied_volume;
+
+__typeof__(player_out_slot_set_volume) __real_player_out_slot_set_volume;
+__typeof__(player_out_slot_set_volume) __wrap_player_out_slot_set_volume;
+
+esp_err_t __wrap_player_out_slot_set_volume(player_out_handle_t handle, uint8_t idx,
+                                            uint8_t volume, uint8_t channels)
+{
+    if (s_fail_volume) {
+        s_fail_volume = false;
+        return ESP_ERR_NOT_FOUND;
+    }
+    esp_err_t ret = __real_player_out_slot_set_volume(handle, idx, volume, channels);
+    if (ret == ESP_OK) {
+        s_applied_volume = volume;
+    }
+    return ret;
+}
+
 TEST_CASE("player service volume APIs for output and per-stream ALC", "[esp_player_service]")
 {
     esp_player_service_cfg_t cfg = ESP_PLAYER_SERVICE_CFG_DEFAULT();
@@ -615,6 +636,22 @@ TEST_CASE("player service volume APIs for output and per-stream ALC", "[esp_play
     TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_set_volume(service, stream0, 70));
     TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_get_volume(service, stream0, &vol));
     TEST_ASSERT_EQUAL(70, vol);
+
+    for (int i = 0; i < 2; i++) {
+        bool mute = i == 0;
+        bool actual = mute;
+        s_fail_volume = true;
+        esp_err_t ret = esp_player_service_set_mute(service, stream0, mute);
+        s_fail_volume = false;
+        TEST_ASSERT_EQUAL(ESP_ERR_NOT_FOUND, ret);
+        TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_get_mute(service, stream0, &actual));
+        TEST_ASSERT_EQUAL(!mute, actual);
+        TEST_ASSERT_EQUAL(mute ? 70 : 0, s_applied_volume);
+        TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_set_mute(service, stream0, mute));
+        TEST_ASSERT_EQUAL(ESP_OK, esp_player_service_get_mute(service, stream0, &actual));
+        TEST_ASSERT_EQUAL(mute, actual);
+        TEST_ASSERT_EQUAL(mute ? 0 : 70, s_applied_volume);
+    }
 
     esp_player_service_stop(service, stream0);
     audio_ut_destroy_service(service);

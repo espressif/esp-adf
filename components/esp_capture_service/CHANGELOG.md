@@ -1,5 +1,16 @@
 # Changelog
 
+## v1.0.0-beta2
+
+### Features
+
+- Added `esp_capture_service_set_video_src_fixed_caps()` to configure raw video source format before pipeline negotiation
+- Added `esp_capture_service_is_storage_slice()` to match a storage path and its numbered muxer slices
+
+### Bug Fixes
+
+- Assigned a 40 KB encoder task stack when software Opus encoding is active on ESP32-S3
+
 ## v1.0.0-beta1
 
 ### Bug Fixes

@@ -174,7 +174,7 @@ static esp_err_t http_post_handler(httpd_req_t *req)
 
     free(cors_origin);
     free(response_str);
-    ESP_LOGI(TAG, "MCP response sent");
+    ESP_LOGD(TAG, "MCP response sent");
     return ESP_OK;
 }
 

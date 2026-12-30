@@ -1,0 +1,22 @@
+--- a/sdmmc_host.c
++++ b/sdmmc_host.c
+@@ -78,4 +78,7 @@
+ esp_err_t sdmmc_host_init(void)
+ {
++    if (s_ctlr != NULL) {
++        return ESP_OK;
++    }
+     sd_host_sdmmc_cfg_t cfg = {
+         .event_queue_items = SDMMC_EVENT_QUEUE_LENGTH,
+@@ -159,3 +162,5 @@
+     if (ret == ESP_ERR_INVALID_STATE) {
+         ret = ESP_OK;
++    } else if (ret == ESP_OK) {
++        s_ctlr = NULL;
+     }
+@@ -177,4 +182,5 @@
+     }
+     ESP_RETURN_ON_ERROR(sd_host_del_controller(s_ctlr), TAG, "failed to delete controller");
++    s_ctlr = NULL;
+
+     return ESP_OK;

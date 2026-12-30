@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.0.0-beta5
+
+### Changes
+
+- Lower `MCP response sent` log level from `INFO` to `DEBUG` in `esp_service_mcp_trans_http.c`
+
 ## v1.0.0-beta4
 
 ### Bugfix

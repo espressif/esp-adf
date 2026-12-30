@@ -43,6 +43,25 @@ esp_err_t esp_capture_service_set_audio_src_fixed_caps(esp_capture_service_t *se
                                                        const esp_capture_audio_info_t *fixed_caps);
 
 /**
+ * @brief  Set the raw video format before capture negotiates its processing pipeline
+ *
+ * @note  Call after setup and before starting the service. Use ESP_CAPTURE_FMT_ID_NONE
+ *        to return the V4L2 source to automatic negotiation.
+ *
+ * @param[in]  service     Capture service handle
+ * @param[in]  fixed_caps  Video source format, dimensions and frame rate
+ *
+ * @return
+ *       - ESP_OK                 On success
+ *       - ESP_ERR_INVALID_ARG    A required argument is NULL
+ *       - ESP_ERR_INVALID_STATE  Service is running
+ *       - ESP_ERR_NOT_FOUND      No configurable video source is registered
+ *       - Others                 Error returned by the video source
+ */
+esp_err_t esp_capture_service_set_video_src_fixed_caps(esp_capture_service_t *service,
+                                                       const esp_capture_video_info_t *fixed_caps);
+
+/**
  * @brief  Get native esp_capture handle for advanced capture APIs.
  *
  * @param[in]   service      Capture service handle
@@ -346,6 +365,18 @@ esp_err_t esp_capture_service_read_frame(esp_capture_service_t *service, esp_med
  */
 esp_err_t esp_capture_service_release_frame(esp_capture_service_t *service, esp_media_stream_id_t stream,
                                             esp_media_frame_t *frame);
+
+/**
+ * @brief  Match a storage URL against the original path and its numbered slices
+ *
+ * @param[in]  path  Original path
+ * @param[in]  url   Candidate file URL
+ *
+ * @return
+ *       - true   Original or numbered slice
+ *       - false  Invalid or unrelated URL
+ */
+bool esp_capture_service_is_storage_slice(const char *path, const char *url);
 
 #ifdef __cplusplus
 }

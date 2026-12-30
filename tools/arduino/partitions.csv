@@ -1,0 +1,6 @@
+# Name,   Type, SubType, Offset, Size, Flags
+nvs,      data, nvs,     ,       0x6000,
+phy_init, data, phy,     ,       0x1000,
+# Keep uploads below the MicroPython VFS at 0x800000, including WakeNet.
+factory,  app,  factory, 0x20000,  0x760000,
+model,    data, spiffs,  0x780000, 0x080000,

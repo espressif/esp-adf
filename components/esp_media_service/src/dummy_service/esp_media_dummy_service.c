@@ -109,6 +109,7 @@ static esp_err_t set_provider(esp_service_t *service, esp_media_stream_id_t stre
 
 static esp_err_t on_deinit(esp_service_t *service)
 {
+#if defined(CONFIG_ESP_MEDIA_DUMMY_SERVICE_SRC_SUPPORT) || defined(CONFIG_ESP_MEDIA_DUMMY_SERVICE_SINK_SUPPORT)
     esp_media_dummy_service_t *svc = (esp_media_dummy_service_t *)service;
 #ifdef CONFIG_ESP_MEDIA_DUMMY_SERVICE_SRC_SUPPORT
     if (svc->role == ESP_MEDIA_ROLE_SRC) {
@@ -120,6 +121,9 @@ static esp_err_t on_deinit(esp_service_t *service)
         media_dummy_sink_deinit(svc);
     }
 #endif  /* CONFIG_ESP_MEDIA_DUMMY_SERVICE_SINK_SUPPORT */
+#else
+    (void)service;
+#endif  /* defined(CONFIG_ESP_MEDIA_DUMMY_SERVICE_SRC_SUPPORT) || defined(CONFIG_ESP_MEDIA_DUMMY_SERVICE_SINK_SUPPORT) */
     return ESP_OK;
 }
 

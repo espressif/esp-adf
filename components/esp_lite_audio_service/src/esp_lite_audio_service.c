@@ -270,6 +270,7 @@ static esp_err_t validate_record_cfg(const esp_lite_audio_service_cfg_t *in, con
     if ((record->afe.mask & ~ESP_LITE_AUDIO_AFE_WAKEWORD) != 0 ||
         (in->record.afe.wake.model_partition != NULL && in->record.afe.wake.model_partition[0] == '\0') ||
         !valid_audio(&record->audio_info, false) || record->audio_info.channel != 1 ||
+        record->mic_gain_db < -1 || record->mic_gain_db > 60 ||
         record->frame_ms < 5 || record->frame_ms > 120 ||
         (record->audio_info.codec == ESP_AUDIO_TYPE_OPUS &&
          (!lite_record_opus_frame_ms_valid(record->frame_ms) ||

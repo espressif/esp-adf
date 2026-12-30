@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.0.0-beta3
+
+### Bug Fixes
+
+- Mask residual ROM USB Serial/JTAG interrupts before installing the console REPL on ESP32-P4 and reject duplicate driver installation
+
 ## v1.0.0-beta2
 
 ### Changes
